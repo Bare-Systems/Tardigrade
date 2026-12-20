@@ -21,6 +21,7 @@ on:
       - "scripts/zig-checksums.txt"
       - "scripts/install-zig.sh"
       - "scripts/verify-linux-compatibility.sh"
+      - "scripts/verify-release-identity.sh"
       - "scripts/audit-release-binary.sh"
       - "scripts/package-release-archive.sh"
       - "packaging/**"

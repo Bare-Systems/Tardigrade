@@ -8,6 +8,9 @@ inputs:
     description: Newline-separated fallback HTTPS base URLs (BASE/VERSION/ARCHIVE)
     default: ''
 outputs:
+  archive:
+    description: Absolute path to the verified compressed distribution for this runner
+    value: ${{ steps.distribution.outputs.archive }}
   cache-hit:
     description: Whether the exact toolchain archive was restored from the Actions cache
     value: ${{ steps.cache.outputs.cache-hit }}

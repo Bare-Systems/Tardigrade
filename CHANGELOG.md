@@ -10,6 +10,9 @@ All notable user-facing changes to Tardigrade are documented here.
   from build artifacts, verify pinned official checksums on every install,
   and support configurable HTTPS fallback mirrors, including Cloudflare R2.
   Shared provisioning reports cold/warm timings without adding CI jobs.
+  Docker smoke builds consume the verified archive in offline mode; local
+  provisioning serializes installs and atomically publishes complete generations.
+  Linux release identity checks have permanent offline regression coverage.
 
 ## [0.9.1] - 2026-11-06
 

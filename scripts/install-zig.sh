@@ -64,11 +64,40 @@ verify_archive() {
 }
 
 mkdir -p "$zig_dir" "$install_root/downloads"
-# Stage on the destination filesystem, and publish only verified downloads and
-# complete extractions. An interrupted download/extraction is never reused.
-tmp_dir=$(mktemp -d "$zig_dir/.install-XXXXXX")
-trap 'rm -rf "$tmp_dir"' EXIT
+# Serialize only callers sharing this version/platform. mkdir is atomic on
+# Linux and macOS; never steal a lock from a possibly still-running installer.
+lock_dir="$zig_dir/.lock-$zig_target"
+waited=0
+until mkdir "$lock_dir" 2>/dev/null; do
+  if [ "$waited" -ge 120 ]; then
+    echo "timed out waiting for Zig install lock: $lock_dir" >&2
+    exit 1
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+
+tmp_dir=''
+generation=''
+legacy_dir=''
+cleanup() {
+  # A failure during the one-time migration must not discard the old install.
+  if [ -n "$legacy_dir" ] && [ ! -e "$zig_bin_dir" ] && [ ! -L "$zig_bin_dir" ]; then
+    mv "$legacy_dir/$(basename "$zig_bin_dir")" "$zig_bin_dir" || true
+  fi
+  if [ -n "$generation" ] && [ "$(readlink "$zig_bin_dir" 2>/dev/null || true)" != "$(basename "$generation")/$(basename "$zig_bin_dir")" ]; then
+    rm -rf "$generation"
+  fi
+  if [ -n "$tmp_dir" ]; then
+    rm -rf "$tmp_dir"
+  fi
+  rmdir "$lock_dir"
+}
+trap cleanup EXIT
 trap 'exit 1' INT TERM
+
+# Stage on the destination filesystem; no partial extraction is published.
+tmp_dir=$(mktemp -d "$zig_dir/.install-XXXXXX")
 
 if [ -f "$archive_path" ] && ! verify_archive "$archive_path"; then
   echo "discarding Zig archive with invalid SHA-256: $archive_path" >&2
@@ -76,6 +105,10 @@ if [ -f "$archive_path" ] && ! verify_archive "$archive_path"; then
 fi
 
 if [ ! -f "$archive_path" ]; then
+  if [ "${ZIG_OFFLINE:-0}" = 1 ]; then
+    echo "offline Zig install requires a checksum-verified archive: $archive_path" >&2
+    exit 1
+  fi
   # Mirrors (including public Cloudflare R2 buckets/custom domains) must expose
   # BASE_URL/VERSION/ARCHIVE. One HTTPS base URL per line, official source first.
   printf '%s\n' 'https://ziglang.org/download' "${ZIG_DOWNLOAD_MIRRORS:-}" |
@@ -113,8 +146,31 @@ if [ ! -d "$staged_bin_dir/lib" ] || [ "$("$staged_bin_dir/zig" version)" != "$v
   echo "invalid Zig $version distribution" >&2
   exit 1
 fi
-rm -rf "$zig_bin_dir"
-mv "$staged_bin_dir" "$zig_bin_dir"
+# Keep the original PATH layout, but atomically switch a symlink to a complete
+# generation rather than deleting a tree that another build may be using.
+# Do not garbage-collect prior generations here: Zig may resolve its executable
+# to the old real path and still need its standard library.
+generation=$(mktemp -d "$zig_dir/.generation-$zig_target-XXXXXX")
+mv "$staged_bin_dir" "$generation/"
+# mktemp creates mode 0700. Match the original install directory's accessibility.
+chmod 755 "$generation"
+ln -s "$(basename "$generation")/$(basename "$zig_bin_dir")" "$tmp_dir/current"
+
+# One-time migration of a real directory from the previous installer. Do this
+# with no active consumers (see docs/CI.md); keep the old directory on failure.
+if [ -e "$zig_bin_dir" ] && [ ! -L "$zig_bin_dir" ]; then
+  legacy_dir=$(mktemp -d "$zig_dir/.generation-$zig_target-legacy-XXXXXX")
+  mv "$zig_bin_dir" "$legacy_dir/"
+  chmod 755 "$legacy_dir"
+fi
+
+# GNU and BSD mv spell "do not follow the destination directory symlink"
+# differently. Both use rename(2) on the same filesystem.
+if mv --version >/dev/null 2>&1; then
+  mv -fT "$tmp_dir/current" "$zig_bin_dir"
+else
+  mv -fh "$tmp_dir/current" "$zig_bin_dir"
+fi
 
 printf '%s\n' "$zig_bin_dir"
 

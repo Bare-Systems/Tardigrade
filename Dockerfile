@@ -2,6 +2,11 @@
 # See docs/DEPLOYMENT.md for the full Docker deployment workflow and
 # packaging/README.md for current packaging/distribution status.
 
+# Optional named context containing only the pinned compressed Zig archive.
+# A normal standalone build uses this nonempty placeholder stage instead.
+FROM scratch AS zig-seed
+COPY scripts/zig-checksums.txt /zig-checksums.txt
+
 # debian:bookworm-slim, pinned by digest for reproducible builds.
 FROM debian@sha256:913f6706df59a68922d1dd08f78c2476560a8d367897200a6005b00e5f67c2d5 AS build
 
@@ -14,8 +19,18 @@ WORKDIR /src
 COPY . .
 
 # Pin to the same Zig version CI builds/tests against (.github/workflows/ci.yml).
-RUN sh ./scripts/install-zig.sh 0.16.0 /opt/zig \
-    && ln -s "$(find /opt/zig -maxdepth 3 -type f -name zig)" /usr/local/bin/zig
+ARG ZIG_DOWNLOAD_MIRRORS=""
+ARG ZIG_OFFLINE=0
+RUN --mount=type=bind,from=zig-seed,target=/zig-seed \
+    set -eu; \
+    archive="$(sh ./scripts/install-zig.sh --print-cache-path 0.16.0 /opt/zig)"; \
+    seed="/zig-seed/$(basename "$archive")"; \
+    if [ -f "$seed" ]; then \
+        mkdir -p "$(dirname "$archive")"; \
+        cp "$seed" "$archive"; \
+    fi; \
+    zig_dir="$(sh ./scripts/install-zig.sh 0.16.0 /opt/zig)"; \
+    ln -s "$zig_dir/zig" /usr/local/bin/zig
 
 # Default "general" TLS profile: pure-Zig native (#649) — no OpenSSL/libcrypto
 # build dependency for Tardigrade itself (see docs/TLS_DEPENDENCY_POLICY.md).

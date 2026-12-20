@@ -28,7 +28,7 @@ class InstallZigTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                         GITHUB_PATH=str(self.root / "github-path"),
                         REQUEST_LOG=str(self.log), TEST_OS="Darwin", TEST_ARCH="arm64",
-                        ZIG_DOWNLOAD_MIRRORS="", RESPONSES="{}")
+                        ZIG_DOWNLOAD_MIRRORS="", ZIG_OFFLINE="0", RESPONSES="{}")
         self.executable("uname", '#!/bin/sh\ncase "$1" in -s) echo "$TEST_OS";; -m) echo "$TEST_ARCH";; esac\n')
         self.executable("curl", """#!/usr/bin/env python3
 import json, os, pathlib, shutil, sys
@@ -112,6 +112,87 @@ shutil.copyfile(source, out)
         self.install_zig()
         self.assertTrue((installed / "lib/std/std.zig").is_file())
         self.assertEqual(self.requests(), [self.official])
+
+    def test_concurrent_warm_installs_keep_published_generations_usable(self):
+        installed = Path(self.install_zig().stdout.strip())
+        old_generation = installed.resolve()
+        self.env["RESPONSES"] = "{}"
+        # Widen the extraction window to make overlap deterministic.
+        real_tar = shutil.which("tar")
+        self.executable("tar", f'#!/bin/sh\nsleep 1\nexec "{real_tar}" "$@"\n')
+        command = ["sh", str(self.scripts / "install-zig.sh"), "0.16.0", str(self.install)]
+        children = [subprocess.Popen(command, env=self.env, text=True,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    for _ in range(2)]
+        try:
+            for child in children:
+                stdout, stderr = child.communicate(timeout=15)
+                self.assertEqual(child.returncode, 0, stderr)
+                self.assertEqual(Path(stdout.strip()), installed)
+                self.assertEqual(subprocess.check_output([str(installed / "zig"), "version"],
+                                                         text=True).strip(), "0.16.0")
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate()
+        self.assertTrue((old_generation / "lib/std/std.zig").exists())
+        self.assertTrue((installed / "lib/std/std.zig").is_file())
+        self.assertFalse((installed / installed.name).exists())
+        self.assertEqual(self.requests(), [self.official])
+        self.assertFalse(list(installed.parent.glob(".lock-*")))
+        self.assertFalse(list(installed.parent.glob(".install-*")))
+
+    def test_lock_timeout_never_steals_another_installers_lock(self):
+        lock = self.install / "0.16.0" / ".lock-aarch64-macos"
+        lock.mkdir(parents=True)
+        # Exercise the bounded loop without waiting 120 real seconds.
+        self.executable("sleep", "#!/bin/sh\nexit 0\n")
+        result = self.install_zig(success=False)
+        self.assertIn("timed out waiting for Zig install lock", result.stderr)
+        self.assertTrue(lock.is_dir())
+        self.assertEqual(self.requests(), [])
+
+    def test_failed_repair_leaves_existing_generation_published(self):
+        installed = Path(self.install_zig().stdout.strip())
+        old_generation = installed.resolve()
+        self.fixture(reported_version="0.15.0")
+        self.install_zig(success=False)
+        self.assertEqual(installed.resolve(), old_generation)
+        self.assertEqual(subprocess.check_output([str(installed / "zig"), "version"],
+                                                 text=True).strip(), "0.16.0")
+        self.assertFalse(list(installed.parent.glob(".lock-*")))
+        self.assertFalse(list(installed.parent.glob(".install-*")))
+
+    def test_legacy_directory_is_migrated(self):
+        installed = self.install / "0.16.0" / "zig-aarch64-macos-0.16.0"
+        installed.mkdir(parents=True)
+        (installed / "old").touch()
+        self.install_zig()
+        self.assertTrue(installed.is_symlink())
+        self.assertTrue((installed / "lib/std/std.zig").is_file())
+        self.assertFalse((installed / "old").exists())
+
+    def test_offline_seed_is_verified_without_curl(self):
+        cache = self.install / "downloads" / self.archive.name
+        cache.parent.mkdir(parents=True)
+        shutil.copyfile(self.archive, cache)
+        self.env.update(ZIG_OFFLINE="1", RESPONSES="{}")
+        installed = Path(self.install_zig().stdout.strip())
+        self.assertTrue((installed / "lib/std/std.zig").exists())
+        self.assertEqual(self.requests(), [])
+
+    def test_offline_corrupt_or_missing_seed_fails_without_curl(self):
+        cache = self.install / "downloads" / self.archive.name
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(b"untrusted seed")
+        self.env["ZIG_OFFLINE"] = "1"
+        for _ in range(2):
+            result = self.install_zig(success=False)
+            self.assertIn("offline Zig install requires", result.stderr)
+            self.assertFalse(cache.exists())
+            self.assertFalse(list((self.install / "0.16.0").iterdir()))
+        self.assertEqual(self.requests(), [])
 
     def test_failed_official_download_uses_r2_fallback(self):
         r2 = "https://zig.example.r2.dev"

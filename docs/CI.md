@@ -128,9 +128,13 @@ cross-platform restores. Linux and macOS support both x86_64 and ARM64. The
 installer verifies **every** archive, including restored cache hits, against the
 reviewed SHA-256 pins in `scripts/zig-checksums.txt`, sourced from the
 [official Zig download index](https://ziglang.org/download/index.json).
-It extracts into a temporary directory, checks `zig version`, then replaces the
-installation and adds it to PATH. Re-extraction also repairs missing or modified
-files from an earlier local installation. Downloads are bounded by connection,
+It extracts into a temporary directory, checks `zig version`, then atomically
+publishes a symlink to the complete generation and adds the stable path to PATH.
+Re-extraction also repairs missing or modified files from an earlier local installation.
+A per-version/platform lock serializes archive verification and publication with
+a 120-second wait limit. A forced kill can leave a lock directory behind; remove
+`<install-root>/<version>/.lock-<target>` only after confirming no installer is
+running. Downloads are bounded by connection,
 transfer, and low-speed timeouts, with one retry per source. Partial downloads
 and failed extractions are cleaned up. A corrupt cached archive is discarded and
 downloaded again; if an immutable Actions cache entry is corrupt, delete that
@@ -165,6 +169,30 @@ export PATH="$zig_dir:$PATH"
 
 The archive is retained under `<install-root>/downloads/` for verified offline
 reuse. New versions require reviewed checksum pins before they can be installed.
+On migration from a legacy real-directory installation, stop any consumers of
+that root before the first invocation. Later invocations switch the published
+symlink atomically and keep prior generation directories so already-running
+compilers can continue to access their libraries. These directories consume disk
+space; when no installer or compiler is using the root, remove the version
+directory (e.g. `rm -rf .zig/0.16.0`) to reclaim all extracted generations, retaining
+`.zig/downloads/` for offline reinstallation.
+
+The packaging smoke job passes the setup action's verified archive to both Docker
+builds using an isolated BuildKit named context. The build stage resolves its own
+target archive name and runs the checksum-verifying installer with `ZIG_OFFLINE=1`
+so a missing, corrupt, or wrong-platform seed fails the smoke test without
+contacting Zig's download server. The runtime image still excludes the compiler.
+Standalone builds use modern Docker/BuildKit and work without a seed; pass
+`--build-arg ZIG_DOWNLOAD_MIRRORS` to forward the caller's mirror environment.
+To explicitly seed a standalone build, supply a directory containing the
+target's official archive, e.g.:
+
+```bash
+docker build --build-context zig-seed=.zig/downloads --build-arg ZIG_OFFLINE=1 .
+```
+
+Offline mode disables only Zig downloads, not Docker base image or OS package
+retrieval.
 
 ### Provisioning benchmarks
 
@@ -189,6 +217,7 @@ For an isolated local measurement with a fresh temporary install root:
 ```bash
 python3 scripts/benchmark-zig-provisioning.py --warm-runs 3
 python3 scripts/test-install-zig.py # offline regression tests, also in CI's lint job
+python3 scripts/test-release-identity.py # exact release identity checks used in Linux smoke
 ```
 
 Measured on 2026-11-27, macOS Darwin 25.3.0 ARM64, Zig 0.16.0:

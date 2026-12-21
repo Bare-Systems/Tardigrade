@@ -13,6 +13,10 @@ All notable user-facing changes to Tardigrade are documented here.
   Docker smoke builds consume the verified archive in offline mode; local
   provisioning serializes installs and atomically publishes complete generations.
   Linux release identity checks have permanent offline regression coverage.
+- Temporarily restrict automatic validation to Linux (including required full
+  coverage on x86_64 and ARM64); retain direct manual macOS validation and both
+  native macOS release artifact builders. Keep the required CI result strict
+  for every remaining job and correct workflow shell lint findings.
 
 ## [0.9.1] - 2026-11-06
 

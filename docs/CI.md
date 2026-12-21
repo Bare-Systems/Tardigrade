@@ -2,8 +2,11 @@
 
 CI runs in exactly **two modes**. `CHANGELOG.md` picks the mode automatically,
 so ordinary unreleased work gets fast feedback and promoting a numbered
-release runs the complete suite. There is no third tier and no label-driven
-policy. (#944 added `zig build test-fast` as a bounded *local/agent*
+release runs the complete automatic Linux suite. There is no third tier and
+no label-driven policy. Hosted validation is temporarily Linux-only to reduce
+macOS runner contention and repeated toolchain provisioning failures. macOS
+remains supported; release artifact builders and manual macOS checks are
+retained. (#944 added `zig build test-fast` as a bounded *local/agent*
 iteration target -- see CONTRIBUTING.md's "Test performance" section; #945
 wired it, and a curated live-process integration subset, into smoke mode
 itself -- see "What each mode runs" below.)
@@ -19,6 +22,7 @@ only git, never the GitHub API, and runs identically locally.
 | PR, no changelog change / edits only under `## [Unreleased]` | `smoke` |
 | PR adds a numbered heading, e.g. `## [0.7.4] - YYYY-MM-DD`, not present at the merge base | `full` |
 | PR changes the top release to an untagged version | `full` (retries an interrupted release promotion) |
+| Changes to release pipeline inputs (`release.yml` or `scripts/install-trivy.sh`) | `full` (validates publisher repairs) |
 | Push to `main` | same comparison, `before` vs `after`; release promotion = `full` |
 | `workflow_dispatch` `mode=smoke` / `mode=full` | that mode, on any ref |
 | `workflow_dispatch` `mode=auto` | same detector against `origin/main` |
@@ -28,8 +32,9 @@ The comparison is the changelog at the **merge base** versus at head, so a
 release that landed on `main` after the PR branched is not counted as new,
 pre-existing numbered sections and a retained empty `[Unreleased]` heading
 never trigger `full`, and re-dating an existing section does not either. The
-sole retry exception is changing the top release to a version without its
-`vX.Y.Z` tag, which intentionally reruns the missed release promotion.
+retry exception is changing the top release to a version without its
+`vX.Y.Z` tag, which intentionally reruns the missed release promotion. A
+release pipeline input change also selects full validation.
 Ambiguous input (unresolvable refs, shallow clone, missing/empty/heading-less
 changelog, invalid `--override`) **fails the run** instead of guessing
 `smoke`. Try it locally:
@@ -42,6 +47,7 @@ Tests for the detector and the required-result gate:
 
 ```bash
 scripts/test-ci-mode.sh
+python3 scripts/test-ci-platform-policy.py
 ```
 
 ## What each mode runs
@@ -66,25 +72,33 @@ PRs (#945).
 
 **Full** = smoke, but with `test`/`test-integration`/
 `test-integration -Dacme-experimental` run unfiltered instead of the smoke
-subsets above, plus everything else: unit / native-TLS tests on
-`ubuntu-24.04-arm` and `macos-15`, appliance-profile tests (all OSes), the
-Debug/ReleaseSafe/ReleaseFast build matrix, macOS binary audit, PKI
-differential, packaging (DEB/RPM/Docker/install), Homebrew formula smoke,
-performance smoke, crypto benchmarks, H3 resumption/0-RTT peer interop, the
-TLS interop/conformance matrix, Linux/Darwin release-smoke, and the native TLS
-reuse soak. Full also now runs unattended once a week against `main` (see
-"Mode selection" above), not only at release promotion or explicit dispatch.
+subsets above, plus everything else in automatic Linux CI: unit / native-TLS
+tests on `ubuntu-24.04-arm` as well as `ubuntu-latest`, appliance-profile tests
+on both Linux architectures, the six-leg Debug/ReleaseSafe/ReleaseFast build
+matrix, PKI differential, packaging (DEB/RPM/Docker/install), Homebrew formula
+smoke, performance smoke, crypto benchmarks, H3 resumption/0-RTT peer interop,
+the TLS interop/conformance matrix, Linux release smoke, and native TLS reuse
+soak on Linux x86_64 and ARM64. Full runs unattended once a week against
+`main` (see "Mode selection" above), not only at release promotion or explicit
+dispatch.
 
-`ci.yml` calls the substantive jobs from `linux-release-smoke.yml`,
-`darwin-release-smoke.yml`, and `native-tls-reuse-soak.yml` in full mode, so
-their success is required by `CI result`. Those workflows retain their PR path
-filters and manual dispatches for focused standalone runs. Scheduled and
-manual-only workflows (`h3-benchmark`, `pki-differential`, `resumption-soak`,
-`rtt-streaming-regression`, `tls-conformance-full`, `public-homebrew-smoke`,
-`scorecard`) are unchanged. Separately, `release.yml` validates the recorded
-CI decision and auto-promotes only a successful **push-originated** full CI
-release promotion on `main`; a valid smoke decision cleanly skips publication,
-and a manual smoke CI run cannot publish artifacts.
+`ci.yml` calls the substantive jobs from `linux-release-smoke.yml` and
+`native-tls-reuse-soak.yml` in full mode, so their success remains required by
+`CI result`. Those workflows retain their PR path filters and manual
+dispatches for focused standalone runs. The Darwin release smoke is
+dispatch-only; the standalone native TLS reuse soak includes macOS only on
+direct dispatch (not a reusable call from CI). The scheduled public Homebrew
+smoke retains both Linux architectures and install modes; direct dispatch
+also includes Intel and Apple Silicon macOS. Other scheduled/manual workflows
+(`h3-benchmark`, `pki-differential`, `resumption-soak`, `rtt-streaming-regression`,
+`tls-conformance-full`, `scorecard`) remain Linux-only.
+
+Separately, `release.yml` validates the recorded CI decision and auto-promotes
+only a successful **push-originated** full CI release promotion on `main`.
+A valid smoke decision cleanly skips publication, and a manual smoke CI run
+cannot publish artifacts. Both native macOS release builders (Intel and ARM64)
+remain in `release.yml`, with their existing artifact checks; the temporary
+policy applies to validation workflows, not release production.
 
 ## Required check
 
@@ -109,8 +123,38 @@ gh workflow run ci.yml --ref <branch> -f mode=smoke
 gh workflow run ci.yml --ref <branch> -f mode=auto
 ```
 
-The full dispatch calls every full suite listed above. Obsolete runs of the
-same ref are cancelled (`cancel-in-progress`).
+The full dispatch calls the Linux full suites listed above. Obsolete runs of
+the same ref are cancelled (`cancel-in-progress`). For hosted macOS evidence,
+dispatch the focused workflows directly:
+
+```bash
+gh workflow run darwin-release-smoke.yml --ref <branch>
+gh workflow run native-tls-reuse-soak.yml --ref <branch> -f iterations=100
+gh workflow run public-homebrew-smoke.yml --ref <branch> # published release check
+```
+
+The native Darwin smoke still verifies both architectures' archive layouts,
+linkage audits, runtime and installer, plus the Apple Silicon launchd lifecycle.
+The removed automatic macOS unit/listener/reactor/appliance/build checks can
+still be run on a developer Mac using the same targets:
+
+```bash
+zig build test --summary all
+zig build test-integration-native-tls --summary all
+zig build test-websocket-reactor --summary all
+zig build test -Dtls-profile=appliance --summary all
+zig build test-integration-native-tls -Dtls-profile=appliance --summary all
+zig build test-integration-resumption-interop -Dtls-profile=appliance --summary all
+for optimize in Debug ReleaseSafe ReleaseFast; do
+  zig build -Doptimize="$optimize"
+done
+zig build -Doptimize=ReleaseFast -Dtls-profile=general
+./scripts/audit-release-binary.sh --binary zig-out/bin/tardi --profile general \
+  --output /tmp/tardigrade-dependency-inventory-darwin.json
+```
+
+macOS failures outside the release builders no longer block the automatic
+Linux gate; run these checks locally or manually for macOS-sensitive changes.
 
 ## Zig toolchain provisioning
 
@@ -207,9 +251,9 @@ when a later validation step fails. No benchmark jobs or matrix legs are added.
 To collect hosted cold/warm measurements, dispatch the existing full CI workflow
 on the same ref twice and compare the setup summaries on the same platform. An
 exact key must be absent for the first run to be cold; cache scope and concurrent
-jobs may produce a mixture of hits and misses. Full CI covers Linux x86_64/ARM64
-and macOS ARM64; its Darwin release-smoke matrix also covers Intel macOS. The
-warm-cache target is **under 15 seconds**, subject to runner/cache service
+jobs may produce a mixture of hits and misses. Full CI covers Linux x86_64/ARM64;
+dispatch the Darwin release-smoke workflow for ARM64 and Intel macOS
+measurements. The warm-cache target is **under 15 seconds**, subject to runner/cache service
 performance; the timing is reported rather than used as a flaky validation gate.
 
 For an isolated local measurement with a fresh temporary install root:
@@ -251,9 +295,9 @@ that unrelated integration failure is green before treating it as release
 evidence.
 
 The representative smoke path is 19m51s faster than the pre-change PR run,
-or about **62% less wall-clock time**. Smoke omits cross-OS/arch legs, the
-9-way build matrix, packaging, interop, and performance checks; full includes
-them.
+or about **62% less wall-clock time**. Those measurements predate the temporary
+Linux-only policy. Smoke omits additional architecture legs, the full build
+matrix, packaging, interop, and performance checks; full includes them on Linux.
 
 ### #945: smoke-mode `test` / `test-integration` reduction
 

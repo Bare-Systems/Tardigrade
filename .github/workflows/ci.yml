@@ -17,7 +17,7 @@ on:
         default: auto
   # #945: an unreleased `main` can drift for weeks of smoke-only PRs between
   # numbered releases; this catches a feature-branch regression that smoke
-  # mode doesn't exercise (cross-OS/arch, appliance profile, build matrix,
+  # mode doesn't exercise (cross-architecture, appliance profile, build matrix,
   # packaging, interop, perf) before it is only discovered at the next
   # release promotion. An explicit `mode=full` dispatch (above) remains
   # available on demand; this just adds an unattended weekly floor.
@@ -29,6 +29,8 @@ on:
 #   full   a new `## [X.Y.Z]` changelog heading vs the base, an untagged top
 #          release retry, a manual `mode=full` dispatch, or the scheduled
 #          weekly run against `main` (#945).
+# Hosted validation is temporarily Linux-only; manual macOS smoke/soak and
+# release artifact builders remain available in their own workflows.
 # `ci-result` is the single stable branch-protection-required check.
 permissions:
   contents: read
@@ -49,7 +51,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
-      os_matrix: ${{ steps.mode.outputs.mode == 'full' && '["ubuntu-latest","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-latest"]' }}
+      os_matrix: ${{ steps.mode.outputs.mode == 'full' && '["ubuntu-latest","ubuntu-24.04-arm"]' || '["ubuntu-latest"]' }}
 
     steps:
       - name: Checkout
@@ -100,14 +102,6 @@ jobs:
     with:
       mode: full
 
-  darwin-release-smoke:
-    name: Darwin release smoke
-    needs: mode
-    if: needs.mode.outputs.mode == 'full'
-    uses: $/.github/workflows/darwin-release-smoke.yml
-    with:
-      mode: full
-
   native-tls-reuse-soak:
     name: Native TLS reuse soak
     needs: mode
@@ -151,6 +145,9 @@ jobs:
 
       - name: Test CI mode detector and required-result gate (#806)
         run: ./scripts/test-ci-mode.sh
+
+      - name: Test workflow platform and gate policy
+        run: python3 scripts/test-ci-platform-policy.py
 
       - name: Test Zig provisioning failure paths (offline)
         run: python3 scripts/test-install-zig.py
@@ -286,45 +283,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  dependency-audit-darwin:
-    name: Production binary audit (macOS)
-    needs: mode
-    if: needs.mode.outputs.mode == 'full'
-    runs-on: macos-15
-    timeout-minutes: 25
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Zig
-        uses: $/.github/actions/setup-zig
-        with:
-          mirrors: ${{ vars.ZIG_DOWNLOAD_MIRRORS }}
-
-      - name: Build general profile (default, no OpenSSL since #649)
-        run: zig build -Doptimize=ReleaseFast -Dtls-profile=general
-
-      - name: Audit general artifact linkage
-        run: |
-          ./scripts/audit-release-binary.sh \
-            --binary zig-out/bin/tardi \
-            --profile general \
-            --output "$RUNNER_TEMP/dependency-inventory-darwin-general.json"
-
-      - name: Upload dependency inventory
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dependency-inventory-darwin
-          path: ${{ runner.temp }}/dependency-inventory-darwin-general.json
-          if-no-files-found: error
-          retention-days: 14
-
   # ── Unit tests ────────────────────────────────────────────────────────────────
-  # Runs unit tests across platforms. Required on every PR and push.
+  # Runs Linux unit tests (x86_64 in smoke, also ARM64 in full). Required on every PR and push.
   test:
     name: Test (${{ matrix.os }})
     needs: mode
@@ -342,7 +302,6 @@ jobs:
           persist-credentials: false
 
       - name: Install system dependencies
-        if: runner.os == 'Linux'
         run: sudo apt-get install -y libssl-dev
 
       - name: Install Zig
@@ -393,8 +352,8 @@ jobs:
         run: zig build test-integration-init --summary all --error-style verbose
 
   # WebSocket reactor foundation (#826): a fast, targeted gate for the sharded
-  # readiness/handoff/capacity tests on both supported readiness platforms
-  # (Linux and macOS), independent of the full unit suite's runtime.
+  # readiness/handoff/capacity tests on Linux, independent of the full unit
+  # suite's runtime. The same target remains available locally on macOS.
   websocket-reactor:
     name: WebSocket reactor (${{ matrix.os }})
     needs: mode
@@ -403,7 +362,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest]
 
     steps:
       - name: Checkout
@@ -442,7 +401,6 @@ jobs:
         include:
           - os: ubuntu-latest
           - os: ubuntu-24.04-arm
-          - os: macos-15
 
     steps:
       - name: Checkout
@@ -456,7 +414,6 @@ jobs:
       # TLS profile, since it's test/interop-only and was never tied to
       # production linkage.
       - name: Install system dependencies
-        if: runner.os == 'Linux'
         run: sudo apt-get install -y openssl libssl-dev
 
       - name: Install Zig
@@ -484,38 +441,14 @@ jobs:
       - name: Run native TLS listener integration tests
         run: zig build test-integration-native-tls -Dtls-profile=appliance --summary all --error-style verbose
 
-      # The full integration suite includes timing-sensitive assertions (e.g.
-      # graceful-shutdown-under-load bounds) that this repo's pre-existing
-      # `integration-tests` job below already scopes to Linux only, to avoid
-      # macOS GitHub Actions runners' higher scheduling variance. Match that
-      # precedent here rather than gating this PR-blocking job on a class of
-      # flakiness the project has already chosen not to block merges on.
+      # The full integration suite includes the resumption/0-RTT interop,
+      # restart and soak tests on Linux. Local macOS developers can still
+      # run the focused test-integration-resumption-interop target.
       - name: Run full integration suite (appliance profile)
-        if: runner.os == 'Linux'
         run: zig build test-integration -Dtls-profile=appliance --summary all --error-style verbose
 
-      # #369 stable smoke subset: external OpenSSL interop, real process
-      # restart, and a short reconnect soak. The `interop.`/`restart.`/
-      # `soak.`-filtered tests it runs already live in the same
-      # tests/integration.zig file the unfiltered "Run full integration
-      # suite" step above executes on Linux, so running this step there
-      # too would just repeat them for no benefit; this step exists
-      # specifically to give macOS (which the full suite deliberately
-      # skips for scheduling-variance reasons -- see the comment above)
-      # the coverage that Linux already gets from the full suite. The
-      # heavier soak/restart-loop variant runs on its own schedule (see
-      # resumption-soak.yml) rather than blocking PRs.
-      - name: Run resumption/0-RTT interop, restart, and soak smoke suite
-        if: runner.os != 'Linux'
-        run: zig build test-integration-resumption-interop -Dtls-profile=appliance --summary all --error-style verbose
-
-      # Resumable OpenSSL session files (and the generated alternate
-      # credential's private key) belong under $TMPDIR, never under the
-      # cached .zig-cache tree -- this is a cheap invariant check for that,
-      # independent of whether the test suite's own best-effort per-file
-      # cleanup ran on every exit path. Runs on every OS: Linux exercises
-      # these tests via the full suite above, macOS via the filtered step
-      # above.
+      # Resumable OpenSSL session files and the alternate credential's private
+      # key belong under $TMPDIR, never under the cached .zig-cache tree.
       - name: Verify no OpenSSL interop secrets leaked into the Zig cache
         run: |
           leaked=$(find .zig-cache -iname 'interop-*.sess' -o -iname 'interop-restart-key-*.pem' -o -iname 'interop-*-ticket-keys.json' 2>/dev/null)
@@ -681,8 +614,8 @@ jobs:
   # ReleaseFast confirms production artifact parity. No OpenSSL development
   # headers are installed on any leg (#649): the default `zig build` is a
   # production-only build on every profile and must not need them, and this
-  # job's matrix already covers the platforms #649's validation requires
-  # (Linux x86_64, Linux ARM64, macOS).
+  # automatic matrix covers Linux x86_64 and ARM64; macOS builds are
+  # validated locally and through the separate manual/release workflows.
   build:
     name: Build (${{ matrix.os }}, ${{ matrix.optimize }})
     needs: mode
@@ -692,7 +625,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
         optimize: [Debug, ReleaseSafe, ReleaseFast]
 
     steps:
@@ -1379,7 +1312,6 @@ jobs:
       - format
       - lint
       - dependency-audit
-      - dependency-audit-darwin
       - test
       - websocket-reactor
       - test-appliance
@@ -1400,7 +1332,6 @@ jobs:
       - h3-mtls-interop
       - h1-h2-mtls-interop
       - linux-release-smoke
-      - darwin-release-smoke
       - native-tls-reuse-soak
 
     steps:
@@ -1420,10 +1351,10 @@ jobs:
           OPTIONAL_JOBS: dependency-review
           PR_JOBS: dependency-review
           FULL_JOBS: >-
-            dependency-audit-darwin test-appliance pki-differential build
+            test-appliance pki-differential build
             packaging-smoke homebrew-formula-smoke perf-smoke crypto-bench
             h3-resumption-interop tls-conformance-matrix linux-release-smoke
-            darwin-release-smoke native-tls-reuse-soak
+            native-tls-reuse-soak
         run: |
           printf '%s' "$NEEDS" >"$RUNNER_TEMP/needs.json"
           ./scripts/ci-gate.sh "$MODE" "$RUNNER_TEMP/needs.json" "${{ github.event_name }}"

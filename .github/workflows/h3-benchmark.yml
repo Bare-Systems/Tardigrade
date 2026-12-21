@@ -77,7 +77,7 @@ jobs:
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/h3-benchmark-artifacts"
-          cp -r benchmarks/competitive/results/h3-ci-run/. "$RUNNER_TEMP/h3-benchmark-artifacts/" 2>/dev/null || true
+          cp -R benchmarks/competitive/results/h3-ci-run/. "$RUNNER_TEMP/h3-benchmark-artifacts/" 2>/dev/null || true
 
       - name: Upload benchmark results
         if: always()

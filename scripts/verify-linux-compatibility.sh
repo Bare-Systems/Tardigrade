@@ -10,7 +10,7 @@ image="$1"
 archive_dir=$(cd "$(dirname "$2")" && pwd -P)
 archive="$archive_dir/$(basename "$2")"
 expected_version="$3"
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 
 test -f "$archive" || { echo "archive not found: $archive" >&2; exit 2; }
 

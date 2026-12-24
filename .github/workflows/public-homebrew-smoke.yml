@@ -25,23 +25,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            install_mode: qualified
-          - os: macos-15
-            install_mode: tap-short
-          - os: macos-15-intel
-            install_mode: qualified
-          - os: macos-15-intel
-            install_mode: tap-short
-          - os: ubuntu-latest
-            install_mode: qualified
-          - os: ubuntu-latest
-            install_mode: tap-short
-          - os: ubuntu-24.04-arm
-            install_mode: qualified
-          - os: ubuntu-24.04-arm
-            install_mode: tap-short
+        # The scheduled check remains on both Linux architectures; a direct
+        # manual dispatch additionally exercises the two macOS architectures.
+        os: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' &&
+          '["ubuntu-latest","ubuntu-24.04-arm","macos-15","macos-15-intel"]' ||
+          '["ubuntu-latest","ubuntu-24.04-arm"]') }}
+        install_mode: [qualified, tap-short]
 
     steps:
       - name: Checkout

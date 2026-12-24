@@ -17,8 +17,11 @@ on:
       - "build.zig"
       - "build.zig.zon"
       - "src/**"
+      - ".github/actions/setup-zig/**"
+      - "scripts/zig-checksums.txt"
       - "scripts/install-zig.sh"
       - "scripts/verify-linux-compatibility.sh"
+      - "scripts/verify-release-identity.sh"
       - "scripts/audit-release-binary.sh"
       - "scripts/package-release-archive.sh"
       - "packaging/**"
@@ -85,7 +88,9 @@ jobs:
 
       - name: Install Zig
         if: github.event_name != 'workflow_dispatch' || inputs.mode == 'full'
-        run: sh ./scripts/install-zig.sh 0.16.0
+        uses: $/.github/actions/setup-zig
+        with:
+          mirrors: ${{ vars.ZIG_DOWNLOAD_MIRRORS }}
 
       - name: Print Zig version
         if: github.event_name != 'workflow_dispatch' || inputs.mode == 'full'

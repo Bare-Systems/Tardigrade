@@ -27,7 +27,11 @@ release gates for the same evidence.
   `./scripts/test-docker-image.sh`, and generated/local Homebrew formula
   smoke through `./scripts/test-homebrew-formula.sh`.
 - Reduced TLS conformance in `ci.yml`: `scripts/interop/run-tls-interop.sh
-  --profile ci`, Linux/Darwin release-smoke, and the native TLS reuse soak.
+  --profile ci`, Linux release smoke, and the Linux native TLS reuse soak.
+- During the temporary Linux-only CI policy, run Darwin release smoke and
+  macOS-sensitive regressions locally or by direct workflow dispatch as described
+  in [CI.md](CI.md). Intel and ARM64 macOS release builders and their artifact
+  checks remain in the release pipeline.
 
 ### Required On Main
 
@@ -84,8 +88,9 @@ release gates for the same evidence.
 
 ### Scheduled / Weekly
 
-- `Public Homebrew Smoke` runs weekly across macOS Intel, macOS Apple Silicon,
-  Linux x86_64, Linux arm64, and both supported install modes.
+- `Public Homebrew Smoke` runs weekly across Linux x86_64 and Linux arm64 in
+  both supported install modes. A direct manual dispatch also checks Intel and
+  Apple Silicon macOS.
 - `TLS conformance/interop hardening (full profile)` runs weekly and manually.
   It runs the full OpenSSL + GnuTLS matrix plus the pinned external H3 peer and
   requires zero FAIL and zero unexplained SKIP.

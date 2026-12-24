@@ -1,8 +1,21 @@
 #!/bin/sh
 set -eu
 
+# --print-cache-path resolves the exact distribution archive without I/O so CI
+# can restore it before installation. The normal stdout contract is unchanged.
+print_cache_path=false
+if [ "${1:-}" = "--print-cache-path" ]; then
+  print_cache_path=true
+  shift
+fi
 version="${1:-0.16.0}"
 install_root="${2:-$PWD/.zig}"
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+case "$install_root" in
+  /*) ;;
+  *) install_root="$PWD/$install_root" ;;
+esac
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -28,36 +41,135 @@ esac
 zig_dir="$install_root/$version"
 zig_target="$zig_arch-$zig_os"
 zig_bin_dir="$zig_dir/zig-$zig_target-$version"
-zig_bin="$zig_bin_dir/zig"
+archive="zig-$zig_target-$version.tar.xz"
+archive_path="$install_root/downloads/$archive"
+expected_sha256=$(awk -v archive="$archive" '$2 == archive { print $1 }' "$script_dir/zig-checksums.txt")
+if [ "${#expected_sha256}" -ne 64 ]; then
+  echo "no pinned Zig checksum for $version ($zig_target)" >&2
+  exit 1
+fi
 
-if [ ! -x "$zig_bin" ]; then
-  archive="zig-$zig_target-$version.tar.xz"
-  url="https://ziglang.org/download/$version/$archive"
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+if "$print_cache_path"; then
+  printf '%s\n' "$archive_path"
+  exit 0
+fi
 
-  mkdir -p "$zig_dir"
-  # Bound every attempt so a stalled mirror connection cannot consume a CI
-  # job's whole time limit: three attempts plus backoff stay under 8 minutes,
-  # inside the shortest (10 minute) job that runs this script.  A shell loop
-  # rather than `--retry`, so --max-time stalls are retried on old curls too.
-  attempt=1
-  max_attempts=3
-  until curl -fsSL \
-    --connect-timeout 20 \
-    --speed-limit 102400 --speed-time 30 \
-    --max-time 150 \
-    "$url" -o "$tmp_dir/$archive"; do
-    rm -f "$tmp_dir/$archive"
-    if [ "$attempt" -ge "$max_attempts" ]; then
-      echo "failed to download $url after $max_attempts attempts" >&2
-      exit 1
-    fi
-    echo "download attempt $attempt of $max_attempts failed; retrying" >&2
-    sleep $((attempt * 5))
-    attempt=$((attempt + 1))
-  done
-  tar -xJf "$tmp_dir/$archive" -C "$zig_dir"
+verify_archive() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha256=$(sha256sum "$1" | awk '{print $1}')
+  else
+    actual_sha256=$(shasum -a 256 "$1" | awk '{print $1}')
+  fi
+  [ "$actual_sha256" = "$expected_sha256" ]
+}
+
+mkdir -p "$zig_dir" "$install_root/downloads"
+# Serialize only callers sharing this version/platform. mkdir is atomic on
+# Linux and macOS; never steal a lock from a possibly still-running installer.
+lock_dir="$zig_dir/.lock-$zig_target"
+waited=0
+until mkdir "$lock_dir" 2>/dev/null; do
+  if [ "$waited" -ge 120 ]; then
+    echo "timed out waiting for Zig install lock: $lock_dir" >&2
+    exit 1
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+
+tmp_dir=''
+generation=''
+legacy_dir=''
+cleanup() {
+  # A failure during the one-time migration must not discard the old install.
+  if [ -n "$legacy_dir" ] && [ ! -e "$zig_bin_dir" ] && [ ! -L "$zig_bin_dir" ]; then
+    mv "$legacy_dir/$(basename "$zig_bin_dir")" "$zig_bin_dir" || true
+  fi
+  if [ -n "$generation" ] && [ "$(readlink "$zig_bin_dir" 2>/dev/null || true)" != "$(basename "$generation")/$(basename "$zig_bin_dir")" ]; then
+    rm -rf "$generation"
+  fi
+  if [ -n "$tmp_dir" ]; then
+    rm -rf "$tmp_dir"
+  fi
+  rmdir "$lock_dir"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# Stage on the destination filesystem; no partial extraction is published.
+tmp_dir=$(mktemp -d "$zig_dir/.install-XXXXXX")
+
+if [ -f "$archive_path" ] && ! verify_archive "$archive_path"; then
+  echo "discarding Zig archive with invalid SHA-256: $archive_path" >&2
+  rm -f "$archive_path"
+fi
+
+if [ ! -f "$archive_path" ]; then
+  if [ "${ZIG_OFFLINE:-0}" = 1 ]; then
+    echo "offline Zig install requires a checksum-verified archive: $archive_path" >&2
+    exit 1
+  fi
+  # Mirrors (including public Cloudflare R2 buckets/custom domains) must expose
+  # BASE_URL/VERSION/ARCHIVE. One HTTPS base URL per line, official source first.
+  printf '%s\n' 'https://ziglang.org/download' "${ZIG_DOWNLOAD_MIRRORS:-}" |
+    while IFS= read -r base_url; do
+      case "$base_url" in
+        '') continue ;;
+        https://*) ;;
+        *) echo "Zig mirror must use HTTPS: $base_url" >&2; continue ;;
+      esac
+      echo "downloading Zig $version ($zig_target) from ${base_url%/}" >&2
+      if curl --fail --location --silent --show-error \
+        --proto '=https' --proto-redir '=https' \
+        --connect-timeout 5 --max-time 45 --speed-limit 1024 --speed-time 15 \
+        --retry 1 --retry-delay 1 --retry-max-time 50 \
+        "${base_url%/}/$version/$archive" -o "$tmp_dir/$archive"; then
+        if verify_archive "$tmp_dir/$archive"; then
+          mv "$tmp_dir/$archive" "$archive_path"
+          break
+        fi
+        echo "Zig archive SHA-256 mismatch from ${base_url%/}" >&2
+      fi
+      rm -f "$tmp_dir/$archive"
+    done
+  if [ ! -f "$archive_path" ]; then
+    echo "could not download a checksum-verified Zig $version distribution" >&2
+    exit 1
+  fi
+fi
+
+# Re-extract even on cache hits: every installed byte comes from the pinned
+# official archive, including lib/, headers, and runtime files, not just zig.
+tar -xJf "$archive_path" -C "$tmp_dir"
+staged_bin_dir="$tmp_dir/zig-$zig_target-$version"
+if [ ! -d "$staged_bin_dir/lib" ] || [ "$("$staged_bin_dir/zig" version)" != "$version" ]; then
+  echo "invalid Zig $version distribution" >&2
+  exit 1
+fi
+# Keep the original PATH layout, but atomically switch a symlink to a complete
+# generation rather than deleting a tree that another build may be using.
+# Do not garbage-collect prior generations here: Zig may resolve its executable
+# to the old real path and still need its standard library.
+generation=$(mktemp -d "$zig_dir/.generation-$zig_target-XXXXXX")
+mv "$staged_bin_dir" "$generation/"
+# mktemp creates mode 0700. Match the original install directory's accessibility.
+chmod 755 "$generation"
+ln -s "$(basename "$generation")/$(basename "$zig_bin_dir")" "$tmp_dir/current"
+
+# One-time migration of a real directory from the previous installer. Do this
+# with no active consumers (see docs/CI.md); keep the old directory on failure.
+if [ -e "$zig_bin_dir" ] && [ ! -L "$zig_bin_dir" ]; then
+  legacy_dir=$(mktemp -d "$zig_dir/.generation-$zig_target-legacy-XXXXXX")
+  mv "$zig_bin_dir" "$legacy_dir/"
+  chmod 755 "$legacy_dir"
+fi
+
+# GNU and BSD mv spell "do not follow the destination directory symlink"
+# differently. Both use rename(2) on the same filesystem.
+if mv --version >/dev/null 2>&1; then
+  mv -fT "$tmp_dir/current" "$zig_bin_dir"
+else
+  mv -fh "$tmp_dir/current" "$zig_bin_dir"
 fi
 
 printf '%s\n' "$zig_bin_dir"

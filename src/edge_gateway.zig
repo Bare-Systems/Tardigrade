@@ -11984,6 +11984,11 @@ const PlaintextSocketStream = struct {
         if (n >= 0) return @intCast(n);
         return switch (std.posix.errno(n)) {
             .AGAIN, .INTR => error.WouldBlock,
+            // A Linux socketpair peer closing with unread bytes resets
+            // the connection. POLLIN/HUP can make readiness() bypass the
+            // adapter's POLLERR handling and reach read() here. This is
+            // a plaintext fixture with no TLS records to truncate.
+            .CONNRESET => error.EndOfStream,
             else => error.SocketReadFailed,
         };
     }
@@ -12287,6 +12292,8 @@ const LiveSessionHookCtx = struct {
     allocator: std.mem.Allocator,
     attach_path: []const u8,
     consumer_thread: ?std.Thread = null,
+    // Written by the consumer and inspected only after joining it.
+    observed_terminal: ?http.h2_stream_session.TerminalReason = null,
 
     fn shouldAttach(raw: ?*anyopaque, ps: *const Http2PendingStream) bool {
         const self: *LiveSessionHookCtx = @ptrCast(@alignCast(raw.?));
@@ -12304,6 +12311,10 @@ const LiveSessionHookCtx = struct {
         while (true) {
             switch (session.read(&buf)) {
                 .data => |n| _ = session.write(buf[0..n]) catch break,
+                .closed => |reason| {
+                    self.observed_terminal = reason;
+                    break;
+                },
                 else => break,
             }
         }
@@ -13947,13 +13958,66 @@ test "H2 live: a stalled client reader does not unbound the session's outbound m
     testJoinOnce(&hook_ctx.consumer_thread);
 }
 
+test "H2 live: an abrupt client disconnect (no GOAWAY) with unread peer data preserves the disconnect error" {
+    const fds = try testH2SocketPair();
+    const server_fd = fds[0];
+    const client_fd = fds[1];
+    defer _ = std.c.close(server_fd);
+    var client_open = true;
+    defer {
+        if (client_open) _ = std.c.close(client_fd);
+    }
+    try testSetFdNonBlocking(server_fd);
+
+    var server_stream = PlaintextSocketStream{ .fd = server_fd };
+    const inner = http.encrypted_stream_connection.EncryptedStreamHttpConnection.initWithFd(server_stream.stream(), server_fd);
+    var adapter = WaitingEncryptedHttpConnection.init(inner, 10_000, 10_000);
+
+    // Force the race deterministically: leave bytes (such as H2's
+    // WINDOW_UPDATE) in the peer's receive queue before it closes.
+    const unread: []const u8 = "unread";
+    try std.testing.expectEqual(@as(isize, @intCast(unread.len)), std.c.write(server_fd, unread.ptr, unread.len));
+    const close_result = std.c.close(client_fd);
+    client_open = false;
+    try std.testing.expectEqual(@as(c_int, 0), close_result);
+
+    var buf: [1]u8 = undefined;
+    if (builtin.os.tag == .linux) {
+        // The pending reset is readable, so this exercises the direct
+        // encrypted-stream read path rather than waitFor's POLLERR path.
+        try std.testing.expect(server_stream.stream().readiness().can_read_plaintext);
+        try std.testing.expectError(error.EndOfStream, adapter.read(&buf));
+    } else {
+        // Other kernels may report an orderly EOF instead of ECONNRESET.
+        if (adapter.read(&buf)) |n| {
+            try std.testing.expectEqual(@as(usize, 0), n);
+        } else |err| {
+            try std.testing.expect(isBenignDisconnect(err));
+        }
+    }
+
+    // A genuine read failure is still distinguishable from peer closure.
+    var invalid_stream = PlaintextSocketStream{ .fd = -1 };
+    try std.testing.expectError(error.SocketReadFailed, PlaintextSocketStream.read(&invalid_stream, &buf));
+}
+
 test "H2 live: an abrupt client disconnect (no GOAWAY) settles the active session as connection_closed without leaking (#867)" {
+    // Exercise peer-close / queued-credit orderings repeatedly without
+    // sleeps, retrying failures, or a separate test compilation in CI.
+    for (0..8) |_| try testH2AbruptDisconnect();
+}
+
+fn testH2AbruptDisconnect() !void {
     const allocator = std.testing.allocator;
 
     const fds = try testH2SocketPair();
     const server_fd = fds[0];
     const client_fd = fds[1];
     defer _ = std.c.close(server_fd);
+    var client_open = true;
+    defer {
+        if (client_open) _ = std.c.close(client_fd);
+    }
     try testSetFdNonBlocking(server_fd);
 
     var server_stream = PlaintextSocketStream{ .fd = server_fd };
@@ -14021,23 +14085,24 @@ test "H2 live: an abrupt client disconnect (no GOAWAY) settles the active sessio
 
     // No GOAWAY, no FIN: just slam the socket shut, as a crashed or
     // force-killed client would.
-    _ = std.c.close(client_fd);
+    const close_result = std.c.close(client_fd);
+    client_open = false;
+    try std.testing.expectEqual(@as(c_int, 0), close_result);
 
     testJoinOnce(&server_thread);
-    // An abrupt close can surface either as a clean return (the next read
-    // sees EOF first) or as a benign write-side error (a queued
-    // receive-credit WINDOW_UPDATE loses its race against the close) --
-    // both are `isBenignDisconnect` outcomes the production caller already
-    // treats as ordinary teardown, never as a crash or a hang.
+    // The next operation can see EOF, a reset, or a benign write-side
+    // error if a queued receive-credit WINDOW_UPDATE races the close.
     server_ctx.result catch |err| {
-        // `error.SocketWriteFailed` is this file's `PlaintextSocketStream`
-        // test shim's name for exactly the same underlying EPIPE condition
-        // `isBenignDisconnect` already recognizes as `error.BrokenPipe` in
-        // production's real socket/TLS stack: a queued receive-credit
-        // WINDOW_UPDATE write losing its race against the close.
-        try std.testing.expect(isBenignDisconnect(err) or err == error.SocketWriteFailed);
+        // SocketWriteFailed is the plaintext fixture's EPIPE fallback.
+        // Preserve the existing acceptance criteria; report any other
+        // failure by name instead of losing it in a boolean assertion.
+        if (!isBenignDisconnect(err) and err != error.SocketWriteFailed) {
+            std.debug.print("unexpected H2 abrupt-disconnect error: {s}\n", .{@errorName(err)});
+            return err;
+        }
     };
     testJoinOnce(&hook_ctx.consumer_thread);
+    try std.testing.expectEqual(@as(?http.h2_stream_session.TerminalReason, .connection_closed), hook_ctx.observed_terminal);
 }
 
 test "H2 live: graceful shutdown settles the active session as shutdown without leaking (#867)" {

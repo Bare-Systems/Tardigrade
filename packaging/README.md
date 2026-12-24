@@ -14,7 +14,7 @@ versus what is a local-build-only tool.
 | DEB (`packaging/deb/build.sh`) | **Supported, published** | Built for `amd64`/`arm64` from the same release binaries as the `.tar.gz` archives and attached to every GitHub release; also usable as a local builder. The packaged binary's native identity is always proven with `scripts/audit-release-binary.sh` — self-audited when the binary is host-executable, or via a SHA-256-bound `--audit-inventory` file for cross-architecture packaging — never by a caller-supplied backend flag (#650). Every package declares no OpenSSL runtime dependency; there is no other production backend to package. |
 | RPM (`packaging/rpm/build.sh`) | **Supported, published** | Same treatment as DEB, for `x86_64`/`aarch64`, including the native-identity audit and no OpenSSL runtime dependency (#650). Built from the same Linux release binary as the archives. The release workflow pins Linux builds to glibc 2.28 and gates the exact x86_64 archive on Ubuntu 22.04 and Rocky Linux 9 before publication. |
 | systemd unit (`packaging/systemd/tardigrade.service`) | **Supported** | Installed and structurally validated (unit file text/layout, permissions) by both the DEB and RPM smoke tests. Neither test boots systemd or exercises a real start/status/reload/stop lifecycle — see [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md#the-systemd-units-pidcontrol-path-contract) for the unit contract these assertions check. |
-| launchd plist (`packaging/launchd/io.baresystems.tardigrade.plist`) | **CI-validated user LaunchAgent template** | The Darwin release-smoke workflow renders the checked-in host-style `/usr/local/...` template into an isolated prefix on the `macos-15` Apple Silicon runner, stages the native Darwin archive's `tardi` binary plus `tardigrade -> tardi` compatibility alias, and proves a real `launchctl bootstrap` -> readiness/request -> `bootout` lifecycle in the current user's launchd domain. |
+| launchd plist (`packaging/launchd/io.baresystems.tardigrade.plist`) | **Manually validated user LaunchAgent template** | The dispatch-only Darwin release-smoke workflow renders the checked-in host-style `/usr/local/...` template into an isolated prefix on the `macos-15` Apple Silicon runner, stages the native Darwin archive's `tardi` binary plus `tardigrade -> tardi` compatibility alias, and proves a real `launchctl bootstrap` -> readiness/request -> `bootout` lifecycle in the current user's launchd domain. |
 | Homebrew (`packaging/homebrew/tardigrade.rb`) | **Rendered from a native release** | `scripts/update-homebrew-formula.sh --tag <tag>` renders the formula from one release tag, verifies the referenced archives exist in that release, and validates each platform's dependency inventory proves native, OpenSSL-free artifact status before writing anything. `packaging/homebrew/tardigrade.rb` here is the canonical rendered source; publishing it to `Bare-Systems/homebrew-tap/Formula/tardigrade.rb` is a separate, explicit step. #466, not this document, owns the public tap. |
 | Docker / OCI image | **Local build supported, not published** | Root [`Dockerfile`](../Dockerfile) and [`compose.yaml`](../compose.yaml) build a runtime image locally; smoke-tested via `scripts/test-docker-image.sh` in the `packaging-smoke` CI job, which extracts the exact runtime binary and audits it with `scripts/audit-release-binary.sh` rather than trusting the Dockerfile text. Neither build stage installs OpenSSL/libcrypto for Tardigrade (#650). No registry-published image or container-publishing workflow exists. See [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md) for the full workflow. |
 
@@ -368,8 +368,8 @@ the expected release identity, audit installed-binary linkage, and exercise
 `init static`, `check`, `run`, a static GET, `/health`, and clean SIGINT
 shutdown. If `--expected-version` is omitted, the script resolves the latest
 stable GitHub release independently of the tap under test.
-`.github/workflows/public-homebrew-smoke.yml` runs this as a manual/scheduled
-post-release smoke on macOS and Linux.
+`.github/workflows/public-homebrew-smoke.yml` runs this as a scheduled
+post-release smoke on Linux and via direct manual dispatch on Linux and macOS.
 
 ## Service files
 
@@ -378,7 +378,7 @@ Pre-built service files for host-native installs:
 | File | Purpose |
 |---|---|
 | [`systemd/tardigrade.service`](systemd/tardigrade.service) | systemd service unit (Linux) |
-| [`launchd/io.baresystems.tardigrade.plist`](launchd/io.baresystems.tardigrade.plist) | launchd user LaunchAgent plist (macOS) validated by `.github/workflows/darwin-release-smoke.yml` on `macos-15` |
+| [`launchd/io.baresystems.tardigrade.plist`](launchd/io.baresystems.tardigrade.plist) | launchd user LaunchAgent plist (macOS) validated by manual dispatch of `.github/workflows/darwin-release-smoke.yml` on `macos-15` |
 
 ### launchd validation scope
 

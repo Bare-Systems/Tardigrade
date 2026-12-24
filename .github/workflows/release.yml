@@ -204,7 +204,9 @@ jobs:
         run: sudo apt-get install -y rpm
 
       - name: Install Zig
-        run: sh ./scripts/install-zig.sh 0.16.0
+        uses: $/.github/actions/setup-zig
+        with:
+          mirrors: ${{ vars.ZIG_DOWNLOAD_MIRRORS }}
 
       - name: Print Zig version
         run: zig version
@@ -340,13 +342,13 @@ jobs:
           test -n "$rpm_path"
 
           deb_requires="$(dpkg-deb -f "$deb_path" Depends 2>/dev/null || true)"
-          if printf '%s\n' "$deb_requires" | grep -qiE 'libssl|libcrypto|openssl'; then
+          if grep -qiE 'libssl|libcrypto|openssl' <<< "$deb_requires"; then
             echo "native DEB unexpectedly declares an OpenSSL dependency: $deb_requires" >&2
             exit 1
           fi
 
           rpm_requires="$(rpm -qp --requires "$rpm_path")"
-          if printf '%s\n' "$rpm_requires" | grep -qiE 'libssl|libcrypto|openssl'; then
+          if grep -qiE 'libssl|libcrypto|openssl' <<< "$rpm_requires"; then
             echo "native RPM unexpectedly declares an OpenSSL dependency:" >&2
             printf '%s\n' "$rpm_requires" >&2
             exit 1

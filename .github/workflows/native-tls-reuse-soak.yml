@@ -61,13 +61,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: Linux x86_64
-            os: ubuntu-latest
-          - label: Linux ARM64
-            os: ubuntu-24.04-arm
-          - label: macOS ARM64
-            os: macos-15
+        # Reusable calls always supply inputs.mode, including from a manual
+        # CI dispatch. Only a direct dispatch of this workflow adds macOS.
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.mode == '' &&
+          '[{"label":"Linux x86_64","os":"ubuntu-latest"},{"label":"Linux ARM64","os":"ubuntu-24.04-arm"},{"label":"macOS ARM64","os":"macos-15"}]' ||
+          '[{"label":"Linux x86_64","os":"ubuntu-latest"},{"label":"Linux ARM64","os":"ubuntu-24.04-arm"}]') }}
 
     steps:
       - name: Checkout
@@ -76,7 +75,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: sh ./scripts/install-zig.sh 0.16.0
+        uses: $/.github/actions/setup-zig
+        with:
+          mirrors: ${{ vars.ZIG_DOWNLOAD_MIRRORS }}
 
       - name: Print platform and toolchain evidence
         run: |

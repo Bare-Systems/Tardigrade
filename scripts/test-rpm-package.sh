@@ -43,7 +43,14 @@ fi
 # Zig's binary is statically linked, but it still needs its adjacent lib dir.
 ZIG_BIN="${ZIG_BIN:-$(command -v zig 2>/dev/null || true)}"
 if [[ -z "$ZIG_BIN" ]]; then
-    ZIG_BIN="$(find "${REPO_ROOT}/.zig" -maxdepth 4 -name zig -type f 2>/dev/null | head -1 || true)"
+    # The published path may be a symlink to a verified generation. Avoid
+    # discovering a retired (possibly damaged) generation through find.
+    for candidate in "${REPO_ROOT}"/.zig/*/zig-*/zig; do
+        if [[ -x "$candidate" ]]; then
+            ZIG_BIN="$candidate"
+            break
+        fi
+    done
 fi
 if [[ -z "$ZIG_BIN" ]]; then
     echo "error: zig binary not found; set ZIG_BIN or run scripts/install-zig.sh first" >&2

@@ -10,6 +10,7 @@ image="$1"
 archive_dir=$(cd "$(dirname "$2")" && pwd -P)
 archive="$archive_dir/$(basename "$2")"
 expected_version="$3"
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 
 test -f "$archive" || { echo "archive not found: $archive" >&2; exit 2; }
 
@@ -24,6 +25,7 @@ echo "Verifying $archive in $image"
 docker run --rm --platform linux/amd64 \
     -e EXPECTED_VERSION="$expected_version" \
     -v "$archive:/artifact.tar.gz:ro" \
+    -v "$script_dir/verify-release-identity.sh:/verify-release-identity.sh:ro" \
     "$image" \
     /bin/sh -euxc '
     if command -v apt-get >/dev/null 2>&1; then
@@ -76,14 +78,8 @@ docker run --rm --platform linux/amd64 \
     version_output=$("$tardi" version)
     printf "tardi_version=%s\n" "$version_output"
     
-    expected="$EXPECTED_VERSION (tls-profile=general, tls-backend=native)"
-    if [ "$version_output" != "$expected" ]; then
-        echo "unexpected tardi version identity" >&2
-        echo "expected: $expected" >&2
-        echo "actual:   $version_output" >&2
-        exit 1
-    fi
-    
+    sh /verify-release-identity.sh "$EXPECTED_VERSION" "$version_output"
+
     cat > tardigrade.conf <<EOF
 listen 18089;
 server_name localhost;

@@ -55,8 +55,18 @@ if docker compose version >/dev/null 2>&1; then
 fi
 
 # ── Build ─────────────────────────────────────────────────────────────────────
-docker build -t "$IMAGE_TAG" "$REPO_ROOT"
-docker build --target build -t "$BUILD_IMAGE_TAG" "$REPO_ROOT"
+build_args=(--build-arg ZIG_DOWNLOAD_MIRRORS)
+if [[ -n "${ZIG_DOCKER_ARCHIVE:-}" ]]; then
+    # Transfer only the compressed archive, never the host executable or its
+    # install root. The Dockerfile resolves its own target and verifies the
+    # archive against the same pins. Require offline provisioning so this smoke
+    # catches a missing/corrupt/wrong-platform seed instead of redownloading.
+    mkdir -p "$TMPDIR/zig-seed"
+    cp "$ZIG_DOCKER_ARCHIVE" "$TMPDIR/zig-seed/"
+    build_args+=(--build-context "zig-seed=$TMPDIR/zig-seed" --build-arg ZIG_OFFLINE=1)
+fi
+docker build "${build_args[@]}" -t "$IMAGE_TAG" "$REPO_ROOT"
+docker build "${build_args[@]}" --target build -t "$BUILD_IMAGE_TAG" "$REPO_ROOT"
 
 # ── Neither stage explicitly installs an OpenSSL/libcrypto package ─────────
 # The binary linkage audit below proves the shipped artifact doesn't *link*

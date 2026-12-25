@@ -8,7 +8,7 @@ FROM scratch AS zig-seed
 COPY scripts/zig-checksums.txt /zig-checksums.txt
 
 # debian:bookworm-slim, pinned by digest for reproducible builds.
-FROM debian@sha256:913f6706df59a68922d1dd08f78c2476560a8d367897200a6005b00e5f67c2d5 AS build
+FROM debian@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c AS build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -42,7 +42,7 @@ RUN --mount=type=bind,from=zig-seed,target=/zig-seed \
 RUN zig build -Doptimize=ReleaseFast -Dcpu=baseline
 
 # ── Runtime ───────────────────────────────────────────────────────────────────
-FROM debian@sha256:913f6706df59a68922d1dd08f78c2476560a8d367897200a6005b00e5f67c2d5 AS runtime
+FROM debian@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c AS runtime
 
 # Fixed, documented numeric identity: compose.yaml and scripts/test-docker-image.sh
 # pin their tmpfs/ownership checks to these exact values. `useradd --system`

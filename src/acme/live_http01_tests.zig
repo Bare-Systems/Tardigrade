@@ -782,6 +782,7 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
     // before `a` performs its final live validation fetch.
     const Shared = struct {
         listener_port: u16,
+        abort: std.atomic.Value(bool) = .init(false),
         a_ready: std.atomic.Value(bool) = .init(false),
         b_ready: std.atomic.Value(bool) = .init(false),
         b_done: std.atomic.Value(bool) = .init(false),
@@ -793,10 +794,11 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
         b_cross_checked: std.atomic.Value(bool) = .init(false),
         a_survived_b_cleanup: std.atomic.Value(bool) = .init(false),
 
-        fn waitFlag(flag: *const std.atomic.Value(bool)) bool {
+        fn waitFlag(flag: *const std.atomic.Value(bool), abort: *const std.atomic.Value(bool)) bool {
             var i: usize = 0;
             while (i < 500) : (i += 1) {
                 if (flag.load(.acquire)) return true;
+                if (abort.load(.acquire)) return false;
                 zig_compat.sleepNs(10 * std.time.ns_per_ms);
             }
             return false;
@@ -809,7 +811,7 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
             self.a_token_len.store(token.len, .release);
             self.a_ready.store(true, .release);
 
-            if (!waitFlag(&self.b_ready)) return false;
+            if (!waitFlag(&self.b_ready, &self.abort)) return false;
             // While both tokens are live simultaneously, `a`'s token must 404
             // under `b.example.com` and succeed under `a.example.com`.
             var cross = liveFetch(testing.allocator, self.listener_port, "b.example.com", token) catch return false;
@@ -819,7 +821,7 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
 
             // Wait until `b` has returned and cleaned up its failed order;
             // `a`'s token must still be live and intact on the listener.
-            if (!waitFlag(&self.b_done)) return false;
+            if (!waitFlag(&self.b_done, &self.abort)) return false;
             var own = liveFetch(testing.allocator, self.listener_port, host, token) catch return false;
             defer own.deinit(testing.allocator);
             if (own.status != 200 or !std.mem.eql(u8, own.body, key_auth)) return false;
@@ -834,7 +836,7 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
             self.b_token_len.store(token.len, .release);
             self.b_ready.store(true, .release);
 
-            if (!waitFlag(&self.a_ready)) return false;
+            if (!waitFlag(&self.a_ready, &self.abort)) return false;
             var cross = liveFetch(testing.allocator, self.listener_port, "a.example.com", token) catch return false;
             defer cross.deinit(testing.allocator);
             if (cross.status != 404) return false;
@@ -892,10 +894,15 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
 
     var wa = WorkerA{ .session = session_a, .store = &store };
     var wb = WorkerB{ .session = session_b, .store = &store, .shared = &shared };
-    const ta = try std.Thread.spawn(.{}, WorkerA.run, .{&wa});
-    const tb = try std.Thread.spawn(.{}, WorkerB.run, .{&wb});
-    ta.join();
-    tb.join();
+    {
+        const ta = try std.Thread.spawn(.{}, WorkerA.run, .{&wa});
+        defer ta.join();
+        const tb = std.Thread.spawn(.{}, WorkerB.run, .{&wb}) catch |err| {
+            shared.abort.store(true, .release);
+            return err;
+        };
+        defer tb.join();
+    }
 
     try testing.expectEqual(@as(?anyerror, null), wa.err);
     try testing.expect(wa.issued_ok);
@@ -909,6 +916,7 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
     const tok_a = shared.a_token_buf[0..shared.a_token_len.load(.acquire)];
     const tok_b = shared.b_token_buf[0..shared.b_token_len.load(.acquire)];
     try testing.expect(tok_a.len > 0 and tok_b.len > 0);
+    try testing.expect(!std.mem.eql(u8, tok_a, tok_b));
     var gone_a = try liveFetch(testing.allocator, listener.port(), "a.example.com", tok_a);
     defer gone_a.deinit(testing.allocator);
     try testing.expectEqual(@as(u16, 404), gone_a.status);

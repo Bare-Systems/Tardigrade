@@ -43,9 +43,10 @@
 #   PEBBLE_IMAGE               pinned Pebble image reference (default below)
 #   ACME_INTEROP_RESULTS_DIR   where JSON/JUnit evidence is written
 #                              (default <repo>/.zig-cache/acme-interop)
-#   KEEP_LOGS=1                keep the per-run work directory (container
-#                              logs, gateway logs, state dir, fetched CA
-#                              material) instead of deleting it on exit
+#   KEEP_LOGS=1                keep non-credential work-dir diagnostics
+#                              (credential-bearing state, tap logs, private
+#                              keys, and raw gateway/CA logs are always
+#                              deleted on exit)
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -56,14 +57,17 @@ tardi="${TARDI_BIN:-$root/zig-out/bin/tardi}"
 pebble_image="${PEBBLE_IMAGE:-ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef}"
 results_dir="${ACME_INTEROP_RESULTS_DIR:-$root/.zig-cache/acme-interop}"
 
-mode="${1:-}"
-case "$mode" in
-  a3 | a4 | a5 | a6 | all) ;;
-  *)
-    echo "usage: $0 <a3|a4|a5|a6|all>" >&2
-    exit 2
-    ;;
-esac
+mode=""
+if [ "${ACME_INTEROP_SOURCE_ONLY:-0}" != "1" ]; then
+  mode="${1:-}"
+  case "$mode" in
+    a3 | a4 | a5 | a6 | all) ;;
+    *)
+      echo "usage: $0 <a3|a4|a5|a6|all>" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 # Every local probe must stay hermetic even when HTTPS_PROXY/ALL_PROXY is
 # set in the calling environment (CI runners and developer shells both do
@@ -105,12 +109,29 @@ cleanup() {
   [ -n "$a3_pebble_name" ] && docker rm -f "$a3_pebble_name" >/dev/null 2>&1
   wait 2>/dev/null
   if [ -n "$a3_work" ]; then
-    if [ "${KEEP_LOGS:-0}" = 1 ]; then echo "a3 work dir kept: $a3_work"; else rm -rf "$a3_work"; fi
+    if [ "${KEEP_LOGS:-0}" = 1 ]; then
+      # Never retain credential-bearing state, tap captures, private keys, or
+      # raw gateway/CA logs even when KEEP_LOGS=1 is requested.
+      rm -rf \
+        "$a3_work/state" \
+        "$a3_work/state-reject" \
+        "$a3_work/pebble-root" \
+        "$a3_work"/http01-tap* \
+        "$a3_work"/tardi*.log \
+        "$a3_work"/tardi*.out \
+        "$a3_work"/pebble*.log \
+        "$a3_work"/*.key
+      echo "a3 work dir kept (credential-bearing artifacts removed): $a3_work"
+    else
+      rm -rf "$a3_work"
+    fi
   fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+if [ "${ACME_INTEROP_SOURCE_ONLY:-0}" != "1" ]; then
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+fi
 
 pass=0
 fail=0
@@ -193,6 +214,182 @@ write_results() {
   echo "evidence: $junit"
 }
 
+# Value-free bounded summary for a log file (never dumps raw log content).
+log_summary() {
+  local label="$1" path="$2"
+  if [ ! -e "$path" ]; then
+    printf '%s=missing' "$label"
+  elif [ ! -r "$path" ]; then
+    printf '%s=unreadable' "$label"
+  else
+    local lines
+    lines="$(wc -l <"$path" 2>/dev/null | tr -d '[:space:]')"
+    printf '%s=%s_lines' "$label" "${lines:-unknown}"
+  fi
+}
+
+# Validate a live HTTP-01 key-authorization response without ever echoing the
+# raw token or key authorization into stdout/JSON/JUnit.
+check_key_auth_response() {
+  local check_name="$1" host="$2" token="$3" resp="$4"
+  if [ -n "$token" ] && [ "$resp" != "${resp#"$token".}" ]; then
+    ok "$check_name"
+    return 0
+  fi
+  local reason="mismatch"
+  if [ -z "$token" ]; then
+    reason="missing_token"
+  elif [ -z "$resp" ]; then
+    reason="empty_response"
+  fi
+  bad "$check_name" "unexpected HTTP-01 response ($reason; ${#resp} bytes) for Host $host"
+  return 1
+}
+
+# Confirm both managed hostnames were observed with nonempty distinct challenge
+# tokens without printing either path or token on failure.
+check_distinct_observed_tokens() {
+  local check_name="$1" h1_token="$2" h2_path="$3" h2_token="$4"
+  if [ -n "$h1_token" ] && [ -n "$h2_path" ] && [ -n "$h2_token" ] && [ "$h2_token" != "$h1_token" ]; then
+    ok "$check_name"
+    return 0
+  fi
+  bad "$check_name" "missing or duplicate challenge token for the second hostname"
+  return 1
+}
+
+# Read only line 1 (the current generation ID) of the two-line ACME `current`
+# commit record (`<current>\n<previous-or-empty>\n`).
+read_current_generation_id() {
+  local current_file="$1" gen_id=""
+  [ -f "$current_file" ] && [ -r "$current_file" ] || return 1
+  if ! IFS= read -r gen_id <"$current_file"; then
+    [ -n "$gen_id" ] || return 1
+  fi
+  gen_id="${gen_id%$'\r'}"
+  case "$gen_id" in
+    "" | */* | . | ..) return 1 ;;
+  esac
+  printf '%s' "$gen_id"
+}
+
+# Verify the served leaf certificate's public key matches the persisted leaf
+# key (CSR public key correctness) and differs from account.key. Requires all
+# three openssl calls to succeed and return nonempty public keys.
+verify_leaf_and_account_keys() {
+  local check_name="$1" cert_pem="$2" current_file="$3" account_key="$4"
+  if [ ! -f "$current_file" ] || [ ! -r "$current_file" ] || [ ! -f "$cert_pem" ] || [ ! -r "$cert_pem" ]; then
+    bad "$check_name" "missing or unreadable committed state current file or served leaf certificate"
+    return 1
+  fi
+  local group_dir gen_id leaf_key_path
+  group_dir="$(dirname "$current_file")"
+  if ! gen_id="$(read_current_generation_id "$current_file")"; then
+    bad "$check_name" "could not read current generation identifier"
+    return 1
+  fi
+  leaf_key_path="$group_dir/generations/$gen_id/leaf.key"
+  local served_pub="" leaf_pub="" account_pub=""
+  if ! served_pub="$(openssl x509 -in "$cert_pem" -pubkey -noout 2>/dev/null)" || [ -z "$served_pub" ]; then
+    bad "$check_name" "failed to extract public key from served leaf certificate"
+    return 1
+  fi
+  if ! leaf_pub="$(openssl pkey -in "$leaf_key_path" -pubout 2>/dev/null)" || [ -z "$leaf_pub" ]; then
+    bad "$check_name" "failed to extract public key from persisted leaf key"
+    return 1
+  fi
+  if ! account_pub="$(openssl pkey -in "$account_key" -pubout 2>/dev/null)" || [ -z "$account_pub" ]; then
+    bad "$check_name" "failed to extract public key from account key"
+    return 1
+  fi
+  if [ "$served_pub" != "$leaf_pub" ]; then
+    bad "$check_name" "served certificate public key does not match persisted leaf key"
+    return 1
+  fi
+  if [ "$served_pub" = "$account_pub" ]; then
+    bad "$check_name" "served certificate public key unexpectedly matches account key"
+    return 1
+  fi
+  ok "$check_name"
+  return 0
+}
+
+# Scan required readable log files for a pattern using `--` so leading-dash
+# tokens cannot be parsed as grep options.
+# Returns: 0 = clean (no match), 1 = leak matched, 2 = missing/unreadable/error.
+scan_pattern_in_files() {
+  local mode_flag="$1" pattern="$2"
+  shift 2
+  local f rc
+  for f in "$@"; do
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+      return 2
+    fi
+    grep "$mode_flag" -q -- "$pattern" "$f" >/dev/null 2>&1
+    rc=$?
+    case "$rc" in
+      0) return 1 ;;
+      1) ;;
+      *) return 2 ;;
+    esac
+  done
+  return 0
+}
+
+# Verify required readable gateway logs contain no private key markers or
+# literal challenge tokens/key authorizations.
+# Usage: check_logs_for_secrets <check_name> <label=value ...> -- <file...>
+check_logs_for_secrets() {
+  local check_name="$1"
+  shift
+  local -a secrets=()
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--" ]; then
+      shift
+      break
+    fi
+    secrets+=("$1")
+    shift
+  done
+  if [ "$#" -eq 0 ]; then
+    bad "$check_name" "no log files provided for secret scan"
+    return 1
+  fi
+  local f rc
+  for f in "$@"; do
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+      bad "$check_name" "expected log file is missing or unreadable"
+      return 1
+    fi
+  done
+  scan_pattern_in_files -E 'BEGIN (EC )?PRIVATE KEY' "$@"
+  rc=$?
+  if [ "$rc" -eq 1 ]; then
+    bad "$check_name" "found private key PEM marker in gateway logs"
+    return 1
+  elif [ "$rc" -ne 0 ]; then
+    bad "$check_name" "secret scan failed while checking for private key PEM marker"
+    return 1
+  fi
+  local entry label value
+  for entry in "${secrets[@]+"${secrets[@]}"}"; do
+    label="${entry%%=*}"
+    value="${entry#*=}"
+    [ -n "$value" ] || continue
+    scan_pattern_in_files -F "$value" "$@"
+    rc=$?
+    if [ "$rc" -eq 1 ]; then
+      bad "$check_name" "found $label in gateway logs"
+      return 1
+    elif [ "$rc" -ne 0 ]; then
+      bad "$check_name" "secret scan failed while checking for $label"
+      return 1
+    fi
+  done
+  ok "$check_name"
+  return 0
+}
+
 # ---------------------------------------------------------------- a3 mode --
 # #833's acceptance: a local independent ACME test server completes
 # HTTP-01 end-to-end issuance through the shipping `tardi` gateway, with
@@ -213,6 +410,7 @@ run_a3() {
 
   local work
   work="$(mktemp -d)"
+  chmod 700 "$work"
   a3_work="$work"
   a3_pebble_name="tardi-acme-pebble-$$"
   local pebble_name="$a3_pebble_name"
@@ -319,21 +517,40 @@ PY
 
   # --- the tap: a small logging/holding reverse proxy in front of the real
   # listener. It captures the Host and path (hence the real issued token)
-  # of every HTTP-01 validation request Pebble actually makes, and -- for
-  # the very first request to the primary host -- holds it open (bounded by
-  # a 10s safety timeout) until this script releases it, giving the checks
-  # below a deterministic, non-racy window to probe the real listener
-  # directly with the real token while the CA is still waiting on it.
+  # of every HTTP-01 validation request Pebble actually makes, supports a
+  # reject mode (used first to prove a real independent-CA authorization
+  # failure by deliberately returning 404 for a held live challenge), and
+  # in normal mode holds the very first request to the primary host (bounded
+  # by a 10s safety timeout) until this script releases it, giving the
+  # checks below a deterministic, non-racy window to probe the real
+  # listener directly with the real token while the CA is still waiting.
   local tap_log="$work/http01-tap.log" tap_ready="$work/http01-tap-ready" tap_release="$work/http01-tap-release"
+  local tap_reject_mode="$work/http01-tap-reject-mode" tap_reject_log="$work/http01-tap-reject.log"
+  local tap_reject_ready="$work/http01-tap-reject-ready" tap_reject_release="$work/http01-tap-reject-release"
   : >"$tap_log"
+  : >"$tap_reject_log"
   python3 - "$http01_bind_host" "$http01_port" "$http01_tardi_port" "$tap_log" "$h1" "$tap_ready" "$tap_release" \
+    "$tap_reject_mode" "$tap_reject_log" "$tap_reject_ready" "$tap_reject_release" \
     >"$work/tap.out" 2>"$work/tap.err" <<'PY' &
 import http.server, os, socket, sys, time
 
-listen_host, listen_port, backend_port, log_path, hold_host, ready_path, release_path = sys.argv[1:8]
+(
+    listen_host,
+    listen_port,
+    backend_port,
+    log_path,
+    hold_host,
+    ready_path,
+    release_path,
+    reject_mode_path,
+    reject_log_path,
+    reject_ready_path,
+    reject_release_path,
+) = sys.argv[1:12]
 listen_port = int(listen_port)
 backend_port = int(backend_port)
 held_once = [False]
+reject_held_once = [False]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -343,16 +560,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # header, e.g. "name.test:59758"; only the hostname identifies
         # which managed name this validation request is for.
         host_only = host_hdr.split(":", 1)[0]
+        if os.path.exists(reject_mode_path) and self.path.startswith("/.well-known/acme-challenge/"):
+            with open(reject_log_path, "a") as f:
+                f.write(f"{host_hdr}\t{self.path}\tforced404\n")
+            if not reject_held_once[0]:
+                reject_held_once[0] = True
+                tmp_ready = reject_ready_path + ".tmp"
+                with open(tmp_ready, "w") as f:
+                    f.write(f"{host_only}\t{self.path}\n")
+                os.replace(tmp_ready, reject_ready_path)
+            # Hold *every* validation request (Pebble issues concurrent
+            # multi-perspective GETs) until released so one unheld peer cannot
+            # fail the authorization before the live-publication probe runs.
+            deadline = time.time() + 10
+            while time.time() < deadline and not os.path.exists(reject_release_path):
+                time.sleep(0.02)
+            body = b"forced-404\n"
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         with open(log_path, "a") as f:
-            f.write(f"{host_hdr}\t{self.path}\n")
+            f.write(f"{host_hdr}\t{self.path}\tforwarded\n")
         if (
             host_only == hold_host
             and not held_once[0]
             and self.path.startswith("/.well-known/acme-challenge/")
         ):
             held_once[0] = True
-            with open(ready_path, "w") as f:
+            tmp_ready = ready_path + ".tmp"
+            with open(tmp_ready, "w") as f:
                 f.write(f"{host_only}\t{self.path}\n")
+            os.replace(tmp_ready, ready_path)
             deadline = time.time() + 10
             while time.time() < deadline and not os.path.exists(release_path):
                 time.sleep(0.02)
@@ -443,7 +683,8 @@ PY
     i=$((i + 1)); sleep 0.25
   done
   if [ "$pebble_ready" -ne 1 ]; then
-    bad "a3: independent CA process became ready" "Pebble never served a valid ACME directory; $(docker logs "$pebble_name" 2>&1 | tail -5)"
+    docker logs "$pebble_name" >"$work/pebble-startup.log" 2>&1 || true
+    bad "a3: independent CA process became ready" "Pebble never served a valid ACME directory; $(log_summary pebble_startup "$work/pebble-startup.log")"
     return
   fi
   ok "a3: independent Pebble CA process is up and serving a real ACME directory over TLS"
@@ -455,9 +696,9 @@ PY
   fi
   ok "a3: fetched the independent CA's real issuing root certificate over its management API"
 
-  # --- launch the shipping native gateway with ACME enabled --------------
-  local state_dir="$work/state"
-  mkdir -p "$state_dir"
+  # --- launch helper for the shipping native gateway ----------------------
+  # Each process lifetime writes to its own error log and stdout/stderr file
+  # so logs are never overwritten/truncated before secret scanning runs.
   cat >"$work/a3.conf" <<CONF
 pid $work/a3.pid;
 location = /healthz {
@@ -466,23 +707,133 @@ location = /healthz {
 CONF
 
   start_tardi() {
+    local tag="$1" target_state_dir="$2"
     TARDIGRADE_CONFIG_PATH="$work/a3.conf" \
     TARDIGRADE_LISTEN_HOST=127.0.0.1 TARDIGRADE_LISTEN_PORT="$main_port" \
     TARDIGRADE_WORKER_THREADS=1 \
-    TARDIGRADE_ERROR_LOG_PATH="$work/tardi.log" \
+    TARDIGRADE_ERROR_LOG_PATH="$work/tardi-${tag}.log" \
     TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
     TARDIGRADE_TLS_ACME_AGREE_TOS=true \
-    TARDIGRADE_TLS_ACME_STATE_DIR="$state_dir" \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$target_state_dir" \
     TARDIGRADE_TLS_ACME_DOMAINS="${h1},${h2}" \
     TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
     TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
     TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
     TARDIGRADE_TLS_HTTPS_REDIRECT=true \
-    "$tardi" >"$work/tardi.out" 2>&1 &
+    "$tardi" >"$work/tardi-${tag}.out" 2>&1 &
     a3_tardi_pid=$!
   }
 
-  start_tardi
+  # --- negative independent-CA path: rejected authorization via tap 404 ---
+  # Run against an isolated state dir first so the failed attempt cannot
+  # interfere with happy-path issuance. The tap holds Pebble's first live
+  # HTTP-01 validation request while we verify tardi actually published it,
+  # then deliberately returns HTTP 404 to Pebble. We assert bounded cleanup
+  # of the actual token, terminal failure recording without immediate retry,
+  # no committed/served certificate, and clean gateway logs.
+  local reject_state_dir="$work/state-reject"
+  mkdir -p "$reject_state_dir"
+  chmod 700 "$reject_state_dir"
+  : >"$tap_reject_mode"
+  start_tardi "reject" "$reject_state_dir"
+
+  local rej_wait_i=0 rej_ready_seen=0
+  while [ "$rej_wait_i" -lt 160 ]; do
+    [ -s "$tap_reject_ready" ] && { rej_ready_seen=1; break; }
+    kill -0 "$a3_tardi_pid" 2>/dev/null || break
+    rej_wait_i=$((rej_wait_i + 1)); sleep 0.25
+  done
+  if [ "$rej_ready_seen" -ne 1 ]; then
+    docker logs "$pebble_name" >"$work/pebble-reject.log" 2>&1 || true
+    bad "a3: independent-CA rejected authorization cleans up live challenge and emits no certificate" \
+      "no live validation request observed in reject mode; $(log_summary tardi_reject "$work/tardi-reject.log") $(log_summary pebble_reject "$work/pebble-reject.log")"
+    kill "$a3_tardi_pid" 2>/dev/null; wait "$a3_tardi_pid" 2>/dev/null; a3_tardi_pid=""
+    rm -f "$tap_reject_mode"
+  else
+    local reject_host="" reject_path="" reject_token="" reject_resp="" reject_http_code="" reject_probe_rc=0
+    IFS=$'\t' read -r reject_host reject_path <"$tap_reject_ready"
+    reject_token="${reject_path##*/}"
+    reject_http_code="$(curl -s --max-time 3 -o "$work/reject-probe.body" -w '%{http_code}' -H "Host: ${reject_host}" "http://127.0.0.1:${http01_tardi_port}${reject_path}" 2>/dev/null)" || reject_probe_rc=$?
+    if [ -r "$work/reject-probe.body" ]; then
+      reject_resp="$(cat "$work/reject-probe.body")"
+      rm -f "$work/reject-probe.body"
+    fi
+    if [ "$reject_http_code" = "200" ]; then
+      check_key_auth_response \
+        "a3: rejected-authorization probe confirms live challenge was published before tap returned 404" \
+        "$reject_host" "$reject_token" "$reject_resp"
+    else
+      bad "a3: rejected-authorization probe confirms live challenge was published before tap returned 404" \
+        "expected HTTP 200 for live held challenge on Host $reject_host, got HTTP ${reject_http_code:-none} (curl_rc=$reject_probe_rc)"
+    fi
+
+    : >"$tap_reject_release"
+
+    local rej_poll_i=0 rej_cleaned=0 rej_renewal_file="" rej_failures=0
+    while [ "$rej_poll_i" -lt 80 ]; do
+      local rej_code
+      rej_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${reject_host}" "http://127.0.0.1:${http01_tardi_port}${reject_path}" 2>/dev/null)"
+      rej_renewal_file="$(find "$reject_state_dir/groups" -maxdepth 2 -name renewal.json 2>/dev/null | head -n 1)"
+      if [ -n "$rej_renewal_file" ] && [ -r "$rej_renewal_file" ]; then
+        rej_failures="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("failures", 0))' "$rej_renewal_file" 2>/dev/null || echo 0)"
+      fi
+      if [ "$rej_code" = "404" ] && [ "${rej_failures:-0}" -ge 1 ]; then
+        rej_cleaned=1
+        break
+      fi
+      kill -0 "$a3_tardi_pid" 2>/dev/null || break
+      rej_poll_i=$((rej_poll_i + 1)); sleep 0.25
+    done
+
+    # Allow a brief settle window to verify the gateway does not immediately
+    # retry the failed authorization.
+    sleep 2
+    local rej_failures_after=0 rej_forced_count=0 rej_committed=""
+    if [ -n "$rej_renewal_file" ] && [ -r "$rej_renewal_file" ]; then
+      rej_failures_after="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("failures", 0))' "$rej_renewal_file" 2>/dev/null || echo 0)"
+    fi
+    rej_forced_count="$(awk -F'\t' '$3=="forced404"{c++} END{print c+0}' "$tap_reject_log" 2>/dev/null || echo 0)"
+    rej_committed="$(find "$reject_state_dir/groups" \( -name current -o -name chain.pem \) 2>/dev/null | head -n 1)"
+
+    docker logs "$pebble_name" >"$work/pebble-reject.log" 2>&1 || true
+    local pebble_saw_invalid=0
+    if grep -Eiq -- 'invalid|404|non-200|status 404' "$work/pebble-reject.log" 2>/dev/null; then
+      pebble_saw_invalid=1
+    fi
+
+    with_timeout 8 openssl s_client -connect "127.0.0.1:${main_port}" -servername "$h1" \
+      -alpn http/1.1 </dev/null >"$work/reject-tls.out" 2>"$work/reject-tls.err"
+    local rej_served_cert=0
+    if grep -q -- 'BEGIN CERTIFICATE' "$work/reject-tls.out" "$work/reject-tls.err" 2>/dev/null; then
+      rej_served_cert=1
+    fi
+
+    if [ "$rej_cleaned" -eq 1 ] && [ "${rej_failures_after:-0}" -eq 1 ] \
+      && [ "$rej_forced_count" -ge 1 ] && [ "$rej_forced_count" -le 4 ] \
+      && [ -z "$rej_committed" ] && [ "$rej_served_cert" -eq 0 ] \
+      && [ "$pebble_saw_invalid" -eq 1 ]; then
+      ok "a3: independent-CA rejected authorization (forced 404) fails terminally, cleans up the live token, emits no certificate, and does not immediately retry"
+    else
+      bad "a3: independent-CA rejected authorization (forced 404) fails terminally, cleans up the live token, emits no certificate, and does not immediately retry" \
+        "cleaned=$rej_cleaned failures=$rej_failures_after forced404=$rej_forced_count committed=$( [ -n "$rej_committed" ] && echo yes || echo no ) served_cert=$rej_served_cert pebble_invalid=$pebble_saw_invalid"
+    fi
+
+    local old_rej_pid="$a3_tardi_pid"
+    kill "$old_rej_pid" 2>/dev/null; wait "$old_rej_pid" 2>/dev/null; a3_tardi_pid=""
+    rm -f "$tap_reject_mode"
+
+    check_logs_for_secrets \
+      "a3: rejected-authorization gateway logs leak no private key material, challenge token, or key authorization" \
+      "rejected challenge token=$reject_token" \
+      "rejected key authorization=$reject_resp" \
+      -- "$work/tardi-reject.log" "$work/tardi-reject.out"
+  fi
+
+  # --- happy-path issuance against a fresh isolated state dir -------------
+  local state_dir="$work/state"
+  mkdir -p "$state_dir"
+  chmod 700 "$state_dir"
+  start_tardi "initial" "$state_dir"
 
   # chain_for HOST -> writes PEM cert blocks served for that SNI to
   # $work/chain-<host>-N.pem (leaf is N=0), for independent openssl
@@ -531,9 +882,9 @@ PY
     tap_wait_i2=$((tap_wait_i2 + 1)); sleep 0.25
   done
   if [ "$tap_ready_seen" -ne 1 ]; then
-    docker logs "$pebble_name" >"$work/pebble.log" 2>&1
+    docker logs "$pebble_name" >"$work/pebble.log" 2>&1 || true
     bad "a3: real independent-CA HTTP-01 issuance served through the shipping gateway" \
-      "the independent CA never attempted a real HTTP-01 validation request against the host-bound listener within 40s; tardi: $(tail -5 "$work/tardi.log" 2>/dev/null); pebble: $(tail -5 "$work/pebble.log" 2>/dev/null)"
+      "the independent CA never attempted a real HTTP-01 validation request against the host-bound listener within 40s; $(log_summary tardi_initial "$work/tardi-initial.log") $(log_summary pebble "$work/pebble.log")"
     return
   fi
 
@@ -550,12 +901,9 @@ PY
 
   local correct_resp
   correct_resp="$(curl -s --max-time 3 -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
-  if [ -n "$real_token" ] && [ "$correct_resp" != "${correct_resp#"$real_token".}" ]; then
-    ok "a3: the real HTTP-01 listener serves the correct key authorization for the issued token under its correct Host"
-  else
-    bad "a3: the real HTTP-01 listener serves the correct key authorization for the issued token under its correct Host" \
-      "got '${correct_resp}' for token ${real_token} under Host ${h1}"
-  fi
+  check_key_auth_response \
+    "a3: the real HTTP-01 listener serves the correct key authorization for the issued token under its correct Host" \
+    "$h1" "$real_token" "$correct_resp"
 
   local cross_host_code
   cross_host_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
@@ -602,14 +950,14 @@ PY
   : >"$tap_release"
 
   if ! wait_served "$h1" 90; then
-    docker logs "$pebble_name" >"$work/pebble.log" 2>&1
+    docker logs "$pebble_name" >"$work/pebble.log" 2>&1 || true
     bad "a3: real independent-CA HTTP-01 issuance served through the shipping gateway" \
-      "gateway never served a CA-verified certificate for $h1 in time; tardi: $(tail -5 "$work/tardi.log" 2>/dev/null); pebble: $(tail -5 "$work/pebble.log" 2>/dev/null)"
+      "gateway never served a CA-verified certificate for $h1 in time; $(log_summary tardi_initial "$work/tardi-initial.log") $(log_summary pebble "$work/pebble.log")"
     return
   fi
   if ! wait_served "$h2" 20; then
     bad "a3: multi-identifier order (second SAN) served through the shipping gateway" \
-      "gateway never served a CA-verified certificate for $h2; $(tail -10 "$work/tardi.log" 2>/dev/null)"
+      "gateway never served a CA-verified certificate for $h2; $(log_summary tardi_initial "$work/tardi-initial.log")"
     return
   fi
   ok "a3: real independent-CA HTTP-01 issuance of a multi-SAN order served end to end through the shipping gateway"
@@ -652,12 +1000,9 @@ PY
   local h2_path="" h2_token=""
   h2_path="$(awk -F'\t' -v h="$h2" '{split($1,a,":"); if (a[1]==h && $2 ~ /^\/\.well-known\/acme-challenge\//) {print $2; exit}}' "$tap_log")"
   h2_token="${h2_path##*/}"
-  if [ -n "$h2_path" ] && [ "$h2_token" != "$real_token" ]; then
-    ok "a3: the independent CA's own real HTTP-01 validation requests were observed for both managed hostnames with distinct tokens"
-  else
-    bad "a3: the independent CA's own real HTTP-01 validation requests were observed for both managed hostnames with distinct tokens" \
-      "h2_path='${h2_path}' real_token='${real_token}'"
-  fi
+  check_distinct_observed_tokens \
+    "a3: the independent CA's own real HTTP-01 validation requests were observed for both managed hostnames with distinct tokens" \
+    "$real_token" "$h2_path" "$h2_token"
 
   local residue_code residue_code_h2
   residue_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
@@ -701,45 +1046,20 @@ PY
 
   # Verify the served leaf certificate's public key matches the persisted
   # leaf key (CSR public key correctness) and differs from account.key.
-  local current_file leaf_key_path served_pub leaf_pub account_pub
+  local current_file
   current_file="$(find "$state_dir/groups" -maxdepth 2 -name current 2>/dev/null | head -n 1)"
-  if [ -n "$current_file" ] && [ -f "$work/chain-h1-0.pem" ]; then
-    local group_dir gen_id
-    group_dir="$(dirname "$current_file")"
-    gen_id="$(tr -d '[:space:]' <"$current_file")"
-    leaf_key_path="$group_dir/generations/$gen_id/leaf.key"
-    served_pub="$(openssl x509 -in "$work/chain-h1-0.pem" -pubkey -noout 2>/dev/null)"
-    leaf_pub="$(openssl pkey -in "$leaf_key_path" -pubout 2>/dev/null)"
-    account_pub="$(openssl pkey -in "$state_dir/account.key" -pubout 2>/dev/null)"
-    if [ -n "$served_pub" ] && [ "$served_pub" = "$leaf_pub" ] && [ "$served_pub" != "$account_pub" ]; then
-      ok "a3: served certificate's public key matches the persisted leaf key and differs from the account key"
-    else
-      bad "a3: served certificate's public key matches the persisted leaf key and differs from the account key" \
-        "public key mismatch or account-key reuse detected (leaf_key=$leaf_key_path)"
-    fi
-  else
-    bad "a3: served certificate's public key matches the persisted leaf key and differs from the account key" \
-      "missing committed state current file or served leaf certificate"
-  fi
+  verify_leaf_and_account_keys \
+    "a3: served certificate's public key matches the persisted leaf key and differs from the account key" \
+    "$work/chain-h1-0.pem" "$current_file" "$state_dir/account.key"
 
-  # Verify gateway logs did not leak private keys, challenge tokens, or key
-  # authorizations (secret-redaction contract).
-  local log_leak=""
-  if grep -qE 'BEGIN (EC )?PRIVATE KEY' "$work/tardi.log" "$work/tardi.out" 2>/dev/null; then
-    log_leak="private key PEM marker"
-  elif [ -n "$real_token" ] && grep -qF "$real_token" "$work/tardi.log" "$work/tardi.out" 2>/dev/null; then
-    log_leak="h1 challenge token"
-  elif [ -n "$h2_token" ] && grep -qF "$h2_token" "$work/tardi.log" "$work/tardi.out" 2>/dev/null; then
-    log_leak="h2 challenge token"
-  elif [ -n "$correct_resp" ] && grep -qF "$correct_resp" "$work/tardi.log" "$work/tardi.out" 2>/dev/null; then
-    log_leak="key authorization"
-  fi
-  if [ -z "$log_leak" ]; then
-    ok "a3: gateway logs leak no private key material, challenge tokens, or key authorizations"
-  else
-    bad "a3: gateway logs leak no private key material, challenge tokens, or key authorizations" \
-      "found $log_leak in gateway logs"
-  fi
+  # Verify initial gateway lifetime logs did not leak private keys, challenge
+  # tokens, or key authorizations (secret-redaction contract).
+  check_logs_for_secrets \
+    "a3: gateway logs leak no private key material, challenge tokens, or key authorizations" \
+    "h1 challenge token=$real_token" \
+    "h2 challenge token=$h2_token" \
+    "key authorization=$correct_resp" \
+    -- "$work/tardi-initial.log" "$work/tardi-initial.out"
 
   # --- restart recovery with the CA process stopped: no network needed ---
   local fingerprint_before fingerprint_after fingerprint_before_h2 fingerprint_after_h2
@@ -764,7 +1084,7 @@ PY
     return
   fi
 
-  start_tardi
+  start_tardi "restart" "$state_dir"
   if kill -0 "$old_tardi_pid" 2>/dev/null; then
     bad "a3: a restart recovers and serves the same committed certificate with the CA process stopped" "the pre-restart gateway process ($old_tardi_pid) is still alive; restart test would be meaningless"
   elif wait_served "$h1" 15; then
@@ -790,8 +1110,20 @@ PY
       fi
     fi
   else
-    bad "a3: a restart recovers and serves the same committed certificate with the CA process stopped" "gateway did not serve $h1 again after a restart with no CA reachable; $(tail -10 "$work/tardi.log" 2>/dev/null)"
+    bad "a3: a restart recovers and serves the same committed certificate with the CA process stopped" "gateway did not serve $h1 again after a restart with no CA reachable; $(log_summary tardi_restart "$work/tardi-restart.log")"
   fi
+
+  # Stop the post-restart gateway and scan its logs as well so both process
+  # lifetimes are covered by the secret-redaction gate.
+  if [ -n "$a3_tardi_pid" ]; then
+    kill "$a3_tardi_pid" 2>/dev/null; wait "$a3_tardi_pid" 2>/dev/null; a3_tardi_pid=""
+  fi
+  check_logs_for_secrets \
+    "a3: post-restart gateway logs leak no private key material, challenge tokens, or key authorizations" \
+    "h1 challenge token=$real_token" \
+    "h2 challenge token=$h2_token" \
+    "key authorization=$correct_resp" \
+    -- "$work/tardi-restart.log" "$work/tardi-restart.out"
   # Leave teardown (killing the gateway and tap, removing the Pebble
   # container, and the work dir) to the top-level `cleanup` EXIT trap,
   # which runs exactly once whether this mode succeeded, failed, or
@@ -802,20 +1134,22 @@ run_a4() { skip_mode "a4: certificate publication/rotation/recovery" "not yet im
 run_a5() { skip_mode "a5: successive live renewal, restart and fault evidence" "not yet implemented by this harness (#941 first increment is a3-only; see the PR body for the deferred scope)"; }
 run_a6() { skip_mode "a6: TLS-ALPN-01 interoperability" "not available: #938/#939/#940 (RFC 8737 challenge certs and ClientHello selector) have not landed yet"; }
 
-started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-case "$mode" in
-  a3) run_a3 ;;
-  a4) run_a4 ;;
-  a5) run_a5 ;;
-  a6) run_a6 ;;
-  all)
-    run_a3
-    run_a4
-    run_a5
-    run_a6
-    ;;
-esac
+if [ "${ACME_INTEROP_SOURCE_ONLY:-0}" != "1" ]; then
+  started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  case "$mode" in
+    a3) run_a3 ;;
+    a4) run_a4 ;;
+    a5) run_a5 ;;
+    a6) run_a6 ;;
+    all)
+      run_a3
+      run_a4
+      run_a5
+      run_a6
+      ;;
+  esac
 
-echo "acme local-CA interop ($mode): $pass passed, $fail failed"
-write_results "$started_at"
-[ "$fail" -eq 0 ]
+  echo "acme local-CA interop ($mode): $pass passed, $fail failed"
+  write_results "$started_at"
+  [ "$fail" -eq 0 ]
+fi

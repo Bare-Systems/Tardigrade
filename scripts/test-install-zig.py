@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 
 
@@ -74,7 +75,7 @@ shutil.copyfile(source, out)
 
     def run_installer(self, *args, success=True):
         result = subprocess.run(["sh", str(self.scripts / "install-zig.sh"), *args],
-                                env=self.env, text=True, capture_output=True)
+                                env=self.env, text=True, capture_output=True, timeout=15)
         if success:
             self.assertEqual(result.returncode, 0, result.stderr)
         else:
@@ -142,6 +143,84 @@ shutil.copyfile(source, out)
         self.assertEqual(self.requests(), [self.official])
         self.assertFalse(list(installed.parent.glob(".lock-*")))
         self.assertFalse(list(installed.parent.glob(".install-*")))
+
+    def test_false_mkdir_success_cannot_release_active_installers_lock(self):
+        installed = Path(self.install_zig().stdout.strip())
+        old_generation = installed.resolve()
+        lock = installed.parent / ".lock-aarch64-macos"
+        ready = self.root / "owner-extracting"
+        real_mkdir = shutil.which("mkdir")
+        real_tar = shutil.which("tar")
+        self.env.update(ZIG_OFFLINE="1", OWNER_READY=str(ready))
+        # Model Ubuntu uutils mkdir returning success to the caller that
+        # lost mkdir(2) with EEXIST. Target only the contested lock path.
+        self.executable("mkdir", f'''#!/bin/sh
+if [ "$#" -eq 1 ] && [ "${{1##*/}}" = .lock-aarch64-macos ] && [ -d "$1" ]; then
+    exit 0
+fi
+exec "{real_mkdir}" "$@"
+''')
+        self.executable("tar", f'''#!/bin/sh
+set -e
+if [ "${{INSTALL_ROLE:-}}" != owner ]; then
+    echo "waiting installer entered extraction" >&2
+    exit 1
+fi
+touch "$OWNER_READY"
+read -r release
+exec "{real_tar}" "$@"
+''')
+        self.executable("sleep", '#!/bin/sh\necho "blocked on active lock" >&2\nexit 1\n')
+        command = ["sh", str(self.scripts / "install-zig.sh"), "0.16.0", str(self.install)]
+        owner = subprocess.Popen(command, env=dict(self.env, INSTALL_ROLE="owner"), text=True,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and owner.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), "owner did not reach the extraction barrier")
+            lock_inode = lock.stat().st_ino
+            waiter = self.install_zig(success=False)
+            self.assertTrue(lock.exists(), "waiting installer removed the active owner's lock")
+            self.assertEqual(lock.stat().st_ino, lock_inode)
+            self.assertIn("blocked on active lock", waiter.stderr)
+            self.assertEqual(installed.resolve(), old_generation)
+
+            stdout, stderr = owner.communicate(input="release\n", timeout=15)
+            self.assertEqual(owner.returncode, 0, stderr)
+            self.assertEqual(Path(stdout.strip()), installed)
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+            owner.communicate(timeout=5)
+        self.assertNotEqual(installed.resolve(), old_generation)
+        for generation in (old_generation, installed):
+            self.assertTrue((generation / "lib/std/std.zig").is_file())
+            self.assertEqual(subprocess.check_output([str(generation / "zig"), "version"],
+                                                     text=True).strip(), "0.16.0")
+        self.assertFalse(lock.exists())
+        self.assertFalse(list(installed.parent.glob(".install-*")))
+        self.assertEqual(self.requests(), [self.official])
+
+    def test_term_during_acquisition_releases_own_lock_and_preserves_generation(self):
+        installed = Path(self.install_zig().stdout.strip())
+        old_generation = installed.resolve()
+        real_link = shutil.which("link")
+        # Signal the installer after the link exists, before link returns.
+        self.executable("link", f'''#!/bin/sh
+"{real_link}" "$@" || exit
+kill -TERM "$PPID"
+''')
+        self.env["ZIG_OFFLINE"] = "1"
+        self.install_zig(success=False)
+        self.assertEqual(installed.resolve(), old_generation)
+        self.assertTrue((installed / "lib/std/std.zig").is_file())
+        self.assertFalse(list(installed.parent.glob(".lock-*")))
+        self.assertFalse(list(installed.parent.glob(".install-*")))
+        (self.bin / "link").unlink()
+        self.install_zig()
+        self.assertNotEqual(installed.resolve(), old_generation)
+        self.assertEqual(self.requests(), [self.official])
 
     def test_lock_timeout_never_steals_another_installers_lock(self):
         lock = self.install / "0.16.0" / ".lock-aarch64-macos"

@@ -64,40 +64,48 @@ verify_archive() {
 }
 
 mkdir -p "$zig_dir" "$install_root/downloads"
-# Serialize only callers sharing this version/platform. mkdir is atomic on
-# Linux and macOS; never steal a lock from a possibly still-running installer.
-lock_dir="$zig_dir/.lock-$zig_target"
+lock_path="$zig_dir/.lock-$zig_target"
+tmp_dir=''
+generation=''
+legacy_dir=''
+cleanup() {
+  status=$?
+  trap '' HUP INT TERM
+  # A failure during the one-time migration must not discard the old install.
+  if [ -n "$legacy_dir" ] && [ ! -e "$zig_bin_dir" ] && [ ! -L "$zig_bin_dir" ]; then
+    mv "$legacy_dir/$(basename "$zig_bin_dir")" "$zig_bin_dir" || status=1
+  fi
+  if [ -n "$generation" ] && [ "$(readlink "$zig_bin_dir" 2>/dev/null || true)" != "$(basename "$generation")/$(basename "$zig_bin_dir")" ]; then
+    rm -rf "$generation" || status=1
+  fi
+  if [ -n "$tmp_dir" ]; then
+    # Compare inodes so an interrupted acquisition needs no ownership flag.
+    if [ "$tmp_dir/.lock-owner" -ef "$lock_path" ]; then
+      rm "$lock_path" || status=1
+    fi
+    rm -rf "$tmp_dir" || status=1
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# Stage on the destination filesystem; no partial extraction is published.
+tmp_dir=$(mktemp -d "$zig_dir/.install-XXXXXX")
+
+# Some uutils mkdir versions report success when a concurrent mkdir wins.
+# link creates the exact destination atomically or fails if it already exists,
+# including when an older installer holds a directory at that path.
+: > "$tmp_dir/.lock-owner"
 waited=0
-until mkdir "$lock_dir" 2>/dev/null; do
+until link "$tmp_dir/.lock-owner" "$lock_path" 2>/dev/null; do
   if [ "$waited" -ge 120 ]; then
-    echo "timed out waiting for Zig install lock: $lock_dir" >&2
+    echo "timed out waiting for Zig install lock: $lock_path" >&2
     exit 1
   fi
   sleep 1
   waited=$((waited + 1))
 done
-
-tmp_dir=''
-generation=''
-legacy_dir=''
-cleanup() {
-  # A failure during the one-time migration must not discard the old install.
-  if [ -n "$legacy_dir" ] && [ ! -e "$zig_bin_dir" ] && [ ! -L "$zig_bin_dir" ]; then
-    mv "$legacy_dir/$(basename "$zig_bin_dir")" "$zig_bin_dir" || true
-  fi
-  if [ -n "$generation" ] && [ "$(readlink "$zig_bin_dir" 2>/dev/null || true)" != "$(basename "$generation")/$(basename "$zig_bin_dir")" ]; then
-    rm -rf "$generation"
-  fi
-  if [ -n "$tmp_dir" ]; then
-    rm -rf "$tmp_dir"
-  fi
-  rmdir "$lock_dir"
-}
-trap cleanup EXIT
-trap 'exit 1' INT TERM
-
-# Stage on the destination filesystem; no partial extraction is published.
-tmp_dir=$(mktemp -d "$zig_dir/.install-XXXXXX")
 
 if [ -f "$archive_path" ] && ! verify_archive "$archive_path"; then
   echo "discarding Zig archive with invalid SHA-256: $archive_path" >&2

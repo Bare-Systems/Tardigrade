@@ -176,9 +176,11 @@ It extracts into a temporary directory, checks `zig version`, then atomically
 publishes a symlink to the complete generation and adds the stable path to PATH.
 Re-extraction also repairs missing or modified files from an earlier local installation.
 A per-version/platform lock serializes archive verification and publication with
-a 120-second wait limit. A forced kill can leave a lock directory behind; remove
-`<install-root>/<version>/.lock-<target>` only after confirming no installer is
-running. Downloads are bounded by connection,
+a 120-second wait limit. The installer acquires an atomic hard link to a private
+owner file on the install filesystem. A forced kill can leave
+`<install-root>/<version>/.lock-<target>` behind. Remove it only after confirming
+no installer is running. Older installers use a directory at the same path.
+Downloads are bounded by connection,
 transfer, and low-speed timeouts, with one retry per source. Partial downloads
 and failed extractions are cleaned up. A corrupt cached archive is discarded and
 downloaded again; if an immutable Actions cache entry is corrupt, delete that

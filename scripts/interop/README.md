@@ -422,14 +422,15 @@ validation request reaches the real shipping `acme_http01_listener.Listener`
 over the Docker bridge (`--add-host NAME:host-gateway`); there is no shared
 code between the CA and the system under test.
 
-Modes: `a3 | a4 | a5 | a6 | all`. Only `a3` is implemented today:
+Modes: `a3 | a4 | a5 | a6 | all`. `a3` (#833) and `a4` (#834) are implemented today:
 
 ```sh
-zig build -Dacme-experimental
+./scripts/zig-build -Dacme-experimental
 scripts/interop/run-acme-local-ca.sh a3
+scripts/interop/run-acme-local-ca.sh a4
 ```
 
-It stands up Pebble, issues a real multi-SAN certificate for two test
+`a3` stands up Pebble, issues a real multi-SAN certificate for two test
 hostnames entirely through the shipping HTTP-01 path, then independently
 verifies (via `openssl`/`curl`, never the production ACME client) the served
 certificate's SAN and chain-of-trust against Pebble's own freshly fetched
@@ -437,13 +438,23 @@ issuing root, that an unmanaged SNI gets no credential, that the HTTP-01
 listener leaves no challenge residue, and that a restart recovers the same
 certificate with the CA process stopped (no network).
 
-`a4`/`a5`/`a6` are explicit "not yet available" gates -- running them reports
+`a4` reuses the same Pebble container to verify A4's shipping acceptance
+contract (#834): manual SNI overlap rejection, empty-managed-provider TLS
+bootstrap failing closed (no plaintext or fallback cert) while an unrelated
+manual SNI host keeps serving, strict TLS 1.3 ALPN `http/1.1` and `h2`
+verification against Pebble's root, durable `0700`/`0600` state-directory
+permissions, redirect coexistence and negative routing matrix, SIGHUP hot
+reload under concurrent H1/H2 traffic, a second distinct Pebble-issued
+generation, offline restart recovery, insecure `current` mode rejection,
+corrupt-current fallback to the retained previous generation (renamed
+`*.corrupt-*`), fail-closed startup when all generations are corrupt, and
+secret-redaction scans across every gateway log and `/status/metrics`.
+
+`a5`/`a6` are explicit "not yet available" gates -- running them reports
 `FAIL` and a nonzero exit, never a silent skip or a false pass. They are
-deferred follow-up work (certificate publication/rotation/recovery evidence,
-successive live-renewal/restart/fault evidence, and TLS-ALPN-01 once
-#938/#939/#940 land), along with CI wiring and the full adversarial/fault-
-injection matrix (bad nonce, CA outage, concurrent distinct-hostname orders,
-cancel-mid-poll) from the harness's own backlog in #941.
+deferred follow-up work (successive live-renewal/restart/fault evidence,
+and TLS-ALPN-01 once #940 lands), along with CI wiring and the remaining
+adversarial/fault-injection matrix from #941.
 
 ```sh
 KEEP_LOGS=1 ACME_INTEROP_RESULTS_DIR=/tmp/acme-evidence scripts/interop/run-acme-local-ca.sh a3

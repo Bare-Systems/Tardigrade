@@ -466,5 +466,142 @@ for secret in "$sentinel_tok" "$sentinel_h2_tok"; do
   fi
 done
 
+# 7. A4 helper regressions (no Docker/Pebble required).
+reset_counts
+check_http_status "http status ok" "308" "308" "ctx" >/dev/null && rc=0 || rc=$?
+assert_eq "http status ok rc" "$rc" "0"
+reset_counts
+out_http="$(check_http_status "http status bad" "BAD_${sentinel_tok}" "308" "ctx")" && rc=0 || rc=$?
+assert_eq "http status bad rc" "$rc" "1"
+tests_run=$((tests_run + 1))
+if printf '%s' "$out_http" | grep -Fq -- "$sentinel_tok"; then
+  echo "FAIL: check_http_status leaked token" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+
+# State-dir permission checks (valid 0700/0600, insecure current 0644, stray tmp).
+perm_state="$tmp/perm-state"
+mkdir -p "$perm_state/groups/g1/generations/1-0011223344556677"
+chmod 700 "$perm_state" "$perm_state/groups/g1/generations/1-0011223344556677"
+printf 'k\n' >"$perm_state/account.key"
+printf '{}\n' >"$perm_state/account.json"
+printf '1-0011223344556677\n\n' >"$perm_state/groups/g1/current"
+printf 'k\n' >"$perm_state/groups/g1/generations/1-0011223344556677/leaf.key"
+printf 'c\n' >"$perm_state/groups/g1/generations/1-0011223344556677/chain.pem"
+printf '{}\n' >"$perm_state/groups/g1/generations/1-0011223344556677/meta.json"
+chmod 600 "$perm_state/account.key" "$perm_state/account.json" "$perm_state/groups/g1/current" \
+  "$perm_state/groups/g1/generations/1-0011223344556677/leaf.key" \
+  "$perm_state/groups/g1/generations/1-0011223344556677/chain.pem" \
+  "$perm_state/groups/g1/generations/1-0011223344556677/meta.json"
+
+reset_counts
+check_state_dir_permissions "perms valid" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms valid rc" "$rc" "0"
+
+chmod 644 "$perm_state/groups/g1/current"
+reset_counts
+check_state_dir_permissions "perms loose current" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms loose current rc" "$rc" "1"
+chmod 600 "$perm_state/groups/g1/current"
+
+: >"$perm_state/groups/g1/current.tmp"
+reset_counts
+check_state_dir_permissions "perms stray tmp" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms stray tmp rc" "$rc" "1"
+rm -f "$perm_state/groups/g1/current.tmp"
+
+# Fingerprint match/mismatch helpers.
+fp_key2="$tmp/fp2.key"
+fp_crt2="$tmp/fp2.crt"
+openssl ecparam -name prime256v1 -genkey -noout -out "$fp_key2" 2>/dev/null
+openssl req -x509 -new -key "$fp_key2" -subj "/CN=other.test" -days 1 -out "$fp_crt2" 2>/dev/null
+fp1="$(cert_fingerprint_sha256 "$key_dir/leaf.crt")"
+fp2="$(cert_fingerprint_sha256 "$fp_crt2")"
+reset_counts
+check_cert_fingerprint_matches "fp match" "$key_dir/leaf.crt" "$fp1" >/dev/null && rc=0 || rc=$?
+assert_eq "fp match rc" "$rc" "0"
+reset_counts
+check_cert_fingerprint_matches "fp mismatch" "$key_dir/leaf.crt" "$fp2" >/dev/null && rc=0 || rc=$?
+assert_eq "fp mismatch rc" "$rc" "1"
+reset_counts
+check_cert_fingerprint_differs "fp differs ok" "$fp1" "$fp2" >/dev/null && rc=0 || rc=$?
+assert_eq "fp differs ok rc" "$rc" "0"
+reset_counts
+check_cert_fingerprint_differs "fp differs same" "$fp1" "$fp1" >/dev/null && rc=0 || rc=$?
+assert_eq "fp differs same rc" "$rc" "1"
+
+# Config rejection helper (exit code + secret scan).
+printf 'config validation failed: overlap\n' >"$tmp/cfg-clean.out"
+printf 'oops leaked %s\n' "$sentinel_tok" >"$tmp/cfg-leak.out"
+reset_counts
+check_config_rejected "cfg rejected zero rc" 0 "$tmp/cfg-clean.out" >/dev/null && rc=0 || rc=$?
+assert_eq "cfg rejected zero rc" "$rc" "1"
+reset_counts
+check_config_rejected "cfg rejected clean" 1 "$tmp/cfg-clean.out" "tok=$sentinel_tok" >/dev/null && rc=0 || rc=$?
+assert_eq "cfg rejected clean rc" "$rc" "0"
+reset_counts
+check_config_rejected "cfg rejected leak" 1 "$tmp/cfg-leak.out" "tok=$sentinel_tok" >/dev/null && rc=0 || rc=$?
+assert_eq "cfg rejected leak rc" "$rc" "1"
+
+# Plaintext rejected helper: mock server sending HTTP/1.1 200 fails, TLS alert passes.
+pt_http_port="$(free_port)"
+pt_close_port="$(free_port)"
+python3 - "$pt_http_port" "$pt_close_port" <<'PY' &
+import socket, sys, threading
+p1, p2 = int(sys.argv[1]), int(sys.argv[2])
+def serve_n(port, payload, n=2):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port)); s.listen(4)
+    for _ in range(n):
+        c, _ = s.accept()
+        try:
+            data = c.recv(1024)
+            if data:
+                c.sendall(payload)
+        finally:
+            c.close()
+    s.close()
+t1 = threading.Thread(target=serve_n, args=(p1, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+t2 = threading.Thread(target=serve_n, args=(p2, b"\x15\x03\x03\x00\x02\x02\x28"))
+t1.start(); t2.start(); t1.join(); t2.join()
+PY
+pt_pid=$!
+wait_port "$pt_http_port"
+wait_port "$pt_close_port"
+reset_counts
+check_plaintext_rejected "pt rejected fail on http" "$pt_http_port" "example.test" >/dev/null && rc=0 || rc=$?
+assert_eq "pt rejected fail on http rc" "$rc" "1"
+reset_counts
+check_plaintext_rejected "pt rejected pass on tls alert" "$pt_close_port" "example.test" >/dev/null && rc=0 || rc=$?
+assert_eq "pt rejected pass on tls alert rc" "$rc" "0"
+wait "$pt_pid" 2>/dev/null || true
+
+# KEEP_LOGS=1 must keep a4.conf and delete a4 credential-bearing artifacts.
+keep_a4="$tmp/keep-a4"
+mkdir -p "$keep_a4/gen1-backup" "$keep_a4/state-badperm"
+: >"$keep_a4/a4.conf"
+: >"$keep_a4/build.log"
+: >"$keep_a4/manual.key"
+: >"$keep_a4/manual.crt"
+: >"$keep_a4/metrics.txt"
+: >"$keep_a4/tardi-gen1.log"
+a3_work="$keep_a4"
+KEEP_LOGS=1 cleanup >/dev/null
+a3_work=""
+for gone in gen1-backup state-badperm manual.key manual.crt metrics.txt tardi-gen1.log; do
+  tests_run=$((tests_run + 1))
+  if [ -e "$keep_a4/$gone" ]; then
+    echo "FAIL: KEEP_LOGS=1 retained disallowed a4 path $gone" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+done
+for kept in build.log a4.conf; do
+  tests_run=$((tests_run + 1))
+  if [ ! -e "$keep_a4/$kept" ]; then
+    echo "FAIL: KEEP_LOGS=1 deleted allowlisted a4 metadata $kept" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+done
+
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

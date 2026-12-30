@@ -477,6 +477,7 @@ CONF
     TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
     TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
     TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
+    TARDIGRADE_TLS_HTTPS_REDIRECT=true \
     "$tardi" >"$work/tardi.out" 2>&1 &
     a3_tardi_pid=$!
   }
@@ -565,6 +566,39 @@ PY
       "GET for $h2 unexpectedly returned HTTP $cross_host_code instead of 404"
   fi
 
+  local wrong_token_code unmanaged_host_code non_challenge_pre_code post_challenge_code
+  wrong_token_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/.well-known/acme-challenge/wrong-token-not-published" 2>/dev/null)"
+  if [ "$wrong_token_code" = "404" ]; then
+    ok "a3: the real HTTP-01 listener rejects an unpublished token under a managed Host with 404"
+  else
+    bad "a3: the real HTTP-01 listener rejects an unpublished token under a managed Host with 404" \
+      "wrong token returned HTTP $wrong_token_code instead of 404"
+  fi
+
+  unmanaged_host_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${unmanaged}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
+  if [ "$unmanaged_host_code" = "421" ]; then
+    ok "a3: the real HTTP-01 listener rejects an unmanaged Host requesting a live challenge token with 421"
+  else
+    bad "a3: the real HTTP-01 listener rejects an unmanaged Host requesting a live challenge token with 421" \
+      "unmanaged Host returned HTTP $unmanaged_host_code instead of 421"
+  fi
+
+  non_challenge_pre_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/healthz" 2>/dev/null)"
+  if [ "$non_challenge_pre_code" = "404" ]; then
+    ok "a3: non-challenge HTTP requests for an unpublished managed Host return 404 rather than redirecting or exposing gateway routes"
+  else
+    bad "a3: non-challenge HTTP requests for an unpublished managed Host return 404 rather than redirecting or exposing gateway routes" \
+      "GET /healthz pre-issuance returned HTTP $non_challenge_pre_code instead of 404"
+  fi
+
+  post_challenge_code="$(curl -s --max-time 3 -X POST -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
+  if [ "$post_challenge_code" = "404" ]; then
+    ok "a3: non-GET/HEAD methods on the real HTTP-01 challenge path are rejected with 404"
+  else
+    bad "a3: non-GET/HEAD methods on the real HTTP-01 challenge path are rejected with 404" \
+      "POST challenge path returned HTTP $post_challenge_code instead of 404"
+  fi
+
   : >"$tap_release"
 
   if ! wait_served "$h1" 90; then
@@ -614,15 +648,97 @@ PY
 
   # The real HTTP-01 listener must not keep serving challenge material once
   # the order that published it is done -- checked against the *actual*
-  # issued token captured above, not an invented one (which would 404
-  # regardless of whether real cleanup ever ran).
-  local residue_code
+  # issued tokens for both hosts captured by the tap, not invented ones.
+  local h2_path="" h2_token=""
+  h2_path="$(awk -F'\t' -v h="$h2" '{split($1,a,":"); if (a[1]==h && $2 ~ /^\/\.well-known\/acme-challenge\//) {print $2; exit}}' "$tap_log")"
+  h2_token="${h2_path##*/}"
+  if [ -n "$h2_path" ] && [ "$h2_token" != "$real_token" ]; then
+    ok "a3: the independent CA's own real HTTP-01 validation requests were observed for both managed hostnames with distinct tokens"
+  else
+    bad "a3: the independent CA's own real HTTP-01 validation requests were observed for both managed hostnames with distinct tokens" \
+      "h2_path='${h2_path}' real_token='${real_token}'"
+  fi
+
+  local residue_code residue_code_h2
   residue_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
   if [ "$residue_code" = "404" ]; then
     ok "a3: the real HTTP-01 listener leaves no challenge residue for the actual issued token after issuance"
   else
     bad "a3: the real HTTP-01 listener leaves no challenge residue for the actual issued token after issuance" \
       "listener still answered the real issued token with HTTP $residue_code after issuance completed"
+  fi
+
+  if [ -n "$h2_path" ]; then
+    residue_code_h2="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}${h2_path}" 2>/dev/null)"
+    if [ "$residue_code_h2" = "404" ]; then
+      ok "a3: the real HTTP-01 listener leaves no challenge residue for the second managed host's issued token"
+    else
+      bad "a3: the real HTTP-01 listener leaves no challenge residue for the second managed host's issued token" \
+        "listener still answered $h2's issued token with HTTP $residue_code_h2 after issuance completed"
+    fi
+  fi
+
+  # Verify post-issuance HTTPS redirect semantics on the HTTP-01 listener:
+  # published managed hosts redirect non-challenge paths with 308 while
+  # challenge paths stay exempt (checked above) and unmanaged hosts get 404.
+  local redirect_headers redirect_code redirect_loc unmanaged_non_challenge_code
+  redirect_headers="$(curl -s -D - -o /dev/null --max-time 3 -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/healthz" 2>/dev/null)"
+  redirect_code="$(printf '%s\n' "$redirect_headers" | awk 'NR==1{print $2}')"
+  redirect_loc="$(printf '%s\n' "$redirect_headers" | awk 'tolower($1)=="location:"{sub(/\r$/,"",$2); print $2; exit}')"
+  if [ "$redirect_code" = "308" ] && [ "$redirect_loc" = "https://${h1}:${main_port}/healthz" ]; then
+    ok "a3: non-challenge HTTP requests for a published managed Host redirect with 308 to the configured HTTPS port"
+  else
+    bad "a3: non-challenge HTTP requests for a published managed Host redirect with 308 to the configured HTTPS port" \
+      "got HTTP '$redirect_code' Location '$redirect_loc', expected 308 https://${h1}:${main_port}/healthz"
+  fi
+  unmanaged_non_challenge_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${unmanaged}" "http://127.0.0.1:${http01_tardi_port}/healthz" 2>/dev/null)"
+  if [ "$unmanaged_non_challenge_code" = "404" ]; then
+    ok "a3: non-challenge HTTP requests for an unmanaged Host are not redirected and return 404"
+  else
+    bad "a3: non-challenge HTTP requests for an unmanaged Host are not redirected and return 404" \
+      "got HTTP $unmanaged_non_challenge_code instead of 404"
+  fi
+
+  # Verify the served leaf certificate's public key matches the persisted
+  # leaf key (CSR public key correctness) and differs from account.key.
+  local current_file leaf_key_path served_pub leaf_pub account_pub
+  current_file="$(find "$state_dir/groups" -maxdepth 2 -name current 2>/dev/null | head -n 1)"
+  if [ -n "$current_file" ] && [ -f "$work/chain-h1-0.pem" ]; then
+    local group_dir gen_id
+    group_dir="$(dirname "$current_file")"
+    gen_id="$(tr -d '[:space:]' <"$current_file")"
+    leaf_key_path="$group_dir/generations/$gen_id/leaf.key"
+    served_pub="$(openssl x509 -in "$work/chain-h1-0.pem" -pubkey -noout 2>/dev/null)"
+    leaf_pub="$(openssl pkey -in "$leaf_key_path" -pubout 2>/dev/null)"
+    account_pub="$(openssl pkey -in "$state_dir/account.key" -pubout 2>/dev/null)"
+    if [ -n "$served_pub" ] && [ "$served_pub" = "$leaf_pub" ] && [ "$served_pub" != "$account_pub" ]; then
+      ok "a3: served certificate's public key matches the persisted leaf key and differs from the account key"
+    else
+      bad "a3: served certificate's public key matches the persisted leaf key and differs from the account key" \
+        "public key mismatch or account-key reuse detected (leaf_key=$leaf_key_path)"
+    fi
+  else
+    bad "a3: served certificate's public key matches the persisted leaf key and differs from the account key" \
+      "missing committed state current file or served leaf certificate"
+  fi
+
+  # Verify gateway logs did not leak private keys, challenge tokens, or key
+  # authorizations (secret-redaction contract).
+  local log_leak=""
+  if grep -qE 'BEGIN (EC )?PRIVATE KEY' "$work/tardi.log" "$work/tardi.out" 2>/dev/null; then
+    log_leak="private key PEM marker"
+  elif [ -n "$real_token" ] && grep -qF "$real_token" "$work/tardi.log" "$work/tardi.out" 2>/dev/null; then
+    log_leak="h1 challenge token"
+  elif [ -n "$h2_token" ] && grep -qF "$h2_token" "$work/tardi.log" "$work/tardi.out" 2>/dev/null; then
+    log_leak="h2 challenge token"
+  elif [ -n "$correct_resp" ] && grep -qF "$correct_resp" "$work/tardi.log" "$work/tardi.out" 2>/dev/null; then
+    log_leak="key authorization"
+  fi
+  if [ -z "$log_leak" ]; then
+    ok "a3: gateway logs leak no private key material, challenge tokens, or key authorizations"
+  else
+    bad "a3: gateway logs leak no private key material, challenge tokens, or key authorizations" \
+      "found $log_leak in gateway logs"
   fi
 
   # --- restart recovery with the CA process stopped: no network needed ---

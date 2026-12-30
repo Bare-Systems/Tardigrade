@@ -1030,3 +1030,51 @@ test "ACME orders: the issued chain owns a durable copy of the requested order g
     try testing.expectEqualStrings("a.example.com", issued.hostnames[0]);
     try testing.expectEqualStrings("b.example.com", issued.hostnames[1]);
 }
+
+test "ACME orders (#833): no silent automatic retry on protocol errors requiring a fresh order or challenge" {
+    // AuthorizationInvalid: must not create a second order or re-trigger the challenge.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.authz.final_status = .invalid;
+
+        const names = [_][]const u8{"a.example.com"};
+        try testing.expectError(error.AuthorizationInvalid, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, env.options()));
+        try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/new-order"));
+        try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/authz/1/http-01"));
+        try testing.expectEqual(@as(usize, 0), env.ca.countRequests(.POST, "/order/1/finalize"));
+        try env.expectStoreEmpty();
+    }
+
+    // Rejected CSR (badCSR): must not re-submit finalize or open a replacement order.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.finalize.rejected = true;
+
+        const names = [_][]const u8{"a.example.com"};
+        try testing.expectError(error.CaRejected, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, env.options()));
+        try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/new-order"));
+        try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/order/1/finalize"));
+        try env.expectStoreEmpty();
+    }
+
+    // OrderInvalid after finalize: must not open a fresh order or re-submit finalize.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.order_poll.final_status = .invalid;
+
+        const names = [_][]const u8{"a.example.com"};
+        try testing.expectError(error.OrderInvalid, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, env.options()));
+        try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/new-order"));
+        try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/order/1/finalize"));
+        try env.expectStoreEmpty();
+    }
+}

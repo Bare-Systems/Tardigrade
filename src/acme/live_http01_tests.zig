@@ -725,3 +725,194 @@ test "ACME A3 (#883 P2): a cross-origin authorization URL from the real independ
     try env.expectStoreEmpty();
     try testing.expectEqual(@as(usize, 0), env.listener.activeConnections());
 }
+
+test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one fails and the other succeeds" {
+    const hosts = [_][]const u8{ "a.example.com", "b.example.com" };
+    var store = ChallengeStore.init(testing.allocator);
+    defer store.deinit();
+    var listener: Listener = undefined;
+    try listener.start(testing.allocator, "127.0.0.1", 0, .{
+        .managed_hosts = &hosts,
+        .store = &store,
+    });
+    defer listener.deinit();
+
+    var tmp_a = testing.tmpDir(.{});
+    defer tmp_a.cleanup();
+    var tmp_b = testing.tmpDir(.{});
+    defer tmp_b.cleanup();
+    var path_buf_a: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf_b: [std.fs.max_path_bytes]u8 = undefined;
+    const path_a_dir = path_buf_a[0..try tmp_a.dir.realPath(zig_compat.io(), &path_buf_a)];
+    const path_b_dir = path_buf_b[0..try tmp_b.dir.realPath(zig_compat.io(), &path_buf_b)];
+    const path_a = try std.fmt.allocPrint(testing.allocator, "{s}/state", .{path_a_dir});
+    defer testing.allocator.free(path_a);
+    const path_b = try std.fmt.allocPrint(testing.allocator, "{s}/state", .{path_b_dir});
+    defer testing.allocator.free(path_b);
+
+    var ca_a = fake.FakeCa.init(testing.allocator);
+    defer ca_a.deinit();
+    ca_a.script.new_order.expires_override = "2099-01-01T00:00:00Z";
+    var ca_b = fake.FakeCa.init(testing.allocator);
+    defer ca_b.deinit();
+    // Give `ca_b` a disjoint token sequence so `a`'s and `b`'s live tokens
+    // are distinct and each cross-host probe must return 404.
+    ca_b.nonce_seq = 1000;
+    ca_b.script.new_order.expires_override = "2099-01-01T00:00:00Z";
+
+    var t_a: transport_mod.Transport = .{ .allocator = testing.allocator, .dialer = ca_a.dialer() };
+    var t_b: transport_mod.Transport = .{ .allocator = testing.allocator, .dialer = ca_b.dialer() };
+    var state_a = try StateDir.open(path_a);
+    defer state_a.close();
+    var state_b = try StateDir.open(path_b);
+    defer state_b.close();
+    const session_a = try Session.open(testing.allocator, &t_a, &state_a, .{
+        .directory_url = directory_url,
+        .terms_of_service_agreed = true,
+    }, zig_compat.unixTimestamp());
+    defer session_a.close();
+    const session_b = try Session.open(testing.allocator, &t_b, &state_b, .{
+        .directory_url = directory_url,
+        .terms_of_service_agreed = true,
+    }, zig_compat.unixTimestamp());
+    defer session_b.close();
+
+    // Synchronization flags ensure both hosts' tokens are live simultaneously
+    // on the shared listener, and that `b` completes its failure cleanup
+    // before `a` performs its final live validation fetch.
+    const Shared = struct {
+        listener_port: u16,
+        a_ready: std.atomic.Value(bool) = .init(false),
+        b_ready: std.atomic.Value(bool) = .init(false),
+        b_done: std.atomic.Value(bool) = .init(false),
+        a_token_buf: [128]u8 = undefined,
+        a_token_len: std.atomic.Value(usize) = .init(0),
+        b_token_buf: [128]u8 = undefined,
+        b_token_len: std.atomic.Value(usize) = .init(0),
+        a_cross_checked: std.atomic.Value(bool) = .init(false),
+        b_cross_checked: std.atomic.Value(bool) = .init(false),
+        a_survived_b_cleanup: std.atomic.Value(bool) = .init(false),
+
+        fn waitFlag(flag: *const std.atomic.Value(bool)) bool {
+            var i: usize = 0;
+            while (i < 500) : (i += 1) {
+                if (flag.load(.acquire)) return true;
+                zig_compat.sleepNs(10 * std.time.ns_per_ms);
+            }
+            return false;
+        }
+
+        fn validateA(ctx: ?*anyopaque, host: []const u8, token: []const u8, key_auth: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (token.len > self.a_token_buf.len) return false;
+            @memcpy(self.a_token_buf[0..token.len], token);
+            self.a_token_len.store(token.len, .release);
+            self.a_ready.store(true, .release);
+
+            if (!waitFlag(&self.b_ready)) return false;
+            // While both tokens are live simultaneously, `a`'s token must 404
+            // under `b.example.com` and succeed under `a.example.com`.
+            var cross = liveFetch(testing.allocator, self.listener_port, "b.example.com", token) catch return false;
+            defer cross.deinit(testing.allocator);
+            if (cross.status != 404) return false;
+            self.a_cross_checked.store(true, .release);
+
+            // Wait until `b` has returned and cleaned up its failed order;
+            // `a`'s token must still be live and intact on the listener.
+            if (!waitFlag(&self.b_done)) return false;
+            var own = liveFetch(testing.allocator, self.listener_port, host, token) catch return false;
+            defer own.deinit(testing.allocator);
+            if (own.status != 200 or !std.mem.eql(u8, own.body, key_auth)) return false;
+            self.a_survived_b_cleanup.store(true, .release);
+            return true;
+        }
+
+        fn validateB(ctx: ?*anyopaque, host: []const u8, token: []const u8, key_auth: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (token.len > self.b_token_buf.len) return false;
+            @memcpy(self.b_token_buf[0..token.len], token);
+            self.b_token_len.store(token.len, .release);
+            self.b_ready.store(true, .release);
+
+            if (!waitFlag(&self.a_ready)) return false;
+            var cross = liveFetch(testing.allocator, self.listener_port, "a.example.com", token) catch return false;
+            defer cross.deinit(testing.allocator);
+            if (cross.status != 404) return false;
+            var own = liveFetch(testing.allocator, self.listener_port, host, token) catch return false;
+            defer own.deinit(testing.allocator);
+            if (own.status != 200 or !std.mem.eql(u8, own.body, key_auth)) return false;
+            self.b_cross_checked.store(true, .release);
+            // Return false so `ca_b` transitions `b`'s authorization to
+            // `invalid` after both tokens overlapped live; `b`'s cleanup must
+            // remove only `b`'s slot and leave `a`'s live slot untouched.
+            return false;
+        }
+    };
+
+    var shared = Shared{ .listener_port = listener.port() };
+    ca_a.live_validate = .{ .ctx = &shared, .validateFn = Shared.validateA };
+    ca_b.live_validate = .{ .ctx = &shared, .validateFn = Shared.validateB };
+
+    const WorkerA = struct {
+        session: *Session,
+        store: *ChallengeStore,
+        err: ?anyerror = null,
+        issued_ok: bool = false,
+
+        fn run(self: *@This()) void {
+            var opts = orders_mod.Options{};
+            fastPoll(&opts);
+            const names = [_][]const u8{"a.example.com"};
+            var issued = orders_mod.obtain(testing.allocator, &self.session.client, self.store, &names, opts) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer issued.deinit(testing.allocator);
+            self.issued_ok = std.mem.startsWith(u8, issued.chain_pem, "-----BEGIN CERTIFICATE-----");
+        }
+    };
+    const WorkerB = struct {
+        session: *Session,
+        store: *ChallengeStore,
+        shared: *Shared,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            defer self.shared.b_done.store(true, .release);
+            var opts = orders_mod.Options{};
+            fastPoll(&opts);
+            const names = [_][]const u8{"b.example.com"};
+            var issued = orders_mod.obtain(testing.allocator, &self.session.client, self.store, &names, opts) catch |e| {
+                self.err = e;
+                return;
+            };
+            issued.deinit(testing.allocator);
+        }
+    };
+
+    var wa = WorkerA{ .session = session_a, .store = &store };
+    var wb = WorkerB{ .session = session_b, .store = &store, .shared = &shared };
+    const ta = try std.Thread.spawn(.{}, WorkerA.run, .{&wa});
+    const tb = try std.Thread.spawn(.{}, WorkerB.run, .{&wb});
+    ta.join();
+    tb.join();
+
+    try testing.expectEqual(@as(?anyerror, null), wa.err);
+    try testing.expect(wa.issued_ok);
+    try testing.expectEqual(@as(?anyerror, error.AuthorizationInvalid), wb.err);
+    try testing.expect(shared.a_cross_checked.load(.acquire));
+    try testing.expect(shared.b_cross_checked.load(.acquire));
+    try testing.expect(shared.a_survived_b_cleanup.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), store.slots.items.len);
+    try testing.expectEqual(@as(usize, 0), listener.activeConnections());
+
+    const tok_a = shared.a_token_buf[0..shared.a_token_len.load(.acquire)];
+    const tok_b = shared.b_token_buf[0..shared.b_token_len.load(.acquire)];
+    try testing.expect(tok_a.len > 0 and tok_b.len > 0);
+    var gone_a = try liveFetch(testing.allocator, listener.port(), "a.example.com", tok_a);
+    defer gone_a.deinit(testing.allocator);
+    try testing.expectEqual(@as(u16, 404), gone_a.status);
+    var gone_b = try liveFetch(testing.allocator, listener.port(), "b.example.com", tok_b);
+    defer gone_b.deinit(testing.allocator);
+    try testing.expectEqual(@as(u16, 404), gone_b.status);
+}

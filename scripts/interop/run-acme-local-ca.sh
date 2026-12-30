@@ -43,10 +43,11 @@
 #   PEBBLE_IMAGE               pinned Pebble image reference (default below)
 #   ACME_INTEROP_RESULTS_DIR   where JSON/JUnit evidence is written
 #                              (default <repo>/.zig-cache/acme-interop)
-#   KEEP_LOGS=1                keep non-credential work-dir diagnostics
-#                              (credential-bearing state, tap logs, private
-#                              keys, and raw gateway/CA logs are always
-#                              deleted on exit)
+#   KEEP_LOGS=1                keep only explicitly safe generated metadata
+#                              (a3.conf and build.log); raw HTTP/TLS/CA
+#                              outputs, credential-bearing state, tap logs,
+#                              private keys, and process logs are always
+#                              deleted on exit
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -110,21 +111,19 @@ cleanup() {
   wait 2>/dev/null
   if [ -n "$a3_work" ]; then
     if [ "${KEEP_LOGS:-0}" = 1 ]; then
-      # Never retain credential-bearing state, tap captures, private keys, or
-      # raw gateway/CA logs even when KEEP_LOGS=1 is requested.
-      rm -rf \
-        "$a3_work/state" \
-        "$a3_work/state-reject" \
-        "$a3_work/pebble-root" \
-        "$a3_work"/http01-tap* \
-        "$a3_work/tap.out" \
-        "$a3_work/tap.err" \
-        "$a3_work"/*-probe.body \
-        "$a3_work"/tardi*.log \
-        "$a3_work"/tardi*.out \
-        "$a3_work"/pebble*.log \
-        "$a3_work"/*.key
-      echo "a3 work dir kept (credential-bearing artifacts removed): $a3_work"
+      # Allowlist-only retention: never retain raw HTTP/TLS/CA outputs,
+      # credential-bearing state, tap captures, private keys, or process logs
+      # even when KEEP_LOGS=1 is requested.
+      local entry base
+      for entry in "$a3_work"/* "$a3_work"/.[!.]* "$a3_work"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        base="${entry##*/}"
+        case "$base" in
+          build.log | a3.conf) ;;
+          *) rm -rf -- "$entry" ;;
+        esac
+      done
+      echo "a3 work dir kept (only safe metadata retained): $a3_work"
     else
       rm -rf "$a3_work"
     fi
@@ -258,6 +257,105 @@ check_distinct_observed_tokens() {
     return 0
   fi
   bad "$check_name" "missing or duplicate challenge token for the second hostname"
+  return 1
+}
+
+# Confirm a published managed host's non-challenge HTTP request redirects with
+# 308 to the exact expected HTTPS Location without ever printing the observed
+# Location header into stdout/JSON/JUnit.
+check_https_redirect() {
+  local check_name="$1" redirect_code="$2" redirect_loc="$3" expected_loc="$4"
+  if [ "$redirect_code" = "308" ] && [ "$redirect_loc" = "$expected_loc" ]; then
+    ok "$check_name"
+    return 0
+  fi
+  local safe_code="non_numeric"
+  case "$redirect_code" in
+    [0-9][0-9][0-9]) safe_code="$redirect_code" ;;
+    "") safe_code="none" ;;
+  esac
+  local reason="location_mismatch"
+  if [ "$redirect_code" != "308" ]; then
+    if [ "$redirect_loc" != "$expected_loc" ]; then
+      reason="status_and_location_mismatch"
+    else
+      reason="status_mismatch"
+    fi
+  fi
+  bad "$check_name" "unexpected HTTPS redirect (status=$safe_code; $reason)"
+  return 1
+}
+
+# Validate terminal evidence for the independent-CA rejected-authorization
+# case. Requires the live-publication check to have passed, the reject tap
+# hold timeout marker to be absent, zero timeout504 outcomes, 1..4 actual
+# forced404 outcomes sent after release, and exactly one distinct captured
+# (host, path) target matching the held validation request. Diagnostics are
+# strictly classified/numeric and never emit hosts, paths, tokens, or bodies.
+check_reject_terminal_evidence() {
+  local check_name="$1" rej_cleaned="$2" rej_failures_after="$3"
+  local tap_reject_log="$4" tap_reject_timeout="$5" reject_ka_ok="$6"
+  local rej_committed="$7" rej_served_cert="$8" pebble_saw_invalid="$9"
+  local expected_host="${10:-}" expected_path="${11:-}"
+
+  local tap_timeout_absent=1
+  [ -e "$tap_reject_timeout" ] && tap_timeout_absent=0
+
+  local log_readable=0 forced_count=0 timeout_count=0 distinct_targets=0 matches_expected=0
+  if [ -f "$tap_reject_log" ] && [ -r "$tap_reject_log" ]; then
+    log_readable=1
+    local stats=""
+    stats="$(EXPECTED_HOST="$expected_host" EXPECTED_PATH="$expected_path" awk -F'\t' '
+      BEGIN { eh = tolower(ENVIRON["EXPECTED_HOST"]); ep = ENVIRON["EXPECTED_PATH"] }
+      $3 == "forced404" {
+        fc++
+        split($1, a, ":")
+        h = tolower(a[1])
+        key = h SUBSEP $2
+        if (!(key in seen)) {
+          seen[key] = 1
+          dc++
+          if (eh != "" && ep != "" && h == eh && $2 == ep) {
+            me = 1
+          }
+        }
+      }
+      $3 == "timeout504" { tc++ }
+      END { print (fc+0), (tc+0), (dc+0), (me+0) }
+    ' "$tap_reject_log" 2>/dev/null || echo "0 0 0 0")"
+    read -r forced_count timeout_count distinct_targets matches_expected <<<"$stats"
+  fi
+
+  local expected_ok=1
+  if [ -n "$expected_host" ] || [ -n "$expected_path" ]; then
+    if [ "$distinct_targets" -ne 1 ] || [ "$matches_expected" -ne 1 ]; then
+      expected_ok=0
+    fi
+  fi
+
+  if [ "$rej_cleaned" = "1" ] \
+    && [ "$reject_ka_ok" = "1" ] \
+    && [ "$rej_failures_after" = "1" ] \
+    && [ "$log_readable" -eq 1 ] \
+    && [ "$tap_timeout_absent" -eq 1 ] \
+    && [ "$timeout_count" -eq 0 ] \
+    && [ "$forced_count" -ge 1 ] && [ "$forced_count" -le 4 ] \
+    && [ "$distinct_targets" -eq 1 ] \
+    && [ "$expected_ok" -eq 1 ] \
+    && [ -z "$rej_committed" ] \
+    && [ "$rej_served_cert" = "0" ] \
+    && [ "$pebble_saw_invalid" = "1" ]; then
+    ok "$check_name"
+    return 0
+  fi
+
+  local safe_failures="non_numeric"
+  case "$rej_failures_after" in
+    "" | *[!0-9]*) ;;
+    *) safe_failures="$rej_failures_after" ;;
+  esac
+  bad "$check_name" \
+    "cleaned=$rej_cleaned ka_ok=$reject_ka_ok failures=$safe_failures log_ok=$log_readable tap_timeout=$( [ "$tap_timeout_absent" -eq 1 ] && echo no || echo yes ) timeout504=$timeout_count forced404=$forced_count distinct_targets=$distinct_targets target_match=$expected_ok committed=$( [ -n "$rej_committed" ] && echo yes || echo no ) served_cert=$rej_served_cert pebble_invalid=$pebble_saw_invalid"
   return 1
 }
 
@@ -457,16 +555,16 @@ def wait_gate(cond, state, ready_p, release_p, timeout_p, host_only, path):
             atomic_write(ready_p, f"{host_only}\t{path}\n")
             cond.notify_all()
         while state["phase"] == "holding":
-            if os.path.exists(release_p):
-                state["phase"] = "released"
-                cond.notify_all()
-                return True
             remaining = state["deadline"] - time.monotonic()
             if remaining <= 0:
                 state["phase"] = "timed_out"
                 atomic_write(timeout_p, "hold_timeout\n")
                 cond.notify_all()
                 return False
+            if os.path.exists(release_p):
+                state["phase"] = "released"
+                cond.notify_all()
+                return True
             cond.wait(timeout=min(0.02, remaining))
         return state["phase"] == "released"
 
@@ -479,13 +577,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # which managed name this validation request is for.
         host_only = host_hdr.split(":", 1)[0]
         if os.path.exists(reject_mode_path) and self.path.startswith("/.well-known/acme-challenge/"):
-            with log_lock:
-                with open(reject_log_path, "a") as f:
-                    f.write(f"{host_hdr}\t{self.path}\tforced404\n")
             # Hold *every* validation request (Pebble issues concurrent
             # multi-perspective GETs) until released or timed out so one
             # unheld peer cannot fail the authorization before the
-            # live-publication probe runs.
+            # live-publication probe runs. Record the outcome only after
+            # wait_gate resolves and the actual response is sent.
             if not wait_gate(
                 reject_cond,
                 reject_state,
@@ -500,16 +596,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                self.wfile.flush()
+                with log_lock:
+                    with open(reject_log_path, "a") as f:
+                        f.write(f"{host_hdr}\t{self.path}\ttimeout504\n")
                 return
             body = b"forced-404\n"
             self.send_response(404)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
+            with log_lock:
+                with open(reject_log_path, "a") as f:
+                    f.write(f"{host_hdr}\t{self.path}\tforced404\n")
             return
-        with log_lock:
-            with open(log_path, "a") as f:
-                f.write(f"{host_hdr}\t{self.path}\tforwarded\n")
         if host_only == hold_host and self.path.startswith("/.well-known/acme-challenge/"):
             if not wait_gate(
                 hold_cond,
@@ -525,7 +626,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                self.wfile.flush()
+                with log_lock:
+                    with open(log_path, "a") as f:
+                        f.write(f"{host_hdr}\t{self.path}\ttimeout504\n")
                 return
+        with log_lock:
+            with open(log_path, "a") as f:
+                f.write(f"{host_hdr}\t{self.path}\tforwarded\n")
         self._forward(host_hdr)
 
     def _forward(self, host_hdr):
@@ -903,11 +1011,10 @@ CONF
     # Allow a brief settle window to verify the gateway does not immediately
     # retry the failed authorization.
     sleep 2
-    local rej_failures_after=0 rej_forced_count=0 rej_committed=""
+    local rej_failures_after=0 rej_committed=""
     if [ -n "$rej_renewal_file" ] && [ -r "$rej_renewal_file" ]; then
       rej_failures_after="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("failures", 0))' "$rej_renewal_file" 2>/dev/null || echo 0)"
     fi
-    rej_forced_count="$(awk -F'\t' '$3=="forced404"{c++} END{print c+0}' "$tap_reject_log" 2>/dev/null || echo 0)"
     rej_committed="$(find "$reject_state_dir/groups" \( -name current -o -name chain.pem \) 2>/dev/null | head -n 1)"
 
     docker logs "$pebble_name" >"$work/pebble-reject.log" 2>&1 || true
@@ -923,15 +1030,11 @@ CONF
       rej_served_cert=1
     fi
 
-    if [ "$rej_cleaned" -eq 1 ] && [ "${rej_failures_after:-0}" -eq 1 ] \
-      && [ "$rej_forced_count" -ge 1 ] && [ "$rej_forced_count" -le 4 ] \
-      && [ -z "$rej_committed" ] && [ "$rej_served_cert" -eq 0 ] \
-      && [ "$pebble_saw_invalid" -eq 1 ]; then
-      ok "a3: independent-CA rejected authorization (forced 404) fails terminally, cleans up the live token, emits no certificate, and does not immediately retry"
-    else
-      bad "a3: independent-CA rejected authorization (forced 404) fails terminally, cleans up the live token, emits no certificate, and does not immediately retry" \
-        "cleaned=$rej_cleaned failures=$rej_failures_after forced404=$rej_forced_count committed=$( [ -n "$rej_committed" ] && echo yes || echo no ) served_cert=$rej_served_cert pebble_invalid=$pebble_saw_invalid"
-    fi
+    check_reject_terminal_evidence \
+      "a3: independent-CA rejected authorization (forced 404) fails terminally, cleans up the live token, emits no certificate, and does not immediately retry" \
+      "$rej_cleaned" "$rej_failures_after" "$tap_reject_log" "$tap_reject_timeout" \
+      "$reject_ka_ok" "$rej_committed" "$rej_served_cert" "$pebble_saw_invalid" \
+      "$reject_host" "$reject_path"
 
     local old_rej_pid="$a3_tardi_pid"
     kill "$old_rej_pid" 2>/dev/null; wait "$old_rej_pid" 2>/dev/null; a3_tardi_pid=""
@@ -971,14 +1074,17 @@ PY
   }
 
   wait_served() {
-    local host="$1" deadline_s="$2" started
+    local host="$1" deadline_s="$2"
+    local started body_file="$work/served-$host.out" body=""
     started="$(date +%s)"
     while true; do
       if curl -s --fail --cacert "$work/pebble-issuing-root.pem" --resolve "${host}:${main_port}:127.0.0.1" \
-        --max-time 3 "https://${host}:${main_port}/healthz" -o "$work/served-$host.out" 2>/dev/null \
-        && [ "$(cat "$work/served-$host.out" 2>/dev/null)" = acme-a3-ok ]; then
-        return 0
+        --max-time 3 "https://${host}:${main_port}/healthz" -o "$body_file" 2>/dev/null; then
+        body="$(cat "$body_file" 2>/dev/null || true)"
+        rm -f "$body_file"
+        [ "$body" = acme-a3-ok ] && return 0
       fi
+      rm -f "$body_file"
       kill -0 "$a3_tardi_pid" 2>/dev/null || return 1
       [ $(( $(date +%s) - started )) -ge "$deadline_s" ] && return 1
       sleep 0.5
@@ -1169,13 +1275,10 @@ PY
   local redirect_headers redirect_code redirect_loc unmanaged_non_challenge_code
   redirect_headers="$(curl -s -D - -o /dev/null --max-time 3 -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/healthz" 2>/dev/null)"
   redirect_code="$(printf '%s\n' "$redirect_headers" | awk 'NR==1{print $2}')"
-  redirect_loc="$(printf '%s\n' "$redirect_headers" | awk 'tolower($1)=="location:"{sub(/\r$/,"",$2); print $2; exit}')"
-  if [ "$redirect_code" = "308" ] && [ "$redirect_loc" = "https://${h1}:${main_port}/healthz" ]; then
-    ok "a3: non-challenge HTTP requests for a published managed Host redirect with 308 to the configured HTTPS port"
-  else
-    bad "a3: non-challenge HTTP requests for a published managed Host redirect with 308 to the configured HTTPS port" \
-      "got HTTP '$redirect_code' Location '$redirect_loc', expected 308 https://${h1}:${main_port}/healthz"
-  fi
+  redirect_loc="$(printf '%s\n' "$redirect_headers" | awk 'tolower($1)=="location:"{sub(/\r$/,""); sub(/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[ \t]*/,""); print; exit}')"
+  check_https_redirect \
+    "a3: non-challenge HTTP requests for a published managed Host redirect with 308 to the configured HTTPS port" \
+    "$redirect_code" "$redirect_loc" "https://${h1}:${main_port}/healthz"
   unmanaged_non_challenge_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${unmanaged}" "http://127.0.0.1:${http01_tardi_port}/healthz" 2>/dev/null)"
   if [ "$unmanaged_non_challenge_code" = "404" ]; then
     ok "a3: non-challenge HTTP requests for an unmanaged Host are not redirected and return 404"

@@ -55,11 +55,15 @@ out_file="$tmp/redaction.out"
   check_key_auth_response "ka empty" "example.test" "$sentinel_tok" "" || true
   check_key_auth_response "ka missing tok" "example.test" "" "$sentinel_ka" || true
   check_key_auth_response "ka ok" "example.test" "$sentinel_tok" "$sentinel_ka" || true
+  check_https_redirect "redirect wrong loc" "308" "https://example.test/${sentinel_tok}/${sentinel_ka}" "https://example.test/healthz" || true
+  check_https_redirect "redirect wrong status and loc" "302" "https://example.test/${sentinel_ka}" "https://example.test/healthz" || true
+  check_https_redirect "redirect malformed status" "BAD_${sentinel_tok}" "https://example.test/healthz" "https://example.test/healthz" || true
+  check_https_redirect "redirect ok" "308" "https://example.test/healthz" "https://example.test/healthz" || true
   write_results "2026-12-30T00:00:00Z"
 } >"$out_file" 2>&1
 
-assert_eq "redaction pass count" "$pass" "2"
-assert_eq "redaction fail count" "$fail" "6"
+assert_eq "redaction pass count" "$pass" "3"
+assert_eq "redaction fail count" "$fail" "9"
 for artifact in "$out_file" "$results_dir/$mode-results.json" "$results_dir/$mode-results.junit.xml"; do
   for secret in "$sentinel_tok" "$sentinel_h2_tok" "$sentinel_ka" "SENTINEL_THUMB_989"; do
     tests_run=$((tests_run + 1))
@@ -174,7 +178,8 @@ reset_counts
 check_logs_for_secrets "scan pem pkcs8" "tok=$sentinel_tok" -- "$log_dir/pem-pkcs8.log" >/dev/null && rc=0 || rc=$?
 assert_eq "scan pem pkcs8 rc" "$rc" "1"
 
-# 5. KEEP_LOGS=1 must strip credential-bearing files/dirs.
+# 5. KEEP_LOGS=1 must retain only explicitly safe metadata (build.log, a3.conf)
+#    and strip raw HTTP/TLS/CA outputs and credential-bearing files/dirs.
 keep_work="$tmp/keep-work"
 mkdir -p "$keep_work/state" "$keep_work/state-reject" "$keep_work/pebble-root"
 : >"$keep_work/http01-tap.log"
@@ -184,26 +189,35 @@ mkdir -p "$keep_work/state" "$keep_work/state-reject" "$keep_work/pebble-root"
 : >"$keep_work/tap.err"
 : >"$keep_work/reject-probe.body"
 : >"$keep_work/final-probe.body"
+printf '%s\n' "$sentinel_ka" >"$keep_work/served-h.test.out"
+printf '%s\n' "$sentinel_ka" >"$keep_work/chain-h1.raw"
+printf '%s\n' "$sentinel_ka" >"$keep_work/reject-tls.out"
+printf '%s\n' "$sentinel_ka" >"$keep_work/unmanaged.out"
+printf '%s\n' "$sentinel_ka" >"$keep_work/pebble-dir.json"
+printf '%s\n' "$sentinel_ka" >"$keep_work/.hidden-secret"
 : >"$keep_work/tardi-initial.log"
 : >"$keep_work/tardi-initial.out"
 : >"$keep_work/pebble.log"
 : >"$keep_work/stray.key"
 : >"$keep_work/build.log"
+: >"$keep_work/a3.conf"
 a3_work="$keep_work"
 KEEP_LOGS=1 cleanup >/dev/null
 a3_work=""
-for gone in state state-reject pebble-root http01-tap.log http01-tap-ready http01-tap-timeout tap.out tap.err reject-probe.body final-probe.body tardi-initial.log tardi-initial.out pebble.log stray.key; do
+for gone in state state-reject pebble-root http01-tap.log http01-tap-ready http01-tap-timeout tap.out tap.err reject-probe.body final-probe.body served-h.test.out chain-h1.raw reject-tls.out unmanaged.out pebble-dir.json .hidden-secret tardi-initial.log tardi-initial.out pebble.log stray.key; do
   tests_run=$((tests_run + 1))
   if [ -e "$keep_work/$gone" ]; then
-    echo "FAIL: KEEP_LOGS=1 retained credential-bearing path $gone" >&2
+    echo "FAIL: KEEP_LOGS=1 retained disallowed path $gone" >&2
     tests_failed=$((tests_failed + 1))
   fi
 done
-tests_run=$((tests_run + 1))
-if [ ! -e "$keep_work/build.log" ]; then
-  echo "FAIL: KEEP_LOGS=1 deleted non-credential build.log" >&2
-  tests_failed=$((tests_failed + 1))
-fi
+for kept in build.log a3.conf; do
+  tests_run=$((tests_run + 1))
+  if [ ! -e "$keep_work/$kept" ]; then
+    echo "FAIL: KEEP_LOGS=1 deleted allowlisted metadata $kept" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+done
 
 # 6. Tap hold gate fails closed on timeout, holds subsequent same-host requests,
 #    and gates release on marker absence + exact live key-auth confirmation.
@@ -271,6 +285,8 @@ assert_eq "tap timeout first status" "$(cat "$t1/r1.code")" "504"
 assert_eq "tap timeout second status" "$(cat "$t1/r2.code")" "504"
 assert_eq "tap timeout marker exists" "$([ -e "$t1/timeout" ] && echo yes || echo no)" "yes"
 assert_eq "tap timeout backend hits" "$(wc -l <"$tap_hits" | tr -d '[:space:]')" "0"
+assert_eq "tap timeout forwarded count" "$(awk -F'\t' '$3=="forwarded"{c++} END{print c+0}' "$t1/tap.log")" "0"
+assert_eq "tap timeout timeout504 count" "$(awk -F'\t' '$3=="timeout504"{c++} END{print c+0}' "$t1/tap.log")" "2"
 for f in "$t1/timeout" "$t1/r1.body" "$t1/r2.body" "$t1/tap.out" "$t1/tap.err"; do
   tests_run=$((tests_run + 1))
   if grep -Fq -- "$sentinel_tok" "$f"; then
@@ -335,7 +351,8 @@ assert_eq "tap release second status" "$(cat "$t2/r2.code")" "200"
 assert_eq "tap release no timeout marker" "$([ -e "$t2/timeout" ] && echo yes || echo no)" "no"
 assert_eq "tap release forwarded both requests" "$(wc -l <"$tap_hits" | tr -d '[:space:]')" "4"
 
-# 6c. Reject-mode forced hold timeout writes reject timeout marker and returns 504.
+# 6c. Reject-mode forced hold timeout writes reject timeout marker, returns 504,
+#     logs timeout504, and records ZERO forced404 entries.
 t3_port="$(free_port)"
 t3="$tap_dir/rej-timeout"
 mkdir -p "$t3"
@@ -349,9 +366,105 @@ wait_port "$t3_port"
 rej_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: hold.test:${t3_port}" \
   "http://127.0.0.1:${t3_port}/.well-known/acme-challenge/${sentinel_tok}")"
 stop_pid "$t3_pid"; a3_tap_pid=""
-stop_pid "$backend_pid"; backend_pid=""
 assert_eq "tap reject timeout status" "$rej_code" "504"
 assert_eq "tap reject timeout marker exists" "$([ -e "$t3/rej-timeout" ] && echo yes || echo no)" "yes"
+assert_eq "tap reject timeout forced404 count" "$(awk -F'\t' '$3=="forced404"{c++} END{print c+0}' "$t3/rej.log")" "0"
+assert_eq "tap reject timeout timeout504 count" "$(awk -F'\t' '$3=="timeout504"{c++} END{print c+0}' "$t3/rej.log")" "1"
+
+# Terminal predicate must fail when timeout occurred after live probe.
+reset_counts
+check_reject_terminal_evidence "rej terminal timeout" \
+  1 1 "$t3/rej.log" "$t3/rej-timeout" 1 "" 0 1 "hold.test" "/.well-known/acme-challenge/${sentinel_tok}" \
+  >"$t3/term.out" 2>&1 && rc=0 || rc=$?
+assert_eq "rej terminal timeout rc" "$rc" "1"
+tests_run=$((tests_run + 1))
+if grep -Fq -- "$sentinel_tok" "$t3/term.out"; then
+  echo "FAIL: rej terminal timeout leaked token" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+
+# 6d. Reject-mode release before deadline returns 404 and logs actual forced404
+#     (zero timeout504), passing terminal evidence.
+t4_port="$(free_port)"
+t4="$tap_dir/rej-release"
+mkdir -p "$t4"
+: >"$t4/tap.log"; : >"$t4/rej.log"; : >"$t4/rej-mode"
+start_http01_tap "127.0.0.1" "$t4_port" "$backend_port" \
+  "$t4/tap.log" "hold.test" "$t4/ready" "$t4/release" "$t4/timeout" \
+  "$t4/rej-mode" "$t4/rej.log" "$t4/rej-ready" "$t4/rej-release" "$t4/rej-timeout" \
+  "3.0" "$t4/tap.out" "$t4/tap.err"
+t4_pid="$a3_tap_pid"
+wait_port "$t4_port"
+curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H "Host: hold.test:1111" \
+  "http://127.0.0.1:${t4_port}/.well-known/acme-challenge/${sentinel_tok}" >"$t4/r1.code" &
+c1=$!
+i=0
+while [ "$i" -lt 40 ] && [ ! -s "$t4/rej-ready" ]; do i=$((i + 1)); sleep 0.05; done
+curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H "Host: hold.test:2222" \
+  "http://127.0.0.1:${t4_port}/.well-known/acme-challenge/${sentinel_tok}" >"$t4/r2.code" &
+c2=$!
+sleep 0.1
+: >"$t4/rej-release"
+wait "$c1" "$c2"
+stop_pid "$t4_pid"; a3_tap_pid=""
+stop_pid "$backend_pid"; backend_pid=""
+
+assert_eq "tap reject release first status" "$(cat "$t4/r1.code")" "404"
+assert_eq "tap reject release second status" "$(cat "$t4/r2.code")" "404"
+assert_eq "tap reject release forced404 count" "$(awk -F'\t' '$3=="forced404"{c++} END{print c+0}' "$t4/rej.log")" "2"
+assert_eq "tap reject release timeout504 count" "$(awk -F'\t' '$3=="timeout504"{c++} END{print c+0}' "$t4/rej.log")" "0"
+
+# Multi-perspective requests for the same canonical host/path pass.
+reset_counts
+check_reject_terminal_evidence "rej terminal ok" \
+  1 1 "$t4/rej.log" "$t4/rej-timeout" 1 "" 0 1 "hold.test" "/.well-known/acme-challenge/${sentinel_tok}" \
+  >/dev/null && rc=0 || rc=$?
+assert_eq "rej terminal ok rc" "$rc" "0"
+
+# Even if forced404 exists, timeout marker present after probe must fail closed.
+: >"$t4/rej-timeout-late"
+reset_counts
+check_reject_terminal_evidence "rej terminal late marker" \
+  1 1 "$t4/rej.log" "$t4/rej-timeout-late" 1 "" 0 1 "hold.test" "/.well-known/acme-challenge/${sentinel_tok}" \
+  >/dev/null && rc=0 || rc=$?
+assert_eq "rej terminal late marker rc" "$rc" "1"
+
+# Missing live key-auth confirmation must fail closed.
+reset_counts
+check_reject_terminal_evidence "rej terminal ka not ok" \
+  1 1 "$t4/rej.log" "$t4/rej-timeout" 0 "" 0 1 "hold.test" "/.well-known/acme-challenge/${sentinel_tok}" \
+  >/dev/null && rc=0 || rc=$?
+assert_eq "rej terminal ka not ok rc" "$rc" "1"
+
+# Two distinct captured challenge paths must fail (cannot mask fresh challenge).
+printf 'hold.test:1111\t/.well-known/acme-challenge/%s\tforced404\nhold.test:1111\t/.well-known/acme-challenge/%s\tforced404\n' \
+  "$sentinel_tok" "$sentinel_h2_tok" >"$t4/rej-two-paths.log"
+reset_counts
+check_reject_terminal_evidence "rej terminal distinct targets" \
+  1 1 "$t4/rej-two-paths.log" "$t4/rej-timeout" 1 "" 0 1 "hold.test" "/.well-known/acme-challenge/${sentinel_tok}" \
+  >"$t4/two.out" 2>&1 && rc=0 || rc=$?
+assert_eq "rej terminal distinct targets rc" "$rc" "1"
+for secret in "$sentinel_tok" "$sentinel_h2_tok"; do
+  tests_run=$((tests_run + 1))
+  if grep -Fq -- "$secret" "$t4/two.out"; then
+    echo "FAIL: rej terminal distinct targets leaked token" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+done
+
+# Single forced404 targeting a different path than the captured held request must fail.
+reset_counts
+check_reject_terminal_evidence "rej terminal target mismatch" \
+  1 1 "$t4/rej.log" "$t4/rej-timeout" 1 "" 0 1 "hold.test" "/.well-known/acme-challenge/${sentinel_h2_tok}" \
+  >"$t4/mis.out" 2>&1 && rc=0 || rc=$?
+assert_eq "rej terminal target mismatch rc" "$rc" "1"
+for secret in "$sentinel_tok" "$sentinel_h2_tok"; do
+  tests_run=$((tests_run + 1))
+  if grep -Fq -- "$secret" "$t4/mis.out"; then
+    echo "FAIL: rej terminal target mismatch leaked token" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+done
 
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

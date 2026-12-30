@@ -792,6 +792,7 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
         b_token_len: std.atomic.Value(usize) = .init(0),
         a_cross_checked: std.atomic.Value(bool) = .init(false),
         b_cross_checked: std.atomic.Value(bool) = .init(false),
+        b_removed_while_a_live: std.atomic.Value(bool) = .init(false),
         a_survived_b_cleanup: std.atomic.Value(bool) = .init(false),
 
         fn waitFlag(flag: *const std.atomic.Value(bool), abort: *const std.atomic.Value(bool)) bool {
@@ -806,6 +807,9 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
 
         fn validateA(ctx: ?*anyopaque, host: []const u8, token: []const u8, key_auth: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var completed = false;
+            defer if (!completed) self.abort.store(true, .release);
+
             if (token.len > self.a_token_buf.len) return false;
             @memcpy(self.a_token_buf[0..token.len], token);
             self.a_token_len.store(token.len, .release);
@@ -820,17 +824,29 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
             self.a_cross_checked.store(true, .release);
 
             // Wait until `b` has returned and cleaned up its failed order;
+            // `b`'s token must already be gone while `a` is still live, and
             // `a`'s token must still be live and intact on the listener.
             if (!waitFlag(&self.b_done, &self.abort)) return false;
+            const b_len = self.b_token_len.load(.acquire);
+            if (b_len == 0) return false;
+            var gone_b = liveFetch(testing.allocator, self.listener_port, "b.example.com", self.b_token_buf[0..b_len]) catch return false;
+            defer gone_b.deinit(testing.allocator);
+            if (gone_b.status != 404) return false;
+            self.b_removed_while_a_live.store(true, .release);
+
             var own = liveFetch(testing.allocator, self.listener_port, host, token) catch return false;
             defer own.deinit(testing.allocator);
             if (own.status != 200 or !std.mem.eql(u8, own.body, key_auth)) return false;
             self.a_survived_b_cleanup.store(true, .release);
+            completed = true;
             return true;
         }
 
         fn validateB(ctx: ?*anyopaque, host: []const u8, token: []const u8, key_auth: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var reached_intentional_reject = false;
+            defer if (!reached_intentional_reject) self.abort.store(true, .release);
+
             if (token.len > self.b_token_buf.len) return false;
             @memcpy(self.b_token_buf[0..token.len], token);
             self.b_token_len.store(token.len, .release);
@@ -843,7 +859,11 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
             var own = liveFetch(testing.allocator, self.listener_port, host, token) catch return false;
             defer own.deinit(testing.allocator);
             if (own.status != 200 or !std.mem.eql(u8, own.body, key_auth)) return false;
+            // Ensure `a`'s cross-host probe also ran during the simultaneous
+            // live window before `b` intentionally fails and cleans up.
+            if (!waitFlag(&self.a_cross_checked, &self.abort)) return false;
             self.b_cross_checked.store(true, .release);
+            reached_intentional_reject = true;
             // Return false so `ca_b` transitions `b`'s authorization to
             // `invalid` after both tokens overlapped live; `b`'s cleanup must
             // remove only `b`'s slot and leave `a`'s live slot untouched.
@@ -909,6 +929,7 @@ test "ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one
     try testing.expectEqual(@as(?anyerror, error.AuthorizationInvalid), wb.err);
     try testing.expect(shared.a_cross_checked.load(.acquire));
     try testing.expect(shared.b_cross_checked.load(.acquire));
+    try testing.expect(shared.b_removed_while_a_live.load(.acquire));
     try testing.expect(shared.a_survived_b_cleanup.load(.acquire));
     try testing.expectEqual(@as(usize, 0), store.slots.items.len);
     try testing.expectEqual(@as(usize, 0), listener.activeConnections());

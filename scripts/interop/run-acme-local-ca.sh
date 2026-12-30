@@ -117,6 +117,9 @@ cleanup() {
         "$a3_work/state-reject" \
         "$a3_work/pebble-root" \
         "$a3_work"/http01-tap* \
+        "$a3_work/tap.out" \
+        "$a3_work/tap.err" \
+        "$a3_work"/*-probe.body \
         "$a3_work"/tardi*.log \
         "$a3_work"/tardi*.out \
         "$a3_work"/pebble*.log \
@@ -362,7 +365,7 @@ check_logs_for_secrets() {
       return 1
     fi
   done
-  scan_pattern_in_files -E 'BEGIN (EC )?PRIVATE KEY' "$@"
+  scan_pattern_in_files -E 'BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY' "$@"
   rc=$?
   if [ "$rc" -eq 1 ]; then
     bad "$check_name" "found private key PEM marker in gateway logs"
@@ -386,6 +389,220 @@ check_logs_for_secrets() {
       return 1
     fi
   done
+  ok "$check_name"
+  return 0
+}
+
+# Start the HTTP-01 logging/holding reverse proxy tap.
+# Uses monotonic hold deadlines and a threading.Condition so *every* matching
+# same-host validation request is held until release or deadline expiry. On
+# hold timeout it fails closed: writes a value-free timeout marker and responds
+# HTTP 504 instead of forwarding to the backend listener.
+# Sets global `a3_tap_pid` to the background python3 PID.
+start_http01_tap() {
+  local listen_host="$1" listen_port="$2" backend_port="$3"
+  local log_path="$4" hold_host="$5" ready_path="$6" release_path="$7" timeout_path="$8"
+  local reject_mode_path="$9" reject_log_path="${10}" reject_ready_path="${11}" reject_release_path="${12}" reject_timeout_path="${13}"
+  local hold_timeout_s="${14:-10}" tap_out="${15}" tap_err="${16}"
+  python3 - "$listen_host" "$listen_port" "$backend_port" "$log_path" "$hold_host" \
+    "$ready_path" "$release_path" "$timeout_path" \
+    "$reject_mode_path" "$reject_log_path" "$reject_ready_path" "$reject_release_path" "$reject_timeout_path" \
+    "$hold_timeout_s" \
+    >"$tap_out" 2>"$tap_err" <<'PY' &
+import http.server, os, socket, sys, threading, time
+
+(
+    listen_host,
+    listen_port,
+    backend_port,
+    log_path,
+    hold_host,
+    ready_path,
+    release_path,
+    timeout_path,
+    reject_mode_path,
+    reject_log_path,
+    reject_ready_path,
+    reject_release_path,
+    reject_timeout_path,
+    hold_timeout_s,
+) = sys.argv[1:15]
+listen_port = int(listen_port)
+backend_port = int(backend_port)
+hold_timeout_s = float(hold_timeout_s)
+
+log_lock = threading.Lock()
+hold_cond = threading.Condition()
+hold_state = {"phase": "idle", "deadline": 0.0}
+reject_cond = threading.Condition()
+reject_state = {"phase": "idle", "deadline": 0.0}
+
+
+def atomic_write(path, content):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+def wait_gate(cond, state, ready_p, release_p, timeout_p, host_only, path):
+    with cond:
+        if state["phase"] == "released":
+            return True
+        if state["phase"] == "timed_out":
+            return False
+        if state["phase"] == "idle":
+            state["phase"] = "holding"
+            state["deadline"] = time.monotonic() + hold_timeout_s
+            atomic_write(ready_p, f"{host_only}\t{path}\n")
+            cond.notify_all()
+        while state["phase"] == "holding":
+            if os.path.exists(release_p):
+                state["phase"] = "released"
+                cond.notify_all()
+                return True
+            remaining = state["deadline"] - time.monotonic()
+            if remaining <= 0:
+                state["phase"] = "timed_out"
+                atomic_write(timeout_p, "hold_timeout\n")
+                cond.notify_all()
+                return False
+            cond.wait(timeout=min(0.02, remaining))
+        return state["phase"] == "released"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        host_hdr = self.headers.get("Host", "")
+        # Pebble includes the (non-default) validation port in its Host
+        # header, e.g. "name.test:59758"; only the hostname identifies
+        # which managed name this validation request is for.
+        host_only = host_hdr.split(":", 1)[0]
+        if os.path.exists(reject_mode_path) and self.path.startswith("/.well-known/acme-challenge/"):
+            with log_lock:
+                with open(reject_log_path, "a") as f:
+                    f.write(f"{host_hdr}\t{self.path}\tforced404\n")
+            # Hold *every* validation request (Pebble issues concurrent
+            # multi-perspective GETs) until released or timed out so one
+            # unheld peer cannot fail the authorization before the
+            # live-publication probe runs.
+            if not wait_gate(
+                reject_cond,
+                reject_state,
+                reject_ready_path,
+                reject_release_path,
+                reject_timeout_path,
+                host_only,
+                self.path,
+            ):
+                body = b"tap-hold-timeout\n"
+                self.send_response(504)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = b"forced-404\n"
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        with log_lock:
+            with open(log_path, "a") as f:
+                f.write(f"{host_hdr}\t{self.path}\tforwarded\n")
+        if host_only == hold_host and self.path.startswith("/.well-known/acme-challenge/"):
+            if not wait_gate(
+                hold_cond,
+                hold_state,
+                ready_path,
+                release_path,
+                timeout_path,
+                host_only,
+                self.path,
+            ):
+                body = b"tap-hold-timeout\n"
+                self.send_response(504)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        self._forward(host_hdr)
+
+    def _forward(self, host_hdr):
+        try:
+            s = socket.create_connection(("127.0.0.1", backend_port), timeout=5)
+        except OSError:
+            body = b"tap: backend unreachable\n"
+            self.send_response(502)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        try:
+            s.sendall(
+                f"GET {self.path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n".encode()
+            )
+            s.settimeout(5)
+            data = b""
+            while True:
+                try:
+                    chunk = s.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            s.close()
+        head, _, body = data.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        try:
+            code = int(lines[0].split(b" ")[1])
+        except (IndexError, ValueError):
+            code = 502
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+srv = http.server.ThreadingHTTPServer((listen_host, listen_port), Handler)
+srv.serve_forever()
+PY
+  a3_tap_pid=$!
+}
+
+# Verify the pre-issuance tap hold gate did not time out before all probes
+# completed, AND that the exact expected key authorization is still live on the
+# listener right before release. Never prints tokens or response bodies.
+check_tap_hold_gate() {
+  local check_name="$1" timeout_marker="$2" listener_port="$3" host="$4" path="$5" expected_resp="$6" body_file="$7"
+  if [ -e "$timeout_marker" ]; then
+    bad "$check_name" "HTTP-01 tap hold timed out before pre-issuance probes completed"
+    return 1
+  fi
+  local final_code="" final_resp="" final_rc=0
+  final_code="$(curl -s --max-time 1 -o "$body_file" -w '%{http_code}' -H "Host: ${host}" "http://127.0.0.1:${listener_port}${path}" 2>/dev/null)" || final_rc=$?
+  if [ -r "$body_file" ]; then
+    final_resp="$(cat "$body_file")"
+    rm -f "$body_file"
+  fi
+  if [ -e "$timeout_marker" ]; then
+    bad "$check_name" "HTTP-01 tap hold timed out during final live-token confirmation probe"
+    return 1
+  fi
+  if [ "$final_code" != "200" ]; then
+    bad "$check_name" "final live-token probe returned HTTP ${final_code:-none} (curl_rc=$final_rc) instead of 200 before tap release"
+    return 1
+  fi
+  if [ -z "$expected_resp" ] || [ "$final_resp" != "$expected_resp" ]; then
+    bad "$check_name" "final live-token probe body did not match expected key authorization (${#final_resp} bytes)"
+    return 1
+  fi
   ok "$check_name"
   return 0
 }
@@ -520,130 +737,23 @@ PY
   # of every HTTP-01 validation request Pebble actually makes, supports a
   # reject mode (used first to prove a real independent-CA authorization
   # failure by deliberately returning 404 for a held live challenge), and
-  # in normal mode holds the very first request to the primary host (bounded
-  # by a 10s safety timeout) until this script releases it, giving the
-  # checks below a deterministic, non-racy window to probe the real
-  # listener directly with the real token while the CA is still waiting.
+  # in normal mode holds *every* validation request to the primary host
+  # (bounded by a 10s monotonic deadline) until this script releases it.
+  # If the hold ever expires before release, the tap fails closed (writes a
+  # value-free timeout marker and responds HTTP 504 instead of forwarding).
   local tap_log="$work/http01-tap.log" tap_ready="$work/http01-tap-ready" tap_release="$work/http01-tap-release"
+  local tap_timeout="$work/http01-tap-timeout"
   local tap_reject_mode="$work/http01-tap-reject-mode" tap_reject_log="$work/http01-tap-reject.log"
   local tap_reject_ready="$work/http01-tap-reject-ready" tap_reject_release="$work/http01-tap-reject-release"
+  local tap_reject_timeout="$work/http01-tap-reject-timeout"
+  local tap_hold_timeout_s="${ACME_TAP_HOLD_TIMEOUT_S:-10}"
   : >"$tap_log"
   : >"$tap_reject_log"
-  python3 - "$http01_bind_host" "$http01_port" "$http01_tardi_port" "$tap_log" "$h1" "$tap_ready" "$tap_release" \
-    "$tap_reject_mode" "$tap_reject_log" "$tap_reject_ready" "$tap_reject_release" \
-    >"$work/tap.out" 2>"$work/tap.err" <<'PY' &
-import http.server, os, socket, sys, time
-
-(
-    listen_host,
-    listen_port,
-    backend_port,
-    log_path,
-    hold_host,
-    ready_path,
-    release_path,
-    reject_mode_path,
-    reject_log_path,
-    reject_ready_path,
-    reject_release_path,
-) = sys.argv[1:12]
-listen_port = int(listen_port)
-backend_port = int(backend_port)
-held_once = [False]
-reject_held_once = [False]
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        host_hdr = self.headers.get("Host", "")
-        # Pebble includes the (non-default) validation port in its Host
-        # header, e.g. "name.test:59758"; only the hostname identifies
-        # which managed name this validation request is for.
-        host_only = host_hdr.split(":", 1)[0]
-        if os.path.exists(reject_mode_path) and self.path.startswith("/.well-known/acme-challenge/"):
-            with open(reject_log_path, "a") as f:
-                f.write(f"{host_hdr}\t{self.path}\tforced404\n")
-            if not reject_held_once[0]:
-                reject_held_once[0] = True
-                tmp_ready = reject_ready_path + ".tmp"
-                with open(tmp_ready, "w") as f:
-                    f.write(f"{host_only}\t{self.path}\n")
-                os.replace(tmp_ready, reject_ready_path)
-            # Hold *every* validation request (Pebble issues concurrent
-            # multi-perspective GETs) until released so one unheld peer cannot
-            # fail the authorization before the live-publication probe runs.
-            deadline = time.time() + 10
-            while time.time() < deadline and not os.path.exists(reject_release_path):
-                time.sleep(0.02)
-            body = b"forced-404\n"
-            self.send_response(404)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        with open(log_path, "a") as f:
-            f.write(f"{host_hdr}\t{self.path}\tforwarded\n")
-        if (
-            host_only == hold_host
-            and not held_once[0]
-            and self.path.startswith("/.well-known/acme-challenge/")
-        ):
-            held_once[0] = True
-            tmp_ready = ready_path + ".tmp"
-            with open(tmp_ready, "w") as f:
-                f.write(f"{host_only}\t{self.path}\n")
-            os.replace(tmp_ready, ready_path)
-            deadline = time.time() + 10
-            while time.time() < deadline and not os.path.exists(release_path):
-                time.sleep(0.02)
-        self._forward(host_hdr)
-
-    def _forward(self, host_hdr):
-        try:
-            s = socket.create_connection(("127.0.0.1", backend_port), timeout=5)
-        except OSError as e:
-            body = f"tap: backend unreachable: {e}".encode()
-            self.send_response(502)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        try:
-            s.sendall(
-                f"GET {self.path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n".encode()
-            )
-            s.settimeout(5)
-            data = b""
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except socket.timeout:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-        finally:
-            s.close()
-        head, _, body = data.partition(b"\r\n\r\n")
-        lines = head.split(b"\r\n")
-        try:
-            code = int(lines[0].split(b" ")[1])
-        except (IndexError, ValueError):
-            code = 502
-        self.send_response(code)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *a):
-        pass
-
-
-http.server.ThreadingHTTPServer.allow_reuse_address = True
-srv = http.server.ThreadingHTTPServer((listen_host, listen_port), Handler)
-srv.serve_forever()
-PY
-  a3_tap_pid=$!
+  start_http01_tap \
+    "$http01_bind_host" "$http01_port" "$http01_tardi_port" \
+    "$tap_log" "$h1" "$tap_ready" "$tap_release" "$tap_timeout" \
+    "$tap_reject_mode" "$tap_reject_log" "$tap_reject_ready" "$tap_reject_release" "$tap_reject_timeout" \
+    "$tap_hold_timeout_s" "$work/tap.out" "$work/tap.err"
 
   local tap_wait_i=0 tap_up=0
   while [ "$tap_wait_i" -lt 40 ]; do
@@ -750,18 +860,23 @@ CONF
     kill "$a3_tardi_pid" 2>/dev/null; wait "$a3_tardi_pid" 2>/dev/null; a3_tardi_pid=""
     rm -f "$tap_reject_mode"
   else
-    local reject_host="" reject_path="" reject_token="" reject_resp="" reject_http_code="" reject_probe_rc=0
+    local reject_host="" reject_path="" reject_token="" reject_resp="" reject_http_code="" reject_probe_rc=0 reject_ka_ok=0
     IFS=$'\t' read -r reject_host reject_path <"$tap_reject_ready"
     reject_token="${reject_path##*/}"
-    reject_http_code="$(curl -s --max-time 3 -o "$work/reject-probe.body" -w '%{http_code}' -H "Host: ${reject_host}" "http://127.0.0.1:${http01_tardi_port}${reject_path}" 2>/dev/null)" || reject_probe_rc=$?
+    reject_http_code="$(curl -s --max-time 1 -o "$work/reject-probe.body" -w '%{http_code}' -H "Host: ${reject_host}" "http://127.0.0.1:${http01_tardi_port}${reject_path}" 2>/dev/null)" || reject_probe_rc=$?
     if [ -r "$work/reject-probe.body" ]; then
       reject_resp="$(cat "$work/reject-probe.body")"
       rm -f "$work/reject-probe.body"
     fi
-    if [ "$reject_http_code" = "200" ]; then
-      check_key_auth_response \
+    if [ -e "$tap_reject_timeout" ]; then
+      bad "a3: rejected-authorization probe confirms live challenge was published before tap returned 404" \
+        "HTTP-01 tap reject hold timed out before live-publication probe completed"
+    elif [ "$reject_http_code" = "200" ]; then
+      if check_key_auth_response \
         "a3: rejected-authorization probe confirms live challenge was published before tap returned 404" \
-        "$reject_host" "$reject_token" "$reject_resp"
+        "$reject_host" "$reject_token" "$reject_resp"; then
+        reject_ka_ok=1
+      fi
     else
       bad "a3: rejected-authorization probe confirms live challenge was published before tap returned 404" \
         "expected HTTP 200 for live held challenge on Host $reject_host, got HTTP ${reject_http_code:-none} (curl_rc=$reject_probe_rc)"
@@ -822,10 +937,13 @@ CONF
     kill "$old_rej_pid" 2>/dev/null; wait "$old_rej_pid" 2>/dev/null; a3_tardi_pid=""
     rm -f "$tap_reject_mode"
 
+    local -a reject_scan_secrets=("rejected challenge token=$reject_token")
+    if [ "$reject_ka_ok" -eq 1 ]; then
+      reject_scan_secrets+=("rejected key authorization=$reject_resp")
+    fi
     check_logs_for_secrets \
       "a3: rejected-authorization gateway logs leak no private key material, challenge token, or key authorization" \
-      "rejected challenge token=$reject_token" \
-      "rejected key authorization=$reject_resp" \
+      "${reject_scan_secrets[@]}" \
       -- "$work/tardi-reject.log" "$work/tardi-reject.out"
   fi
 
@@ -899,14 +1017,20 @@ PY
       "captured validation request was for host '$real_host', expected $h1"
   fi
 
-  local correct_resp
-  correct_resp="$(curl -s --max-time 3 -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
-  check_key_auth_response \
+  # All pre-release probes are budgeted to --max-time 1 (6 probes + 1 final
+  # confirmation probe = 7s worst-case, strictly below the 10s monotonic tap
+  # hold deadline). check_tap_hold_gate fails closed if the hold expired or if
+  # the exact key authorization is no longer live right before release.
+  local correct_resp correct_ka_ok=0
+  correct_resp="$(curl -s --max-time 1 -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
+  if check_key_auth_response \
     "a3: the real HTTP-01 listener serves the correct key authorization for the issued token under its correct Host" \
-    "$h1" "$real_token" "$correct_resp"
+    "$h1" "$real_token" "$correct_resp"; then
+    correct_ka_ok=1
+  fi
 
   local cross_host_code
-  cross_host_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
+  cross_host_code="$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
   if [ "$cross_host_code" = "404" ]; then
     ok "a3: the real HTTP-01 listener does not serve the issued token's key authorization under a different managed Host"
   else
@@ -915,7 +1039,7 @@ PY
   fi
 
   local wrong_token_code unmanaged_host_code non_challenge_pre_code post_challenge_code
-  wrong_token_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/.well-known/acme-challenge/wrong-token-not-published" 2>/dev/null)"
+  wrong_token_code="$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/.well-known/acme-challenge/wrong-token-not-published" 2>/dev/null)"
   if [ "$wrong_token_code" = "404" ]; then
     ok "a3: the real HTTP-01 listener rejects an unpublished token under a managed Host with 404"
   else
@@ -923,7 +1047,7 @@ PY
       "wrong token returned HTTP $wrong_token_code instead of 404"
   fi
 
-  unmanaged_host_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${unmanaged}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
+  unmanaged_host_code="$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' -H "Host: ${unmanaged}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
   if [ "$unmanaged_host_code" = "421" ]; then
     ok "a3: the real HTTP-01 listener rejects an unmanaged Host requesting a live challenge token with 421"
   else
@@ -931,7 +1055,7 @@ PY
       "unmanaged Host returned HTTP $unmanaged_host_code instead of 421"
   fi
 
-  non_challenge_pre_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/healthz" 2>/dev/null)"
+  non_challenge_pre_code="$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/healthz" 2>/dev/null)"
   if [ "$non_challenge_pre_code" = "404" ]; then
     ok "a3: non-challenge HTTP requests for an unpublished managed Host return 404 rather than redirecting or exposing gateway routes"
   else
@@ -939,7 +1063,7 @@ PY
       "GET /healthz pre-issuance returned HTTP $non_challenge_pre_code instead of 404"
   fi
 
-  post_challenge_code="$(curl -s --max-time 3 -X POST -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
+  post_challenge_code="$(curl -s --max-time 1 -X POST -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
   if [ "$post_challenge_code" = "404" ]; then
     ok "a3: non-GET/HEAD methods on the real HTTP-01 challenge path are rejected with 404"
   else
@@ -947,12 +1071,28 @@ PY
       "POST challenge path returned HTTP $post_challenge_code instead of 404"
   fi
 
+  if ! check_tap_hold_gate \
+    "a3: pre-issuance HTTP-01 probes completed within the bounded tap hold before release" \
+    "$tap_timeout" "$http01_tardi_port" "$h1" "$real_path" "$correct_resp" "$work/final-probe.body"; then
+    return
+  fi
+
   : >"$tap_release"
 
   if ! wait_served "$h1" 90; then
+    if [ -e "$tap_timeout" ]; then
+      bad "a3: pre-issuance HTTP-01 probes completed within the bounded tap hold before release" \
+        "HTTP-01 tap hold timed out before release took effect"
+      return
+    fi
     docker logs "$pebble_name" >"$work/pebble.log" 2>&1 || true
     bad "a3: real independent-CA HTTP-01 issuance served through the shipping gateway" \
       "gateway never served a CA-verified certificate for $h1 in time; $(log_summary tardi_initial "$work/tardi-initial.log") $(log_summary pebble "$work/pebble.log")"
+    return
+  fi
+  if [ -e "$tap_timeout" ]; then
+    bad "a3: pre-issuance HTTP-01 probes completed within the bounded tap hold before release" \
+      "HTTP-01 tap hold timed out before release took effect"
     return
   fi
   if ! wait_served "$h2" 20; then
@@ -1052,14 +1192,10 @@ PY
     "a3: served certificate's public key matches the persisted leaf key and differs from the account key" \
     "$work/chain-h1-0.pem" "$current_file" "$state_dir/account.key"
 
-  # Verify initial gateway lifetime logs did not leak private keys, challenge
-  # tokens, or key authorizations (secret-redaction contract).
-  check_logs_for_secrets \
-    "a3: gateway logs leak no private key material, challenge tokens, or key authorizations" \
-    "h1 challenge token=$real_token" \
-    "h2 challenge token=$h2_token" \
-    "key authorization=$correct_resp" \
-    -- "$work/tardi-initial.log" "$work/tardi-initial.out"
+  local -a main_scan_secrets=("h1 challenge token=$real_token" "h2 challenge token=$h2_token")
+  if [ "$correct_ka_ok" -eq 1 ]; then
+    main_scan_secrets+=("key authorization=$correct_resp")
+  fi
 
   # --- restart recovery with the CA process stopped: no network needed ---
   local fingerprint_before fingerprint_after fingerprint_before_h2 fingerprint_after_h2
@@ -1068,6 +1204,13 @@ PY
   fingerprint_before_h2="$(openssl x509 -in "$work/chain-h2-0.pem" -noout -fingerprint -sha256 2>/dev/null)"
   local old_tardi_pid="$a3_tardi_pid"
   kill "$old_tardi_pid" 2>/dev/null; wait "$old_tardi_pid" 2>/dev/null; a3_tardi_pid=""
+
+  # Scan the initial gateway lifetime logs *after* shutdown/wait so buffered
+  # or teardown log lines cannot escape the secret-redaction gate.
+  check_logs_for_secrets \
+    "a3: gateway logs leak no private key material, challenge tokens, or key authorizations" \
+    "${main_scan_secrets[@]}" \
+    -- "$work/tardi-initial.log" "$work/tardi-initial.out"
 
   # The offline-restart claim only means something if the CA is actually
   # down: a failed or unconfirmed `docker stop` could leave Pebble reachable
@@ -1120,9 +1263,7 @@ PY
   fi
   check_logs_for_secrets \
     "a3: post-restart gateway logs leak no private key material, challenge tokens, or key authorizations" \
-    "h1 challenge token=$real_token" \
-    "h2 challenge token=$h2_token" \
-    "key authorization=$correct_resp" \
+    "${main_scan_secrets[@]}" \
     -- "$work/tardi-restart.log" "$work/tardi-restart.out"
   # Leave teardown (killing the gateway and tap, removing the Pebble
   # container, and the work dir) to the top-level `cleanup` EXIT trap,

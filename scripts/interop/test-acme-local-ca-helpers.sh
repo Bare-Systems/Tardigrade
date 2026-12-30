@@ -164,11 +164,26 @@ if [ "$(id -u)" -ne 0 ]; then
   chmod 600 "$log_dir/unreadable.log"
 fi
 
-# 4. KEEP_LOGS=1 must strip credential-bearing files/dirs.
+# 4. Additional PEM markers (RSA / PKCS8).
+printf '%s\n' '-----BEGIN RSA PRIVATE KEY-----' >"$log_dir/pem-rsa.log"
+printf '%s\n' '-----BEGIN PRIVATE KEY-----' >"$log_dir/pem-pkcs8.log"
+reset_counts
+check_logs_for_secrets "scan pem rsa" "tok=$sentinel_tok" -- "$log_dir/pem-rsa.log" >/dev/null && rc=0 || rc=$?
+assert_eq "scan pem rsa rc" "$rc" "1"
+reset_counts
+check_logs_for_secrets "scan pem pkcs8" "tok=$sentinel_tok" -- "$log_dir/pem-pkcs8.log" >/dev/null && rc=0 || rc=$?
+assert_eq "scan pem pkcs8 rc" "$rc" "1"
+
+# 5. KEEP_LOGS=1 must strip credential-bearing files/dirs.
 keep_work="$tmp/keep-work"
 mkdir -p "$keep_work/state" "$keep_work/state-reject" "$keep_work/pebble-root"
 : >"$keep_work/http01-tap.log"
 : >"$keep_work/http01-tap-ready"
+: >"$keep_work/http01-tap-timeout"
+: >"$keep_work/tap.out"
+: >"$keep_work/tap.err"
+: >"$keep_work/reject-probe.body"
+: >"$keep_work/final-probe.body"
 : >"$keep_work/tardi-initial.log"
 : >"$keep_work/tardi-initial.out"
 : >"$keep_work/pebble.log"
@@ -177,7 +192,7 @@ mkdir -p "$keep_work/state" "$keep_work/state-reject" "$keep_work/pebble-root"
 a3_work="$keep_work"
 KEEP_LOGS=1 cleanup >/dev/null
 a3_work=""
-for gone in state state-reject pebble-root http01-tap.log http01-tap-ready tardi-initial.log tardi-initial.out pebble.log stray.key; do
+for gone in state state-reject pebble-root http01-tap.log http01-tap-ready http01-tap-timeout tap.out tap.err reject-probe.body final-probe.body tardi-initial.log tardi-initial.out pebble.log stray.key; do
   tests_run=$((tests_run + 1))
   if [ -e "$keep_work/$gone" ]; then
     echo "FAIL: KEEP_LOGS=1 retained credential-bearing path $gone" >&2
@@ -189,6 +204,154 @@ if [ ! -e "$keep_work/build.log" ]; then
   echo "FAIL: KEEP_LOGS=1 deleted non-credential build.log" >&2
   tests_failed=$((tests_failed + 1))
 fi
+
+# 6. Tap hold gate fails closed on timeout, holds subsequent same-host requests,
+#    and gates release on marker absence + exact live key-auth confirmation.
+tap_dir="$tmp/tap-tests"
+mkdir -p "$tap_dir"
+backend_port="$(free_port)"
+tap_hits="$tap_dir/backend-hits"
+: >"$tap_hits"
+expected_ka="${sentinel_tok}.SYNTH_THUMB_989"
+
+python3 - "$backend_port" "$tap_hits" "$expected_ka" <<'PY' &
+import http.server, sys
+port, hits_path, ka = int(sys.argv[1]), sys.argv[2], sys.argv[3].encode()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(hits_path, "a") as f:
+            f.write(self.path + "\n")
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(ka)))
+        self.end_headers()
+        self.wfile.write(ka)
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+backend_pid=$!
+stop_pid() { [ -n "${1:-}" ] && kill "$1" 2>/dev/null || true; [ -n "${1:-}" ] && wait "$1" 2>/dev/null || true; }
+trap 'stop_pid "${a3_tap_pid:-}"; stop_pid "${backend_pid:-}"; chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+
+wait_port() {
+  local p="$1" i=0
+  while [ "$i" -lt 40 ]; do
+    python3 -c "import socket; socket.create_connection(('127.0.0.1', ${p}), timeout=0.1).close()" 2>/dev/null && return 0
+    i=$((i + 1)); sleep 0.05
+  done
+  return 1
+}
+wait_port "$backend_port"
+
+# 6a. Forced hold timeout: neither first nor concurrent second same-host request
+#     may forward to backend; timeout marker is written and value-free.
+t1_port="$(free_port)"
+t1="$tap_dir/timeout"
+mkdir -p "$t1"
+: >"$t1/tap.log"; : >"$t1/rej.log"
+start_http01_tap "127.0.0.1" "$t1_port" "$backend_port" \
+  "$t1/tap.log" "hold.test" "$t1/ready" "$t1/release" "$t1/timeout" \
+  "$t1/rej-mode" "$t1/rej.log" "$t1/rej-ready" "$t1/rej-release" "$t1/rej-timeout" \
+  "0.4" "$t1/tap.out" "$t1/tap.err"
+t1_pid="$a3_tap_pid"
+wait_port "$t1_port"
+
+curl -s --max-time 3 -o "$t1/r1.body" -w '%{http_code}' -H "Host: hold.test:${t1_port}" \
+  "http://127.0.0.1:${t1_port}/.well-known/acme-challenge/${sentinel_tok}" >"$t1/r1.code" &
+c1=$!
+sleep 0.08
+curl -s --max-time 3 -o "$t1/r2.body" -w '%{http_code}' -H "Host: hold.test:${t1_port}" \
+  "http://127.0.0.1:${t1_port}/.well-known/acme-challenge/${sentinel_tok}" >"$t1/r2.code" &
+c2=$!
+wait "$c1" "$c2"
+stop_pid "$t1_pid"; a3_tap_pid=""
+
+assert_eq "tap timeout first status" "$(cat "$t1/r1.code")" "504"
+assert_eq "tap timeout second status" "$(cat "$t1/r2.code")" "504"
+assert_eq "tap timeout marker exists" "$([ -e "$t1/timeout" ] && echo yes || echo no)" "yes"
+assert_eq "tap timeout backend hits" "$(wc -l <"$tap_hits" | tr -d '[:space:]')" "0"
+for f in "$t1/timeout" "$t1/r1.body" "$t1/r2.body" "$t1/tap.out" "$t1/tap.err"; do
+  tests_run=$((tests_run + 1))
+  if grep -Fq -- "$sentinel_tok" "$f"; then
+    echo "FAIL: tap timeout artifact leaked token: $f" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+done
+
+reset_counts
+check_tap_hold_gate "gate timeout" "$t1/timeout" "$backend_port" "hold.test" "/.well-known/acme-challenge/${sentinel_tok}" "$expected_ka" "$t1/final.body" >"$t1/gate.out" 2>&1 && rc=0 || rc=$?
+assert_eq "gate timeout rc" "$rc" "1"
+assert_eq "gate timeout fail" "$fail" "1"
+tests_run=$((tests_run + 1))
+if grep -Fq -- "$sentinel_tok" "$t1/gate.out"; then
+  echo "FAIL: gate timeout output leaked token" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+
+# 6b. Normal hold + release before deadline: both concurrent same-host requests
+#     are held until release, then forwarded; no timeout marker is written.
+: >"$tap_hits"
+t2_port="$(free_port)"
+t2="$tap_dir/release"
+mkdir -p "$t2"
+: >"$t2/tap.log"; : >"$t2/rej.log"
+start_http01_tap "127.0.0.1" "$t2_port" "$backend_port" \
+  "$t2/tap.log" "hold.test" "$t2/ready" "$t2/release" "$t2/timeout" \
+  "$t2/rej-mode" "$t2/rej.log" "$t2/rej-ready" "$t2/rej-release" "$t2/rej-timeout" \
+  "3.0" "$t2/tap.out" "$t2/tap.err"
+t2_pid="$a3_tap_pid"
+wait_port "$t2_port"
+
+curl -s --max-time 5 -o "$t2/r1.body" -w '%{http_code}' -H "Host: hold.test:${t2_port}" \
+  "http://127.0.0.1:${t2_port}/.well-known/acme-challenge/${sentinel_tok}" >"$t2/r1.code" &
+c1=$!
+i=0
+while [ "$i" -lt 40 ] && [ ! -s "$t2/ready" ]; do i=$((i + 1)); sleep 0.05; done
+curl -s --max-time 5 -o "$t2/r2.body" -w '%{http_code}' -H "Host: hold.test:${t2_port}" \
+  "http://127.0.0.1:${t2_port}/.well-known/acme-challenge/${sentinel_tok}" >"$t2/r2.code" &
+c2=$!
+sleep 0.15
+assert_eq "tap holds both requests before release" "$(wc -l <"$tap_hits" | tr -d '[:space:]')" "0"
+
+reset_counts
+check_tap_hold_gate "gate ok" "$t2/timeout" "$backend_port" "hold.test" "/.well-known/acme-challenge/${sentinel_tok}" "$expected_ka" "$t2/final.body" >/dev/null && rc=0 || rc=$?
+assert_eq "gate ok rc" "$rc" "0"
+reset_counts
+check_tap_hold_gate "gate mismatch" "$t2/timeout" "$backend_port" "hold.test" "/.well-known/acme-challenge/${sentinel_tok}" "WRONG_KA" "$t2/final.body" >"$t2/gate-mis.out" 2>&1 && rc=0 || rc=$?
+assert_eq "gate mismatch rc" "$rc" "1"
+assert_eq "gate mismatch fail" "$fail" "1"
+tests_run=$((tests_run + 1))
+if grep -Fq -- "$sentinel_tok" "$t2/gate-mis.out"; then
+  echo "FAIL: gate mismatch output leaked token" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+
+: >"$t2/release"
+wait "$c1" "$c2"
+stop_pid "$t2_pid"; a3_tap_pid=""
+assert_eq "tap release first status" "$(cat "$t2/r1.code")" "200"
+assert_eq "tap release second status" "$(cat "$t2/r2.code")" "200"
+assert_eq "tap release no timeout marker" "$([ -e "$t2/timeout" ] && echo yes || echo no)" "no"
+assert_eq "tap release forwarded both requests" "$(wc -l <"$tap_hits" | tr -d '[:space:]')" "4"
+
+# 6c. Reject-mode forced hold timeout writes reject timeout marker and returns 504.
+t3_port="$(free_port)"
+t3="$tap_dir/rej-timeout"
+mkdir -p "$t3"
+: >"$t3/tap.log"; : >"$t3/rej.log"; : >"$t3/rej-mode"
+start_http01_tap "127.0.0.1" "$t3_port" "$backend_port" \
+  "$t3/tap.log" "hold.test" "$t3/ready" "$t3/release" "$t3/timeout" \
+  "$t3/rej-mode" "$t3/rej.log" "$t3/rej-ready" "$t3/rej-release" "$t3/rej-timeout" \
+  "0.3" "$t3/tap.out" "$t3/tap.err"
+t3_pid="$a3_tap_pid"
+wait_port "$t3_port"
+rej_code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H "Host: hold.test:${t3_port}" \
+  "http://127.0.0.1:${t3_port}/.well-known/acme-challenge/${sentinel_tok}")"
+stop_pid "$t3_pid"; a3_tap_pid=""
+stop_pid "$backend_pid"; backend_pid=""
+assert_eq "tap reject timeout status" "$rej_code" "504"
+assert_eq "tap reject timeout marker exists" "$([ -e "$t3/rej-timeout" ] && echo yes || echo no)" "yes"
 
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

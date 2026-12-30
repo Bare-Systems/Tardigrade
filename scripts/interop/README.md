@@ -449,12 +449,20 @@ an HTTP/3-capable `curl` is installed), exact DNS SAN-set and same-connection
 committed-chain verification across both managed SNIs, strict durable
 `0700`/`0600` file-type and directory-tree permissions with no symlinks or
 stray `*.tmp` files, redirect coexistence and negative routing matrix, a
-second distinct Pebble-issued generation (`gen2 != gen1`) activated live on
-the still-running gateway via the existing SIGHUP/`reloadAcmeManagedCredentials`
+second distinct Pebble-issued generation (`gen2 != gen1`) durably staged into
+the main state directory (`stage_generation_durable`: regular-file copy
+refusing symlinks, `0600` + `fsync` per file, `0700` + `fsync` generation dir,
+atomic rename, `fsync` on `generations/` parent) and activated live on the
+still-running gateway via the existing SIGHUP/`reloadAcmeManagedCredentials`
 seam with persist-before-publish `current` commit while established `gen1`
 HTTP/1.1, HTTP/2, and manual connections remain uninterrupted and concurrent
-new handshakes transition atomically from `gen1` to `gen2`, live rejected
-reload retention (invalid config and `0666` `current`), offline restart
+new handshakes transition atomically from `gen1` to `gen2` (note: this is a
+harness-staged generation triggering the production live-reload seam; the
+production issuance-to-persist-to-commit ordering is separately covered by
+`src/acme/activate_tests.zig`), live rejected reload retention (invalid
+config and `0666` `current`, waiting with a monotonic deadline for the new
+post-offset rejection log event while keeping both H1 and H2 connections
+open), offline restart
 recovery, insecure `current` mode startup rejection (`InsecurePermissions`),
 corrupt-current fallback to the retained previous generation (renamed
 `*.corrupt-*`), fail-closed startup when all generations are corrupt, and
@@ -463,8 +471,18 @@ stage-captured `/status/metrics` snapshot (manual, overlap, `gen1`/`gen2`
 account and leaf key samples, and all distinct `gen1`/`gen2` HTTP-01 tokens
 and derived RFC 8555 key authorizations).
 
-`all` runs each mode inside an isolated subprocess with its own cleanup trap
-and aggregates the per-mode JSON results so resources never leak across modes.
+HTTP/3 capability/evidence status is always recorded explicitly in the
+results JSON (`h3_evidence.status`: `verified`, `failed`,
+`unavailable_no_h3_curl`, `missing_required`, or `not_applicable`). Set
+`ACME_REQUIRE_H3=1` to fail closed if no HTTP/3-capable `curl` is installed.
+When HTTP/3-capable `curl` is unavailable, generation-lease ownership is
+covered by `src/tls/sni_provider.zig` and `src/http/native_tls_connection.zig`.
+
+`all` runs each mode inside an isolated subprocess with its own cleanup trap,
+removes stale submode result files before launch, validates freshness and
+consistency (`source_sha`, `mode`, `started_at`, non-empty `cases`, totals, and
+`outcome`), and aggregates the per-mode JSON results so resources or stale
+passes never leak across modes.
 
 `a5`/`a6` are explicit "not yet available" gates -- running them reports
 `FAIL` and a nonzero exit, never a silent skip or a false pass. They are

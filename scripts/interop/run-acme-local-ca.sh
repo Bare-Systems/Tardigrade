@@ -108,6 +108,8 @@ a3_extract_name=""
 a3_tardi_pid=""
 a3_tap_pid=""
 a4_issuer_pid=""
+h3_evidence_status="not_applicable"
+h3_evidence_detail=""
 reset_cleanup_globals() {
   a3_work=""
   a3_pebble_name=""
@@ -115,6 +117,8 @@ reset_cleanup_globals() {
   a3_tardi_pid=""
   a3_tap_pid=""
   a4_issuer_pid=""
+  h3_evidence_status="not_applicable"
+  h3_evidence_detail=""
 }
 cleanup() {
   [ -n "${a4_issuer_pid:-}" ] && kill "$a4_issuer_pid" 2>/dev/null
@@ -191,6 +195,9 @@ write_results() {
     printf '  "zig_version": "%s",\n' "$zig_v"
     printf '  "os": "%s",\n' "$os_name"
     printf '  "started_at": "%s",\n' "$started_at"
+    printf '  "h3_evidence": {"status": %s, "detail": %s},\n' \
+      "$(printf '%s' "$h3_evidence_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+      "$(printf '%s' "$h3_evidence_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
     printf '  "pass": %d,\n' "$pass"
     printf '  "fail": %d,\n' "$fail"
     printf '  "cases": [\n'
@@ -2308,6 +2315,132 @@ private_key_secret_sample() {
   printf '%s' "$line"
 }
 
+# Durably stage an issued generation directory into <dst_gen_dir>:
+# copies leaf.key/chain.pem/meta.json as regular files (refusing symlinks),
+# applies 0600 modes and fsyncs each file, sets 0700 and fsyncs the staged
+# directory, atomically renames it into place (refusing overwrite), and fsyncs
+# the generations/ parent directory before `current` is ever touched.
+stage_generation_durable() {
+  local src_gen_dir="$1" dst_gen_dir="$2"
+  python3 - "$src_gen_dir" "$dst_gen_dir" <<'PY'
+import errno, os, shutil, stat, sys
+
+src_dir, dst_dir = sys.argv[1], sys.argv[2]
+REQUIRED = ("leaf.key", "chain.pem", "meta.json")
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+def write_all(fd, data):
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write")
+        written += n
+
+def fsync_dir(path):
+    dfd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+try:
+    st_src = os.lstat(src_dir)
+except OSError:
+    print("src_missing")
+    sys.exit(1)
+if not stat.S_ISDIR(st_src.st_mode):
+    print("src_not_dir")
+    sys.exit(1)
+
+dst_parent = os.path.dirname(os.path.abspath(dst_dir))
+try:
+    st_parent = os.lstat(dst_parent)
+except OSError:
+    print("dst_parent_missing")
+    sys.exit(1)
+if not stat.S_ISDIR(st_parent.st_mode):
+    print("dst_parent_not_dir")
+    sys.exit(1)
+
+if os.path.lexists(dst_dir):
+    print("dst_exists")
+    sys.exit(1)
+
+for name in os.listdir(src_dir):
+    st_e = os.lstat(os.path.join(src_dir, name))
+    if stat.S_ISLNK(st_e.st_mode):
+        print("src_symlink_rejected")
+        sys.exit(1)
+
+tmp_dir = f"{dst_dir}.tmp-{os.getpid()}"
+if os.path.lexists(tmp_dir):
+    print("tmp_exists")
+    sys.exit(1)
+
+os.mkdir(tmp_dir, 0o700)
+try:
+    for fname in REQUIRED:
+        src_path = os.path.join(src_dir, fname)
+        try:
+            st_f = os.lstat(src_path)
+        except OSError:
+            print(f"missing_{fname}")
+            sys.exit(1)
+        if not stat.S_ISREG(st_f.st_mode):
+            print(f"non_regular_{fname}")
+            sys.exit(1)
+        sfd = os.open(src_path, os.O_RDONLY | O_NOFOLLOW)
+        try:
+            if not stat.S_ISREG(os.fstat(sfd).st_mode):
+                print(f"non_regular_{fname}")
+                sys.exit(1)
+            chunks = []
+            while True:
+                chunk = os.read(sfd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            payload = b"".join(chunks)
+        finally:
+            os.close(sfd)
+        if not payload:
+            print(f"empty_{fname}")
+            sys.exit(1)
+        dst_path = os.path.join(tmp_dir, fname)
+        dfd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+        try:
+            write_all(dfd, payload)
+            os.fchmod(dfd, 0o600)
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    os.chmod(tmp_dir, 0o700)
+    fsync_dir(tmp_dir)
+    if os.path.lexists(dst_dir):
+        print("dst_exists")
+        sys.exit(1)
+    os.rename(tmp_dir, dst_dir)
+    fsync_dir(dst_parent)
+except BaseException:
+    if os.path.lexists(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    raise
+
+st_dst = os.lstat(dst_dir)
+if not stat.S_ISDIR(st_dst.st_mode) or stat.S_IMODE(st_dst.st_mode) != 0o700:
+    print("dst_dir_mode_invalid")
+    sys.exit(1)
+for fname in REQUIRED:
+    st_df = os.lstat(os.path.join(dst_dir, fname))
+    if not stat.S_ISREG(st_df.st_mode) or stat.S_IMODE(st_df.st_mode) != 0o600:
+        print(f"dst_file_mode_invalid_{fname}")
+        sys.exit(1)
+print("ok")
+PY
+}
+
 # Reusable pure-Python TLS 1.3 + HTTP/1.1 & HTTP/2 live-rotation verifier.
 # Extracted as a helper so `test-acme-local-ca-helpers.sh` can exercise the
 # exact response classification and H2 frame logic with malformed/sentinel
@@ -2333,6 +2466,7 @@ import hashlib, os, re, signal, socket, ssl, struct, sys, threading, time
     gen1_id,
     mode,
 ) = sys.argv[1:16]
+extra_args = sys.argv[16:]
 
 def first_cert_sha256(path):
     text = open(path).read()
@@ -2634,13 +2768,20 @@ def persist_current_atomic(current_path, new_id, prev_id):
     parent = os.path.dirname(current_path)
     tmp_path = os.path.join(parent, "current.tmp")
     content = f"{new_id}\n{prev_id}\n".encode("ascii")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | o_nofollow, 0o600)
     try:
-        os.write(fd, content)
+        view = memoryview(content)
+        written = 0
+        while written < len(content):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise RuntimeError("current_short_write")
+            written += n
+        os.fchmod(fd, 0o600)
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.chmod(tmp_path, 0o600)
     os.replace(tmp_path, current_path)
     dfd = os.open(parent, os.O_RDONLY)
     try:
@@ -2912,16 +3053,73 @@ if mode == "rotate":
     sys.exit(0 if not errors else 1)
 
 elif mode == "hold_rejected_reload":
-    # Hold established gen2 H1 & H2 connections across a rejected SIGHUP reload,
-    # then verify both held connections and new handshakes retain gen2.
+    # Hold established gen2 H1 & H2 connections across a rejected SIGHUP reload.
+    # Requires log_path, pre_signal_byte_offset, and expected_reason (with
+    # optional timeout_s) so we wait with a monotonic deadline for the NEW
+    # rejection event WHILE keeping both connections open, before probing
+    # held and fresh connections.
+    if len(extra_args) < 3:
+        print("errors=1 first=missing_rejection_wait_args")
+        sys.exit(2)
+    rej_log_path = extra_args[0]
+    try:
+        rej_pre_offset = int(extra_args[1])
+    except ValueError:
+        print("errors=1 first=invalid_log_offset")
+        sys.exit(2)
+    rej_expected = extra_args[2]
+    try:
+        rej_timeout_s = float(extra_args[3]) if len(extra_args) >= 4 else 5.0
+    except ValueError:
+        print("errors=1 first=invalid_rejection_timeout")
+        sys.exit(2)
+    if not rej_log_path or rej_pre_offset < 0 or not rej_expected or rej_timeout_s <= 0:
+        print("errors=1 first=invalid_rejection_wait_args")
+        sys.exit(2)
+    rej_expected_b = rej_expected.encode("utf-8")
+
+    def wait_for_rejection_event():
+        deadline = time.monotonic() + rej_timeout_s
+        while True:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False, "gateway_exited_during_reload"
+            try:
+                st = os.stat(rej_log_path)
+                if st.st_size < rej_pre_offset:
+                    return False, "log_truncated"
+                if st.st_size > rej_pre_offset:
+                    with open(rej_log_path, "rb") as lf:
+                        lf.seek(rej_pre_offset)
+                        delta = lf.read()
+                    if rej_expected_b in delta:
+                        return True, "ok"
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False, "log_read_error"
+            if time.monotonic() >= deadline:
+                return False, "rejection_event_timeout"
+            time.sleep(0.05)
+
     errors = []
     held_h1 = None
     held_h2 = None
+    rejected_seen = False
     try:
         held_h1 = open_h1_keepalive(h1, cafile)
+        if held_h1.version() != "TLSv1.3":
+            errors.append("held_h1_pre_bad_ver")
+        if held_h1.selected_alpn_protocol() != "http/1.1":
+            errors.append("held_h1_pre_bad_alpn")
         if hashlib.sha256(held_h1.getpeercert(binary_form=True)).digest() != gen2_sha:
             errors.append("held_h1_pre_not_gen2")
         held_h2 = MiniH2Client(h2, cafile, port)
+        if held_h2.version != "TLSv1.3":
+            errors.append("held_h2_pre_bad_ver")
+        if held_h2.alpn != "h2":
+            errors.append("held_h2_pre_bad_alpn")
         if held_h2.peer_sha != gen2_sha:
             errors.append("held_h2_pre_not_gen2")
         ok1, b1 = h1_keepalive_get(held_h1, h1)
@@ -2930,31 +3128,54 @@ elif mode == "hold_rejected_reload":
             errors.append(f"held_h1_pre_{b1}")
         if not ok2 or body2 != b"acme-a4-reloaded":
             errors.append(f"held_h2_pre_{st2}")
-        os.kill(pid, signal.SIGHUP)
-        time.sleep(0.6)
-        ok1p, b1p = h1_keepalive_get(held_h1, h1)
-        ok2p, st2p, body2p = held_h2.request_get("/healthz")
-        if not ok1p or b1p != "acme-a4-reloaded":
-            errors.append(f"held_h1_post_{b1p}")
-        if not ok2p or body2p != b"acme-a4-reloaded":
-            errors.append(f"held_h2_post_{st2p}")
-        held_h1.close(); held_h1 = None
-        held_h2.close(); held_h2 = None
-        # Verify new H1 & H2 handshakes still serve gen2.
-        new_h1 = open_h1_keepalive(h1, cafile)
-        if hashlib.sha256(new_h1.getpeercert(binary_form=True)).digest() != gen2_sha:
-            errors.append("new_h1_post_not_gen2")
-        okn1, bn1 = h1_keepalive_get(new_h1, h1)
-        if not okn1 or bn1 != "acme-a4-reloaded":
-            errors.append(f"new_h1_post_{bn1}")
-        new_h1.close()
-        new_h2 = MiniH2Client(h2, cafile, port)
-        if new_h2.peer_sha != gen2_sha:
-            errors.append("new_h2_post_not_gen2")
-        okn2, stn2, bodyn2 = new_h2.request_get("/healthz")
-        if not okn2 or bodyn2 != b"acme-a4-reloaded":
-            errors.append(f"new_h2_post_{stn2}")
-        new_h2.close()
+        if not errors:
+            os.kill(pid, signal.SIGHUP)
+            rej_ok, rej_info = wait_for_rejection_event()
+            if not rej_ok:
+                errors.append(rej_info)
+            else:
+                rejected_seen = True
+                # Both connections remained open throughout the entire wait for
+                # the rejection event; verify they still serve gen2 uninterrupted.
+                ok1p, b1p = h1_keepalive_get(held_h1, h1)
+                ok2p, st2p, body2p = held_h2.request_get("/healthz")
+                if not ok1p or b1p != "acme-a4-reloaded":
+                    errors.append(f"held_h1_post_{b1p}")
+                if hashlib.sha256(held_h1.getpeercert(binary_form=True)).digest() != gen2_sha:
+                    errors.append("held_h1_cert_changed")
+                if not ok2p or body2p != b"acme-a4-reloaded":
+                    errors.append(f"held_h2_post_{st2p}")
+                if held_h2.peer_sha != gen2_sha:
+                    errors.append("held_h2_cert_changed")
+                held_h1.close(); held_h1 = None
+                held_h2.close(); held_h2 = None
+                # Verify new H1 & H2 handshakes still serve gen2.
+                new_h1 = open_h1_keepalive(h1, cafile)
+                try:
+                    if new_h1.version() != "TLSv1.3":
+                        errors.append("new_h1_post_bad_ver")
+                    if new_h1.selected_alpn_protocol() != "http/1.1":
+                        errors.append("new_h1_post_bad_alpn")
+                    if hashlib.sha256(new_h1.getpeercert(binary_form=True)).digest() != gen2_sha:
+                        errors.append("new_h1_post_not_gen2")
+                    okn1, bn1 = h1_keepalive_get(new_h1, h1)
+                    if not okn1 or bn1 != "acme-a4-reloaded":
+                        errors.append(f"new_h1_post_{bn1}")
+                finally:
+                    new_h1.close()
+                new_h2 = MiniH2Client(h2, cafile, port)
+                try:
+                    if new_h2.version != "TLSv1.3":
+                        errors.append("new_h2_post_bad_ver")
+                    if new_h2.alpn != "h2":
+                        errors.append("new_h2_post_bad_alpn")
+                    if new_h2.peer_sha != gen2_sha:
+                        errors.append("new_h2_post_not_gen2")
+                    okn2, stn2, bodyn2 = new_h2.request_get("/healthz")
+                    if not okn2 or bodyn2 != b"acme-a4-reloaded":
+                        errors.append(f"new_h2_post_{stn2}")
+                finally:
+                    new_h2.close()
     except Exception as e:
         errors.append(f"hold_err:{type(e).__name__}")
     finally:
@@ -2963,7 +3184,7 @@ elif mode == "hold_rejected_reload":
             except Exception: pass
         if held_h2 is not None:
             held_h2.close()
-    print(f"errors={len(errors)} first={errors[0] if errors else 'none'}")
+    print(f"errors={len(errors)} rejected_seen={1 if rejected_seen else 0} first={errors[0] if errors else 'none'}")
     sys.exit(0 if not errors else 1)
 else:
     print("errors=1 first=unknown_mode")
@@ -3159,9 +3380,20 @@ location = /healthz {
 }
 CONF
 
-  local h3_curl="" h3_enabled_env="false"
+  local h3_curl="" h3_enabled_env="false" h3_failed=0
   if h3_curl="$(find_h3_curl 2>/dev/null)"; then
     h3_enabled_env="true"
+    h3_evidence_status="enabled_pending"
+    h3_evidence_detail="curl_http3"
+  elif [ "${ACME_REQUIRE_H3:-0}" = "1" ]; then
+    h3_evidence_status="missing_required"
+    h3_evidence_detail="ACME_REQUIRE_H3=1 but no HTTP/3-capable curl binary found"
+    bad "a4: HTTP/3 capability" "$h3_evidence_detail"
+    return
+  else
+    h3_evidence_status="unavailable_no_h3_curl"
+    h3_evidence_detail="no HTTP/3-capable curl binary on PATH; relying on sni_provider/native_tls_connection generation-lease unit tests"
+    echo "INFO a4: h3_evidence=${h3_evidence_status} (${h3_evidence_detail})"
   fi
 
   local -a all_a4_logs=()
@@ -3386,12 +3618,10 @@ PY
   if [ -n "$h3_curl" ]; then
     check_h3_identity_healthz \
       "a4: live HTTP/3 client verifies gen1 identity for primary managed SNI" \
-      "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$fp_gen1" "$work/h3-gen1-h1"
+      "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$fp_gen1" "$work/h3-gen1-h1" || h3_failed=1
     check_h3_identity_healthz \
       "a4: live HTTP/3 client verifies gen1 identity for secondary managed SNI" \
-      "$h3_curl" "$quic_port" "$h2" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$fp_gen1" "$work/h3-gen1-h2"
-  else
-    echo "INFO a4: HTTP/3-capable curl not available; H3 generation-lease coverage relies on src/edge_gateway.zig (h3_credential_provider) and src/tls/sni_provider.zig"
+      "$h3_curl" "$quic_port" "$h2" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$fp_gen1" "$work/h3-gen1-h2" || h3_failed=1
   fi
 
   if chain_for_a4 "$manual_host" "post-manual" >/dev/null 2>&1 && [ -f "$work/post-manual-0.pem" ]; then
@@ -3540,7 +3770,8 @@ PY
     if [ -n "$issuer_cur" ] && [ -f "$issuer_cur" ]; then
       gen2_id="$(read_current_generation_id "$issuer_cur" 2>/dev/null || echo "")"
       if [ -n "$gen2_id" ] && [ "$gen2_id" != "$gen1_id" ]; then
-        local issuer_chain="$(dirname "$issuer_cur")/generations/$gen2_id/chain.pem"
+        local issuer_chain=""
+        issuer_chain="$(dirname "$issuer_cur")/generations/$gen2_id/chain.pem"
         fp_gen2="$(cert_fingerprint_sha256 "$issuer_chain" 2>/dev/null || echo "")"
         [ -n "$fp_gen2" ] && break
       fi
@@ -3584,15 +3815,23 @@ PY
     "a4: gen2 certificate SAN extension exactly covers both managed names" \
     "$issuer_group_dir/generations/$gen2_id/chain.pem" "$h1" "$h2"
 
-  # Stage gen2 generation directory alongside gen1 in main gateway's state dir
-  # (current STILL points to gen1; main gateway is STILL running and serving gen1!).
+  # Durably stage gen2 generation directory alongside gen1 in main gateway's
+  # state dir (fsyncs each file after 0600 chmod, fsyncs temp gen dir, renames
+  # atomically, and fsyncs generations/ parent). `current` STILL points to gen1;
+  # main gateway is STILL running and serving gen1!
+  # NOTE: This is harness-staged gen2 triggering the production live-reload
+  # seam (SIGHUP -> reloadAcmeManagedCredentials -> loadManagedBundleSet ->
+  # prepareReloadFromBundles -> commitPreparedReload); production
+  # issuance-to-persist-to-commit ordering is separately covered by
+  # src/acme/activate_tests.zig.
   local gen2_chain="$group_dir/generations/$gen2_id/chain.pem"
-  if ! cp -Rp "$issuer_group_dir/generations/$gen2_id" "$group_dir/generations/$gen2_id"; then
-    bad "a4: live rotation staging" "could not copy gen2 generation directory into main state dir"
+  local stage_verdict="" stage_rc=0
+  stage_verdict="$(stage_generation_durable "$issuer_group_dir/generations/$gen2_id" "$group_dir/generations/$gen2_id")" || stage_rc=$?
+  if [ "$stage_rc" -ne 0 ] || [ "$stage_verdict" != "ok" ]; then
+    bad "a4: live rotation staging" "durable gen2 staging failed (${stage_verdict:-rc=$stage_rc})"
     return
   fi
-  chmod 700 "$group_dir/generations/$gen2_id"
-  chmod 600 "$group_dir/generations/$gen2_id/leaf.key" "$group_dir/generations/$gen2_id/chain.pem" "$group_dir/generations/$gen2_id/meta.json"
+  ok "a4: gen2 generation durably staged (0600/0700 files, directory, and parent fsynced) before committing current"
 
   # Confirm main gateway never stopped and is still serving gen1 right before live rotation.
   if ! kill -0 "$a3_tardi_pid" 2>/dev/null; then
@@ -3636,13 +3875,20 @@ PY
   if [ -n "$h3_curl" ]; then
     check_h3_identity_healthz \
       "a4: live HTTP/3 client verifies rotated gen2 identity for primary managed SNI" \
-      "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a4-reloaded" "$fp_gen2" "$work/h3-gen2-h1"
+      "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a4-reloaded" "$fp_gen2" "$work/h3-gen2-h1" || h3_failed=1
     check_h3_identity_healthz \
       "a4: live HTTP/3 client verifies rotated gen2 identity for secondary managed SNI" \
-      "$h3_curl" "$quic_port" "$h2" "$work/pebble-issuing-root.pem" "acme-a4-reloaded" "$fp_gen2" "$work/h3-gen2-h2"
+      "$h3_curl" "$quic_port" "$h2" "$work/pebble-issuing-root.pem" "acme-a4-reloaded" "$fp_gen2" "$work/h3-gen2-h2" || h3_failed=1
     check_h3_identity_healthz \
       "a4: live HTTP/3 client verifies manual SNI identity unchanged across rotation" \
-      "$h3_curl" "$quic_port" "$manual_host" "$manual_cert" "acme-a4-reloaded" "$manual_fp" "$work/h3-gen2-manual"
+      "$h3_curl" "$quic_port" "$manual_host" "$manual_cert" "acme-a4-reloaded" "$manual_fp" "$work/h3-gen2-manual" || h3_failed=1
+    if [ "$h3_failed" -eq 0 ]; then
+      h3_evidence_status="verified"
+      h3_evidence_detail="live HTTP/3 probes verified gen1, gen2, and manual SNI"
+    else
+      h3_evidence_status="failed"
+      h3_evidence_detail="one or more live HTTP/3 probes failed"
+    fi
   fi
 
   # Capture stage 2 /status/metrics (post live rotation to gen2).
@@ -3652,8 +3898,8 @@ PY
   [ -f "$work/metrics-gen2.txt" ] && all_a4_logs+=("$work/metrics-gen2.txt")
 
   # Fault injection A (live): invalid config SIGHUP retains held gen2 H1/H2 connections and new handshakes.
-  local pre_badcfg_lines=0
-  [ -f "$work/tardi-gen1.log" ] && pre_badcfg_lines="$(wc -l <"$work/tardi-gen1.log" | tr -d '[:space:]')"
+  local pre_badcfg_bytes=0
+  [ -f "$work/tardi-gen1.log" ] && pre_badcfg_bytes="$(wc -c <"$work/tardi-gen1.log" | tr -d '[:space:]')"
   printf 'this_is_not_a_valid_directive {{{{\n' >"$work/a4.conf"
   local badcfg_res="" badcfg_rc=0
   badcfg_res="$(run_a4_live_rotation_python \
@@ -3661,25 +3907,17 @@ PY
     "$work/pebble-issuing-root.pem" "$manual_cert" \
     "$a3_tardi_pid" "$gen1_chain" "$gen2_chain" \
     "$work/a4.conf" "$work/a4.pid" "$current_file" "$gen2_id" "$gen1_id" \
-    "hold_rejected_reload")" || badcfg_rc=$?
-  local badcfg_rejected_seen=0
-  local bc_i=0
-  while [ "$bc_i" -lt 40 ]; do
-    if tail -n +"$((pre_badcfg_lines + 1))" "$work/tardi-gen1.log" 2>/dev/null | grep -Fq "config reload failed during load"; then
-      badcfg_rejected_seen=1
-      break
-    fi
-    bc_i=$((bc_i + 1)); sleep 0.1
-  done
-  if [ "$badcfg_rc" -eq 0 ] && [ "$badcfg_rejected_seen" -eq 1 ] && kill -0 "$a3_tardi_pid" 2>/dev/null; then
+    "hold_rejected_reload" \
+    "$work/tardi-gen1.log" "$pre_badcfg_bytes" "config reload failed during load" "5")" || badcfg_rc=$?
+  if [ "$badcfg_rc" -eq 0 ] && printf '%s' "$badcfg_res" | grep -q '^errors=0 rejected_seen=1 ' && kill -0 "$a3_tardi_pid" 2>/dev/null; then
     ok "a4: rejected invalid-config SIGHUP retains held gen2 H1/H2 connections and serves gen2 to new handshakes"
   else
-    bad "a4: rejected invalid-config SIGHUP retains held gen2 H1/H2 connections and serves gen2 to new handshakes" "${badcfg_res} rejected_seen=${badcfg_rejected_seen}"
+    bad "a4: rejected invalid-config SIGHUP retains held gen2 H1/H2 connections and serves gen2 to new handshakes" "${badcfg_res}"
   fi
 
   # Fault injection B (live): insecure 0666 current file during SIGHUP retains held gen2 H1/H2 connections and new handshakes.
-  local pre_badmode_lines=0
-  [ -f "$work/tardi-gen1.log" ] && pre_badmode_lines="$(wc -l <"$work/tardi-gen1.log" | tr -d '[:space:]')"
+  local pre_badmode_bytes=0
+  [ -f "$work/tardi-gen1.log" ] && pre_badmode_bytes="$(wc -c <"$work/tardi-gen1.log" | tr -d '[:space:]')"
   cat >"$work/a4.conf" <<CONF
 pid $work/a4.pid;
 location = /healthz {
@@ -3693,21 +3931,13 @@ CONF
     "$work/pebble-issuing-root.pem" "$manual_cert" \
     "$a3_tardi_pid" "$gen1_chain" "$gen2_chain" \
     "$work/a4.conf" "$work/a4.pid" "$current_file" "$gen2_id" "$gen1_id" \
-    "hold_rejected_reload")" || badmode_rc=$?
-  local badmode_rejected_seen=0
-  local bm_i=0
-  while [ "$bm_i" -lt 40 ]; do
-    if tail -n +"$((pre_badmode_lines + 1))" "$work/tardi-gen1.log" 2>/dev/null | grep -Fq "InsecurePermissions"; then
-      badmode_rejected_seen=1
-      break
-    fi
-    bm_i=$((bm_i + 1)); sleep 0.1
-  done
+    "hold_rejected_reload" \
+    "$work/tardi-gen1.log" "$pre_badmode_bytes" "InsecurePermissions" "5")" || badmode_rc=$?
   chmod 600 "$current_file"
-  if [ "$badmode_rc" -eq 0 ] && [ "$badmode_rejected_seen" -eq 1 ] && kill -0 "$a3_tardi_pid" 2>/dev/null; then
+  if [ "$badmode_rc" -eq 0 ] && printf '%s' "$badmode_res" | grep -q '^errors=0 rejected_seen=1 ' && kill -0 "$a3_tardi_pid" 2>/dev/null; then
     ok "a4: rejected insecure-mode (0666) current SIGHUP logs InsecurePermissions and retains held gen2 H1/H2 connections and new handshakes"
   else
-    bad "a4: rejected insecure-mode (0666) current SIGHUP logs InsecurePermissions and retains held gen2 H1/H2 connections and new handshakes" "${badmode_res} rejected_seen=${badmode_rejected_seen}"
+    bad "a4: rejected insecure-mode (0666) current SIGHUP logs InsecurePermissions and retains held gen2 H1/H2 connections and new handshakes" "${badmode_res}"
   fi
 
   cat >"$work/a4.conf" <<CONF
@@ -3868,6 +4098,26 @@ run_a6() { skip_mode "a6: TLS-ALPN-01 interoperability" "not available: #938/#93
 # ownership to another mode (even on early return or crash).
 run_mode_subprocess() {
   local submode="$1" started_at="$2" sub_rc=0
+  local sub_json="$results_dir/$submode-results.json"
+  local sub_junit="$results_dir/$submode-results.junit.xml"
+  local expected_sha=""
+  expected_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
+
+  # Remove any stale submode result files before launch so a subprocess that
+  # crashes before writing results can never cause stale passes to be ingested.
+  if [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
+    if ! rm -f -- "$sub_json" 2>/dev/null || [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
+      bad "$submode: mode aggregation" "failed to remove stale submode results JSON before launch"
+      return 1
+    fi
+  fi
+  if [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
+    if ! rm -f -- "$sub_junit" 2>/dev/null || [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
+      bad "$submode: mode aggregation" "failed to remove stale submode results JUnit before launch"
+      return 1
+    fi
+  fi
+
   (
     trap cleanup EXIT
     trap 'exit 130' INT
@@ -3881,44 +4131,97 @@ run_mode_subprocess() {
     write_results "$started_at"
   ) || sub_rc=$?
 
-  local sub_json="$results_dir/$submode-results.json"
-  if [ -f "$sub_json" ] && [ -r "$sub_json" ]; then
-    local row_lines=""
-    row_lines="$(python3 - "$sub_json" <<'PY'
+  if [ -L "$sub_json" ] || [ ! -f "$sub_json" ] || [ ! -r "$sub_json" ]; then
+    bad "$submode: mode execution" "subprocess exited without fresh regular results JSON (rc=$sub_rc)"
+    return 1
+  fi
+
+  local row_lines="" parse_rc=0
+  row_lines="$(python3 - "$sub_json" "$submode" "$expected_sha" "$started_at" <<'PY'
 import json, sys
-data = json.load(open(sys.argv[1]))
-for c in data.get("cases", []):
-    name = str(c.get("name", "")).replace("\t", " ").replace("\n", " ")
-    status = "pass" if c.get("status") == "pass" else "fail"
-    detail = str(c.get("detail", "")).replace("\t", " ").replace("\n", " ")
-    print(f"{name}\t{status}\t{detail}")
+path, want_mode, want_sha, want_started = sys.argv[1:5]
+try:
+    data = json.load(open(path, "r"))
+except Exception:
+    print("ERR:invalid_json", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    print("ERR:not_object", file=sys.stderr)
+    sys.exit(1)
+if data.get("mode") != want_mode:
+    print("ERR:mode_mismatch", file=sys.stderr)
+    sys.exit(1)
+if data.get("source_sha") != want_sha:
+    print("ERR:source_sha_mismatch", file=sys.stderr)
+    sys.exit(1)
+if data.get("started_at") != want_started:
+    print("ERR:started_at_mismatch", file=sys.stderr)
+    sys.exit(1)
+cases = data.get("cases")
+if not isinstance(cases, list) or len(cases) == 0:
+    print("ERR:empty_or_invalid_cases", file=sys.stderr)
+    sys.exit(1)
+pass_count = 0
+fail_count = 0
+out_rows = []
+for c in cases:
+    if not isinstance(c, dict):
+        print("ERR:invalid_case_entry", file=sys.stderr)
+        sys.exit(1)
+    name = c.get("name")
+    status = c.get("status")
+    detail = c.get("detail", "")
+    if not isinstance(name, str) or not name.strip():
+        print("ERR:empty_case_name", file=sys.stderr)
+        sys.exit(1)
+    if status not in ("pass", "fail"):
+        print("ERR:invalid_case_status", file=sys.stderr)
+        sys.exit(1)
+    if status == "pass":
+        pass_count += 1
+    else:
+        fail_count += 1
+    safe_name = name.replace("\t", " ").replace("\n", " ")
+    safe_detail = str(detail).replace("\t", " ").replace("\n", " ")
+    out_rows.append(f"{safe_name}\t{status}\t{safe_detail}")
+want_pass = data.get("pass")
+want_fail = data.get("fail")
+if not isinstance(want_pass, int) or isinstance(want_pass, bool) or not isinstance(want_fail, int) or isinstance(want_fail, bool):
+    print("ERR:invalid_totals_type", file=sys.stderr)
+    sys.exit(1)
+if want_pass != pass_count or want_fail != fail_count:
+    print("ERR:totals_mismatch", file=sys.stderr)
+    sys.exit(1)
+want_outcome = "pass" if fail_count == 0 else "fail"
+if data.get("outcome") != want_outcome:
+    print("ERR:outcome_mismatch", file=sys.stderr)
+    sys.exit(1)
+for row in out_rows:
+    print(row)
 PY
-)" || {
-      bad "$submode: mode aggregation" "failed to parse submode results JSON"
-      return 1
-    }
-    if [ -n "$row_lines" ]; then
-      while IFS=$'\t' read -r r_name r_status r_detail; do
-        if [ "$r_status" = "pass" ]; then
-          pass=$((pass + 1))
-        else
-          fail=$((fail + 1))
-        fi
-        result_rows+=("$r_name"$'\t'"$r_status"$'\t'"$r_detail")
-      done <<<"$row_lines"
+)" || parse_rc=$?
+  if [ "$parse_rc" -ne 0 ] || [ -z "$row_lines" ]; then
+    bad "$submode: mode aggregation" "submode results JSON failed freshness/consistency validation"
+    return 1
+  fi
+  while IFS=$'\t' read -r r_name r_status r_detail; do
+    if [ "$r_status" = "pass" ]; then
+      pass=$((pass + 1))
+    else
+      fail=$((fail + 1))
     fi
-    if [ "$sub_rc" -ne 0 ]; then
-      bad "$submode: mode execution" "subprocess exited nonzero (rc=$sub_rc)"
-    fi
-  else
-    bad "$submode: mode execution" "subprocess exited without results JSON (rc=$sub_rc)"
+    result_rows+=("$r_name"$'\t'"$r_status"$'\t'"$r_detail")
+  done <<<"$row_lines"
+  if [ "$sub_rc" -ne 0 ]; then
+    bad "$submode: mode execution" "subprocess exited nonzero (rc=$sub_rc)"
+    return 1
   fi
 }
 
 run_all_modes() {
   local started_at="$1" submode
   for submode in a3 a4 a5 a6; do
-    run_mode_subprocess "$submode" "$started_at"
+    run_mode_subprocess "$submode" "$started_at" || true
   done
 }
 

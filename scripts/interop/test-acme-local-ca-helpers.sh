@@ -881,5 +881,298 @@ for kept in build.log a4.conf; do
   fi
 done
 
+# Durable generation staging regressions (PR #990 review).
+stage_root="$tmp/stage-durable"
+mkdir -p "$stage_root/src" "$stage_root/dst-parent" "$stage_root/src-sym" "$stage_root/src-miss"
+printf 'leaf-key-bytes\n' >"$stage_root/src/leaf.key"
+printf 'chain-pem-bytes\n' >"$stage_root/src/chain.pem"
+printf '{"id":"gen2"}\n' >"$stage_root/src/meta.json"
+chmod 644 "$stage_root/src/leaf.key" "$stage_root/src/chain.pem" "$stage_root/src/meta.json"
+
+stage_out="$(stage_generation_durable "$stage_root/src" "$stage_root/dst-parent/gen2")" && rc=0 || rc=$?
+assert_eq "stage durable valid rc" "$rc" "0"
+assert_eq "stage durable valid out" "$stage_out" "ok"
+assert_eq "stage durable dir mode" "$(file_mode_octal "$stage_root/dst-parent/gen2")" "700"
+assert_eq "stage durable leaf mode" "$(file_mode_octal "$stage_root/dst-parent/gen2/leaf.key")" "600"
+assert_eq "stage durable chain mode" "$(file_mode_octal "$stage_root/dst-parent/gen2/chain.pem")" "600"
+assert_eq "stage durable meta mode" "$(file_mode_octal "$stage_root/dst-parent/gen2/meta.json")" "600"
+assert_eq "stage durable content match" "$(cat "$stage_root/dst-parent/gen2/meta.json")" '{"id":"gen2"}'
+assert_eq "stage durable no stray tmp" "$(find "$stage_root/dst-parent" -name '*.tmp*' | wc -l | tr -d '[:space:]')" "0"
+
+# Refuse overwrite of existing destination.
+stage_out="$(stage_generation_durable "$stage_root/src" "$stage_root/dst-parent/gen2")" && rc=0 || rc=$?
+assert_eq "stage durable refuse overwrite rc" "$rc" "1"
+assert_eq "stage durable refuse overwrite out" "$stage_out" "dst_exists"
+
+# Refuse symlink inside source generation directory.
+cp "$stage_root/src/chain.pem" "$stage_root/src/meta.json" "$stage_root/src-sym/"
+ln -s "$stage_root/src/leaf.key" "$stage_root/src-sym/leaf.key"
+stage_out="$(stage_generation_durable "$stage_root/src-sym" "$stage_root/dst-parent/gen-sym")" && rc=0 || rc=$?
+assert_eq "stage durable refuse symlink rc" "$rc" "1"
+assert_eq "stage durable refuse symlink out" "$stage_out" "src_symlink_rejected"
+assert_eq "stage durable symlink left no dst" "$([ -e "$stage_root/dst-parent/gen-sym" ] && echo yes || echo no)" "no"
+
+# Refuse missing required file.
+cp "$stage_root/src/chain.pem" "$stage_root/src-miss/"
+stage_out="$(stage_generation_durable "$stage_root/src-miss" "$stage_root/dst-parent/gen-miss")" && rc=0 || rc=$?
+assert_eq "stage durable refuse missing rc" "$rc" "1"
+assert_eq "stage durable refuse missing out" "$stage_out" "missing_leaf.key"
+assert_eq "stage durable missing left no dst" "$([ -e "$stage_root/dst-parent/gen-miss" ] && echo yes || echo no)" "no"
+
+# Stale submode JSON & inconsistent aggregation regressions (PR #990 review).
+agg_dir="$tmp/agg-stale"
+mkdir -p "$agg_dir/results"
+head_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
+cat >"$agg_dir/results/a3-results.json" <<JSON
+{"schema_version":1,"mode":"a3","outcome":"pass","source_sha":"${head_sha}","started_at":"2026-12-30T00:00:00Z","pass":1,"fail":0,"cases":[{"name":"stale-pass","status":"pass","detail":""}]}
+JSON
+printf '<testsuite name="stale"/>\n' >"$agg_dir/results/a3-results.junit.xml"
+(
+  results_dir="$agg_dir/results"
+  run_a3() { exit 9; }
+  reset_counts
+  run_mode_subprocess a3 "2026-12-30T01:00:00Z" >/dev/null && s_rc=0 || s_rc=$?
+  printf '%s\t%s\t%s\n' "$s_rc" "$pass" "$fail" >"$agg_dir/stale-counts"
+)
+IFS=$'\t' read -r agg_rc agg_pass agg_fail <"$agg_dir/stale-counts"
+assert_eq "stale json rc nonzero" "$([ "$agg_rc" -ne 0 ] && echo yes || echo no)" "yes"
+assert_eq "stale json pass count zero" "$agg_pass" "0"
+assert_eq "stale json fail count one" "$agg_fail" "1"
+assert_eq "stale json deleted" "$([ -e "$agg_dir/results/a3-results.json" ] && echo yes || echo no)" "no"
+assert_eq "stale junit deleted" "$([ -e "$agg_dir/results/a3-results.junit.xml" ] && echo yes || echo no)" "no"
+
+# Wrong source_sha, wrong mode, empty cases, and mismatched totals must fail validation.
+run_agg_case() {
+  local label="$1" json_payload="$2"
+  local case_dir="$agg_dir/$label"
+  mkdir -p "$case_dir"
+  (
+    results_dir="$case_dir"
+    run_a3() { printf '%s\n' "$json_payload" >"$results_dir/a3-results.json"; }
+    reset_counts
+    # Override write_results to preserve the injected malformed payload.
+    write_results() { :; }
+    run_mode_subprocess a3 "2026-12-30T01:00:00Z" >/dev/null && c_rc=0 || c_rc=$?
+    printf '%s\t%s\t%s\n' "$c_rc" "$pass" "$fail" >"$case_dir/counts"
+  )
+  IFS=$'\t' read -r c_rc c_pass c_fail <"$case_dir/counts"
+  assert_eq "agg reject $label rc" "$([ "$c_rc" -ne 0 ] && echo yes || echo no)" "yes"
+  assert_eq "agg reject $label pass" "$c_pass" "0"
+  assert_eq "agg reject $label fail" "$c_fail" "1"
+}
+run_agg_case "wrong-sha" '{"schema_version":1,"mode":"a3","outcome":"pass","source_sha":"deadbeef","started_at":"2026-12-30T01:00:00Z","pass":1,"fail":0,"cases":[{"name":"x","status":"pass","detail":""}]}'
+run_agg_case "wrong-mode" "{\"schema_version\":1,\"mode\":\"a4\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T01:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_agg_case "empty-cases" "{\"schema_version\":1,\"mode\":\"a3\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T01:00:00Z\",\"pass\":0,\"fail\":0,\"cases\":[]}"
+run_agg_case "bad-totals" "{\"schema_version\":1,\"mode\":\"a3\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T01:00:00Z\",\"pass\":2,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_agg_case "bad-outcome" "{\"schema_version\":1,\"mode\":\"a3\",\"outcome\":\"fail\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T01:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_agg_case "wrong-started-at" "{\"schema_version\":1,\"mode\":\"a3\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-29T00:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+
+# write_results emits explicit h3_evidence field.
+h3_meta_dir="$tmp/h3-meta"
+mkdir -p "$h3_meta_dir"
+(
+  results_dir="$h3_meta_dir"
+  mode="a4"
+  h3_evidence_status="unavailable_no_h3_curl"
+  h3_evidence_detail="synthetic"
+  reset_counts
+  ok "a4: synthetic" >/dev/null
+  write_results "2026-12-30T02:00:00Z" >/dev/null
+)
+h3_status_out="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["h3_evidence"]["status"])' "$h3_meta_dir/a4-results.json")"
+assert_eq "write_results h3_evidence status" "$h3_status_out" "unavailable_no_h3_curl"
+
+# Delayed rejected-reload regression (PR #990 review):
+# hold_rejected_reload MUST wait for the NEW rejection log event while keeping
+# both H1 and H2 connections open, rather than sleeping 0.6s and exiting early.
+rej_dir="$tmp/rej-reload"
+mkdir -p "$rej_dir"
+rej_port="$(free_port)"
+rej_log="$rej_dir/tardi.log"
+rej_cert="$rej_dir/srv.crt"
+rej_key="$rej_dir/srv.key"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$rej_key" -out "$rej_cert" -days 2 \
+  -subj "/CN=one.test" -addext "subjectAltName=DNS:one.test,DNS:two.test" \
+  >/dev/null 2>&1
+
+start_mock_rej_server() {
+  local mode_arg="$1" log_arg="$2" ready_arg="$3" delay_s="$4"
+  python3 - "$rej_port" "$rej_cert" "$rej_key" "$mode_arg" "$log_arg" "$ready_arg" "$delay_s" <<'PY' >/dev/null 2>&1 &
+import os, signal, socket, ssl, struct, sys, threading, time
+
+port = int(sys.argv[1])
+cert_p, key_p = sys.argv[2], sys.argv[3]
+behavior, log_path, ready_path = sys.argv[4], sys.argv[5], sys.argv[6]
+delay_s = float(sys.argv[7])
+stop = threading.Event()
+h2_preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+def h2_frame(ftype, flags, sid, payload):
+    return struct.pack("!I", len(payload))[1:] + bytes([ftype, flags]) + struct.pack("!I", sid & 0x7FFFFFFF) + payload
+
+def recv_exact(conn, n):
+    out = bytearray()
+    while len(out) < n:
+        ch = conn.recv(n - len(out))
+        if not ch:
+            return None
+        out.extend(ch)
+    return bytes(out)
+
+def on_sighup(_sig, _frame):
+    def emit():
+        time.sleep(delay_s)
+        msg = None
+        if behavior == "delayed_match":
+            msg = b"2026-12-30 rejected: EXPECTED_REJ_REASON\n"
+        elif behavior == "wrong_reason":
+            msg = b"2026-12-30 rejected: DIFFERENT_REASON\n"
+        if msg is not None:
+            with open(log_path, "ab") as f:
+                f.write(msg)
+                f.flush()
+    threading.Thread(target=emit, daemon=True).start()
+
+signal.signal(signal.SIGHUP, on_sighup)
+
+def handle_h1(tls):
+    buf = bytearray()
+    body = b"acme-a4-reloaded"
+    resp = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode() + body
+    while not stop.is_set():
+        ch = tls.recv(4096)
+        if not ch:
+            return
+        buf.extend(ch)
+        while b"\r\n\r\n" in buf:
+            idx = buf.index(b"\r\n\r\n")
+            del buf[:idx + 4]
+            tls.sendall(resp)
+
+def handle_h2(tls):
+    pref = recv_exact(tls, len(h2_preface))
+    if pref != h2_preface:
+        return
+    tls.sendall(h2_frame(4, 0, 0, b""))
+    body = b"acme-a4-reloaded"
+    # HPACK literal indexed :status 200 (0x88)
+    hblock = b"\x88"
+    while not stop.is_set():
+        hdr = recv_exact(tls, 9)
+        if hdr is None:
+            return
+        length = int.from_bytes(hdr[0:3], "big")
+        ftype, flags = hdr[3], hdr[4]
+        sid = int.from_bytes(hdr[5:9], "big") & 0x7FFFFFFF
+        payload = recv_exact(tls, length) if length else b""
+        if ftype == 4 and not (flags & 1):
+            tls.sendall(h2_frame(4, 1, 0, b""))
+        elif ftype == 6 and not (flags & 1):
+            tls.sendall(h2_frame(6, 1, 0, payload))
+        elif ftype == 1 and (flags & 1):
+            tls.sendall(h2_frame(1, 0x04, sid, hblock))
+            tls.sendall(h2_frame(0, 0x01, sid, body))
+
+def handle_conn(raw, ctx):
+    try:
+        with ctx.wrap_socket(raw, server_side=True) as tls:
+            tls.settimeout(8)
+            alpn = tls.selected_alpn_protocol()
+            if alpn == "h2":
+                handle_h2(tls)
+            else:
+                handle_h1(tls)
+    except OSError:
+        pass
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.load_cert_chain(cert_p, key_p)
+ctx.set_alpn_protocols(["h2", "http/1.1"])
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+srv.settimeout(0.2)
+with open(ready_path, "w") as rf:
+    rf.write("ready\n")
+try:
+    while not stop.is_set():
+        try:
+            c, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except InterruptedError:
+            continue
+        threading.Thread(target=handle_conn, args=(c, ctx), daemon=True).start()
+finally:
+    srv.close()
+PY
+  echo $!
+}
+
+wait_file() {
+  local f="$1" i=0
+  while [ "$i" -lt 40 ]; do
+    [ -s "$f" ] && return 0
+    i=$((i + 1)); sleep 0.05
+  done
+  return 1
+}
+
+# 1. Delayed matching event (0.9s > old 0.6s sleep): must wait and succeed with rejected_seen=1.
+: >"$rej_log"
+printf '2026-12-30 pre-existing: EXPECTED_REJ_REASON\n' >>"$rej_log"
+rej_pre_bytes="$(wc -c <"$rej_log" | tr -d '[:space:]')"
+rej_ready="$rej_dir/ready1"
+rej_pid="$(start_mock_rej_server delayed_match "$rej_log" "$rej_ready" 0.9)"
+wait_file "$rej_ready"
+t0="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
+rej_res="$(run_a4_live_rotation_python \
+  "$rej_port" "one.test" "two.test" "one.test" \
+  "$rej_cert" "$rej_cert" "$rej_pid" "$rej_cert" "$rej_cert" \
+  "$rej_dir/mock.conf" "$rej_dir/mock.pid" "$rej_dir/current" "g2" "g1" \
+  "hold_rejected_reload" "$rej_log" "$rej_pre_bytes" "EXPECTED_REJ_REASON" "3.0")" && rc=0 || rc=$?
+elapsed_ok="$(python3 -c 'import sys,time; t0=float(sys.argv[1]); print("yes" if (time.monotonic()-t0)>=0.8 else "no")' "$t0")"
+kill "$rej_pid" 2>/dev/null || true; wait "$rej_pid" 2>/dev/null || true
+assert_eq "delayed reject rc" "$rc" "0"
+assert_eq "delayed reject waited" "$elapsed_ok" "yes"
+assert_eq "delayed reject saw event" "$(printf '%s' "$rej_res" | grep -q '^errors=0 rejected_seen=1 ' && echo yes || echo no)" "yes"
+
+# 2. Missing event (even though pre-offset log contained EXPECTED_REJ_REASON!): must fail.
+: >"$rej_log"
+printf '2026-12-30 pre-existing: EXPECTED_REJ_REASON\n' >>"$rej_log"
+rej_pre_bytes="$(wc -c <"$rej_log" | tr -d '[:space:]')"
+rej_port="$(free_port)"
+rej_ready="$rej_dir/ready2"
+rej_pid="$(start_mock_rej_server missing "$rej_log" "$rej_ready" 0.1)"
+wait_file "$rej_ready"
+rej_res="$(run_a4_live_rotation_python \
+  "$rej_port" "one.test" "two.test" "one.test" \
+  "$rej_cert" "$rej_cert" "$rej_pid" "$rej_cert" "$rej_cert" \
+  "$rej_dir/mock.conf" "$rej_dir/mock.pid" "$rej_dir/current" "g2" "g1" \
+  "hold_rejected_reload" "$rej_log" "$rej_pre_bytes" "EXPECTED_REJ_REASON" "0.6")" && rc=0 || rc=$?
+kill "$rej_pid" 2>/dev/null || true; wait "$rej_pid" 2>/dev/null || true
+assert_eq "missing reject rc" "$rc" "1"
+assert_eq "missing reject timeout" "$(printf '%s' "$rej_res" | grep -q 'rejected_seen=0 first=rejection_event_timeout' && echo yes || echo no)" "yes"
+
+# 3. Wrong reason written after pre-offset: must fail.
+: >"$rej_log"
+printf '2026-12-30 pre-existing: EXPECTED_REJ_REASON\n' >>"$rej_log"
+rej_pre_bytes="$(wc -c <"$rej_log" | tr -d '[:space:]')"
+rej_port="$(free_port)"
+rej_ready="$rej_dir/ready3"
+rej_pid="$(start_mock_rej_server wrong_reason "$rej_log" "$rej_ready" 0.1)"
+wait_file "$rej_ready"
+rej_res="$(run_a4_live_rotation_python \
+  "$rej_port" "one.test" "two.test" "one.test" \
+  "$rej_cert" "$rej_cert" "$rej_pid" "$rej_cert" "$rej_cert" \
+  "$rej_dir/mock.conf" "$rej_dir/mock.pid" "$rej_dir/current" "g2" "g1" \
+  "hold_rejected_reload" "$rej_log" "$rej_pre_bytes" "EXPECTED_REJ_REASON" "0.6")" && rc=0 || rc=$?
+kill "$rej_pid" 2>/dev/null || true; wait "$rej_pid" 2>/dev/null || true
+assert_eq "wrong reject rc" "$rc" "1"
+assert_eq "wrong reject timeout" "$(printf '%s' "$rej_res" | grep -q 'rejected_seen=0 first=rejection_event_timeout' && echo yes || echo no)" "yes"
+
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

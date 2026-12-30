@@ -4093,6 +4093,22 @@ CONF
 run_a5() { skip_mode "a5: successive live renewal, restart and fault evidence" "not yet implemented by this harness (#941 first increment is a3-only; see the PR body for the deferred scope)"; }
 run_a6() { skip_mode "a6: TLS-ALPN-01 interoperability" "not available: #938/#939/#940 (RFC 8737 challenge certs and ClientHello selector) have not landed yet"; }
 
+# Isolated subshell entrypoint for run_mode_subprocess so parent-shell
+# variables (mode, pass, fail, result_rows) stay untouched across submodes.
+run_mode_isolated() {
+  local submode="$1" started_at="$2"
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  reset_cleanup_globals
+  mode="$submode"
+  pass=0
+  fail=0
+  result_rows=()
+  "run_${submode}"
+  write_results "$started_at"
+}
+
 # Run one mode inside an isolated subprocess with its own EXIT/INT/TERM trap
 # so resources and globals from one mode can never leak into or lose cleanup
 # ownership to another mode (even on early return or crash).
@@ -4107,39 +4123,50 @@ run_mode_subprocess() {
   # crashes before writing results can never cause stale passes to be ingested.
   if [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
     if ! rm -f -- "$sub_json" 2>/dev/null || [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
+      if [ "$submode" = "a4" ]; then
+        h3_evidence_status="failed"
+        h3_evidence_detail="a4 submode results could not be cleared before launch"
+      fi
       bad "$submode: mode aggregation" "failed to remove stale submode results JSON before launch"
       return 1
     fi
   fi
   if [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
     if ! rm -f -- "$sub_junit" 2>/dev/null || [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
+      if [ "$submode" = "a4" ]; then
+        h3_evidence_status="failed"
+        h3_evidence_detail="a4 submode results could not be cleared before launch"
+      fi
       bad "$submode: mode aggregation" "failed to remove stale submode results JUnit before launch"
       return 1
     fi
   fi
 
-  (
-    trap cleanup EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    reset_cleanup_globals
-    mode="$submode"
-    pass=0
-    fail=0
-    result_rows=()
-    "run_${submode}"
-    write_results "$started_at"
-  ) || sub_rc=$?
+  (run_mode_isolated "$submode" "$started_at") || sub_rc=$?
 
   if [ -L "$sub_json" ] || [ ! -f "$sub_json" ] || [ ! -r "$sub_json" ]; then
+    if [ "$submode" = "a4" ]; then
+      h3_evidence_status="failed"
+      h3_evidence_detail="a4 submode results missing or invalid"
+    fi
     bad "$submode: mode execution" "subprocess exited without fresh regular results JSON (rc=$sub_rc)"
     return 1
   fi
 
+  local h3_meta_tmp=""
+  h3_meta_tmp="$(mktemp)"
   local row_lines="" parse_rc=0
-  row_lines="$(python3 - "$sub_json" "$submode" "$expected_sha" "$started_at" <<'PY'
+  row_lines="$(python3 - "$sub_json" "$submode" "$expected_sha" "$started_at" "$h3_meta_tmp" <<'PY'
 import json, sys
-path, want_mode, want_sha, want_started = sys.argv[1:5]
+path, want_mode, want_sha, want_started, h3_out_path = sys.argv[1:6]
+ALLOWED_H3_STATUSES = {
+    "not_applicable",
+    "enabled_pending",
+    "missing_required",
+    "unavailable_no_h3_curl",
+    "verified",
+    "failed",
+}
 try:
     data = json.load(open(path, "r"))
 except Exception:
@@ -4157,6 +4184,26 @@ if data.get("source_sha") != want_sha:
 if data.get("started_at") != want_started:
     print("ERR:started_at_mismatch", file=sys.stderr)
     sys.exit(1)
+h3_present = "h3_evidence" in data
+if want_mode == "a4" and not h3_present:
+    print("ERR:missing_h3_evidence", file=sys.stderr)
+    sys.exit(1)
+if h3_present:
+    h3 = data.get("h3_evidence")
+    if not isinstance(h3, dict):
+        print("ERR:invalid_h3_evidence", file=sys.stderr)
+        sys.exit(1)
+    h3_status = h3.get("status")
+    h3_detail = h3.get("detail")
+    if not isinstance(h3_status, str) or h3_status not in ALLOWED_H3_STATUSES:
+        print("ERR:invalid_h3_status", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(h3_detail, str):
+        print("ERR:invalid_h3_detail", file=sys.stderr)
+        sys.exit(1)
+    if want_mode == "a4":
+        with open(h3_out_path, "w") as hf:
+            json.dump({"status": h3_status, "detail": h3_detail}, hf)
 cases = data.get("cases")
 if not isinstance(cases, list) or len(cases) == 0:
     print("ERR:empty_or_invalid_cases", file=sys.stderr)
@@ -4201,8 +4248,31 @@ for row in out_rows:
 PY
 )" || parse_rc=$?
   if [ "$parse_rc" -ne 0 ] || [ -z "$row_lines" ]; then
+    rm -f -- "$h3_meta_tmp"
+    if [ "$submode" = "a4" ]; then
+      h3_evidence_status="failed"
+      h3_evidence_detail="a4 submode results failed validation"
+    fi
     bad "$submode: mode aggregation" "submode results JSON failed freshness/consistency validation"
     return 1
+  fi
+  if [ "$submode" = "a4" ]; then
+    local parsed_h3_status="" parsed_h3_detail="" h3_read_rc=0
+    parsed_h3_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$h3_meta_tmp" 2>/dev/null)" || h3_read_rc=$?
+    if [ "$h3_read_rc" -eq 0 ]; then
+      parsed_h3_detail="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["detail"], end="")' "$h3_meta_tmp" 2>/dev/null)" || h3_read_rc=$?
+    fi
+    rm -f -- "$h3_meta_tmp"
+    if [ "$h3_read_rc" -ne 0 ] || [ -z "$parsed_h3_status" ]; then
+      h3_evidence_status="failed"
+      h3_evidence_detail="a4 h3_evidence could not be extracted"
+      bad "$submode: mode aggregation" "failed to read validated h3_evidence from a4 results JSON"
+      return 1
+    fi
+    h3_evidence_status="$parsed_h3_status"
+    h3_evidence_detail="$parsed_h3_detail"
+  else
+    rm -f -- "$h3_meta_tmp"
   fi
   while IFS=$'\t' read -r r_name r_status r_detail; do
     if [ "$r_status" = "pass" ]; then

@@ -814,12 +814,14 @@ life_a4_work="$life_dir/a4-work"
 life_a5_work="$life_dir/a5-work"
 (
   results_dir="$life_dir/results"
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
   run_a3() {
     mkdir -p "$life_a3_work"
     a3_work="$life_a3_work"
     bad "a3: early fail" "simulated failure"
     return
   }
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
   run_a4() {
     if [ -e "$life_a3_work" ]; then
       bad "a4: saw leaked a3 work dir" "a3 cleanup did not run before a4"
@@ -830,11 +832,13 @@ life_a5_work="$life_dir/a5-work"
     a3_work="$life_a4_work"
     ok "a4: mock ok"
   }
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
   run_a5() {
     mkdir -p "$life_a5_work"
     a3_work="$life_a5_work"
     exit 42
   }
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
   run_a6() {
     if [ -e "$life_a4_work" ] || [ -e "$life_a5_work" ]; then
       bad "a6: saw leaked prior work dir" "cleanup failed after previous mode"
@@ -929,6 +933,7 @@ JSON
 printf '<testsuite name="stale"/>\n' >"$agg_dir/results/a3-results.junit.xml"
 (
   results_dir="$agg_dir/results"
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
   run_a3() { exit 9; }
   reset_counts
   run_mode_subprocess a3 "2026-12-30T01:00:00Z" >/dev/null && s_rc=0 || s_rc=$?
@@ -948,6 +953,7 @@ run_agg_case() {
   mkdir -p "$case_dir"
   (
     results_dir="$case_dir"
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
     run_a3() { printf '%s\n' "$json_payload" >"$results_dir/a3-results.json"; }
     reset_counts
     # Override write_results to preserve the injected malformed payload.
@@ -981,6 +987,81 @@ mkdir -p "$h3_meta_dir"
 )
 h3_status_out="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["h3_evidence"]["status"])' "$h3_meta_dir/a4-results.json")"
 assert_eq "write_results h3_evidence status" "$h3_status_out" "unavailable_no_h3_curl"
+
+# `all` mode aggregation must preserve validated A4 h3_evidence (PR #990 review).
+run_all_h3_case() {
+  local label="$1" want_status="$2" want_detail="$3" a4_rc="${4:-0}"
+  local case_dir="$tmp/all-h3-$label"
+  mkdir -p "$case_dir/results"
+  (
+    results_dir="$case_dir/results"
+    mode="all"
+    h3_evidence_status="not_applicable"
+    h3_evidence_detail=""
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a3() { ok "a3: ok"; }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a4() {
+      h3_evidence_status="$want_status"
+      h3_evidence_detail="$want_detail"
+      if [ "$a4_rc" -ne 0 ]; then
+        bad "a4: h3 required" "$want_detail"
+        write_results "2026-12-30T03:00:00Z" >/dev/null
+        exit "$a4_rc"
+      fi
+      ok "a4: ok"
+    }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a5() { ok "a5: ok"; }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a6() { ok "a6: ok"; }
+    reset_counts
+    run_all_modes "2026-12-30T03:00:00Z" >/dev/null
+    write_results "2026-12-30T03:00:00Z" >/dev/null
+  )
+  local got_status="" got_detail=""
+  got_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["h3_evidence"]["status"])' "$case_dir/results/all-results.json")"
+  got_detail="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["h3_evidence"]["detail"], end="")' "$case_dir/results/all-results.json")"
+  assert_eq "all h3 $label status" "$got_status" "$want_status"
+  assert_eq "all h3 $label detail" "$got_detail" "$want_detail"
+}
+run_all_h3_case "verified" "verified" "live HTTP/3 probes verified gen1, gen2, and manual SNI" 0
+run_all_h3_case "unavailable" "unavailable_no_h3_curl" $'no curl\tavailable' 0
+run_all_h3_case "missing-required-nonzero" "missing_required" "ACME_REQUIRE_H3=1 but no HTTP/3-capable curl binary found" 7
+
+# Missing, invalid, or crashed A4 h3_evidence must fail aggregation and not report not_applicable.
+run_a4_h3_reject_case() {
+  local label="$1" json_payload="$2"
+  local case_dir="$tmp/all-h3-rej-$label"
+  mkdir -p "$case_dir/results"
+  (
+    results_dir="$case_dir/results"
+    mode="all"
+    h3_evidence_status="not_applicable"
+    h3_evidence_detail=""
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a4() {
+      if [ -n "$json_payload" ]; then
+        printf '%s\n' "$json_payload" >"$results_dir/a4-results.json"
+      else
+        exit 9
+      fi
+    }
+    write_results() { :; }
+    reset_counts
+    run_mode_subprocess a4 "2026-12-30T03:00:00Z" >/dev/null && c_rc=0 || c_rc=$?
+    printf '%s\t%s\t%s\t%s\n' "$c_rc" "$pass" "$fail" "$h3_evidence_status" >"$case_dir/out"
+  )
+  local c_rc="" c_pass="" c_fail="" c_h3=""
+  IFS=$'\t' read -r c_rc c_pass c_fail c_h3 <"$case_dir/out"
+  assert_eq "agg a4 h3 reject $label rc" "$([ "$c_rc" -ne 0 ] && echo yes || echo no)" "yes"
+  assert_eq "agg a4 h3 reject $label pass" "$c_pass" "0"
+  assert_eq "agg a4 h3 reject $label fail" "$c_fail" "1"
+  assert_eq "agg a4 h3 reject $label status" "$c_h3" "failed"
+}
+run_a4_h3_reject_case "missing-field" "{\"schema_version\":1,\"mode\":\"a4\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T03:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_a4_h3_reject_case "invalid-status" "{\"schema_version\":1,\"mode\":\"a4\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T03:00:00Z\",\"h3_evidence\":{\"status\":\"bogus\",\"detail\":\"\"},\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_a4_h3_reject_case "crashed-no-json" ""
 
 # Delayed rejected-reload regression (PR #990 review):
 # hold_rejected_reload MUST wait for the NEW rejection log event while keeping

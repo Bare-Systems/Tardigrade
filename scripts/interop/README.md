@@ -439,31 +439,46 @@ listener leaves no challenge residue, and that a restart recovers the same
 certificate with the CA process stopped (no network).
 
 `a4` reuses the same Pebble container to verify A4's shipping acceptance
-contract (#834): manual SNI overlap rejection, empty-managed-provider TLS
-bootstrap failing closed (no plaintext or fallback cert) while an unrelated
-manual SNI host keeps serving, strict TLS 1.3 ALPN `http/1.1` and `h2`
-verification against Pebble's root, durable `0700`/`0600` state-directory
-permissions, redirect coexistence and negative routing matrix, SIGHUP hot
-reload under concurrent H1/H2 traffic, a second distinct Pebble-issued
-generation, offline restart recovery, insecure `current` mode rejection,
+contract (#834): manual SNI overlap rejection (using a valid `h1` identity,
+expected exit code + reason diagnostic, plus a valid non-overlapping control),
+empty-managed-provider TLS bootstrap failing closed (explicit close/reset/alert
+for plaintext and explicit TLS rejection for unissued/unmanaged SNIs) while an
+unrelated manual SNI host keeps serving, strict TLS 1.3 ALPN `http/1.1` and
+`h2` verification against Pebble's root (plus live HTTP/3 verification when
+an HTTP/3-capable `curl` is installed), exact DNS SAN-set and same-connection
+committed-chain verification across both managed SNIs, strict durable
+`0700`/`0600` file-type and directory-tree permissions with no symlinks or
+stray `*.tmp` files, redirect coexistence and negative routing matrix, a
+second distinct Pebble-issued generation (`gen2 != gen1`) activated live on
+the still-running gateway via the existing SIGHUP/`reloadAcmeManagedCredentials`
+seam with persist-before-publish `current` commit while established `gen1`
+HTTP/1.1, HTTP/2, and manual connections remain uninterrupted and concurrent
+new handshakes transition atomically from `gen1` to `gen2`, live rejected
+reload retention (invalid config and `0666` `current`), offline restart
+recovery, insecure `current` mode startup rejection (`InsecurePermissions`),
 corrupt-current fallback to the retained previous generation (renamed
 `*.corrupt-*`), fail-closed startup when all generations are corrupt, and
-secret-redaction scans across every gateway log and `/status/metrics`.
+complete secret-redaction scans across every gateway lifetime output and
+stage-captured `/status/metrics` snapshot (manual, overlap, `gen1`/`gen2`
+account and leaf key samples, and all distinct `gen1`/`gen2` HTTP-01 tokens
+and derived RFC 8555 key authorizations).
+
+`all` runs each mode inside an isolated subprocess with its own cleanup trap
+and aggregates the per-mode JSON results so resources never leak across modes.
 
 `a5`/`a6` are explicit "not yet available" gates -- running them reports
 `FAIL` and a nonzero exit, never a silent skip or a false pass. They are
-deferred follow-up work (successive live-renewal/restart/fault evidence,
-and TLS-ALPN-01 once #940 lands), along with CI wiring and the remaining
-adversarial/fault-injection matrix from #941.
+deferred follow-up work (successive natural timer-driven renewal/restart/fault
+evidence, and TLS-ALPN-01 once #940 lands), along with CI wiring.
 
 ```sh
 KEEP_LOGS=1 ACME_INTEROP_RESULTS_DIR=/tmp/acme-evidence scripts/interop/run-acme-local-ca.sh a3
 ```
 
-`KEEP_LOGS=1` keeps the per-run work directory (Pebble's extracted test
-tree, the gateway's own log, the fetched CA roots and served certificate
-chains). JSON and JUnit evidence (source SHA, Pebble image digest, Zig
-version, OS, per-case pass/fail) is always written to
-`ACME_INTEROP_RESULTS_DIR` (default `.zig-cache/acme-interop/`), independent
-of `KEEP_LOGS`.
+`KEEP_LOGS=1` retains only explicitly allowlisted safe generated metadata
+(`build.log`, `a3.conf`, `a4.conf`); raw HTTP/TLS/CA outputs, credential-bearing
+state, tap captures, private keys, and process logs are always deleted on exit.
+JSON and JUnit evidence (source SHA, Pebble image digest, Zig version, OS,
+per-case pass/fail) is always written to `ACME_INTEROP_RESULTS_DIR` (default
+`.zig-cache/acme-interop/`), independent of `KEEP_LOGS`.
 

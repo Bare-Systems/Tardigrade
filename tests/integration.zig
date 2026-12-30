@@ -14644,58 +14644,6 @@ const PureZigTlsClient = struct {
         return createWithPolicy(allocator, port, alpnPolicy(alpn), alpn, server_name, options);
     }
 
-    fn expectHandshakeFailureWithAlpnOffer(allocator: std.mem.Allocator, port: u16, offered: []const tls_core.algorithms.ProtocolName, expected: []const u8, server_name: ?[]const u8) !void {
-        // Connect before allocating so a failed connect leaks nothing; once the
-        // client exists `destroy` owns both the allocation and the socket.
-        // Keep one cleanup owner: a failed handshake is the expected outcome
-        // for this helper, and a second errdefer would double-free it.
-        var stream = try compat.tcpConnectToHost(allocator, test_host, port);
-        const self = allocator.create(PureZigTlsClient) catch |err| {
-            stream.close();
-            return err;
-        };
-        self.* = .{ .allocator = allocator, .stream = stream };
-        defer self.destroy();
-        try setNonBlockingFd(self.stream.handle);
-        self.crypto_provider_state = tls_core.production_crypto.Provider.init(self.entropy_source.entropy());
-        const policy = tls_core.policy.Policy.fromCapabilities(.record, tls_core.tls13_backend.native_capabilities, offered);
-        self.backend = tls_core.tls13_backend.Tls13Backend.initClientConfigured(
-            try tls_core.production_crypto.freshHandshakeEntropy(),
-            self.cryptoProviderState().cryptoProvider(),
-            .insecure_no_verification,
-            tls_core.tls13_backend.recordConfig(policy),
-            .{ .server_name = server_name },
-        );
-        self.record = try tls_core.encrypted_stream.PureZigRecordStream.initWithCarrierAndBackend(allocator, .client, self.cryptoProviderState().cryptoProvider(), .tls_aes_128_gcm_sha256, self.carrier(), self.backend.backend());
-        self.record.allow_unverified_certificate = true;
-        try self.record.setExpectedAlpn(expected);
-        const deadline = compat.milliTimestamp() + 5_000;
-        while (compat.milliTimestamp() < deadline) {
-            _ = self.record.drive() catch |err| switch (err) {
-                error.EndOfStream,
-                error.TruncatedStream,
-                error.DecryptError,
-                error.PeerFatalAlert,
-                error.UnexpectedHandshakeMessage,
-                => {
-                    if (self.backend.peer_chain_count != 0) return error.UnexpectedPeerCertificate;
-                    return;
-                },
-                else => return err,
-            };
-            if (self.record.applicationDataOpen()) return error.TestUnexpectedResult;
-            self.waitForReadiness(100) catch |err| switch (err) {
-                error.WouldBlock => continue,
-                error.ConnectionResetByPeer => {
-                    if (self.backend.peer_chain_count != 0) return error.UnexpectedPeerCertificate;
-                    return;
-                },
-                else => return err,
-            };
-        }
-        return error.ReadTimeout;
-    }
-
     fn createWithPolicy(allocator: std.mem.Allocator, port: u16, policy: tls_core.policy.Policy, expected_alpn: []const u8, server_name: ?[]const u8, options: Options) !*PureZigTlsClient {
         const self = try allocator.create(PureZigTlsClient);
         errdefer allocator.destroy(self);
@@ -14763,12 +14711,12 @@ const PureZigTlsClient = struct {
 
     fn expectHandshakeFailureWithServerName(allocator: std.mem.Allocator, port: u16, alpn: []const u8, server_name: ?[]const u8) !void {
         const self = try allocator.create(PureZigTlsClient);
-        errdefer allocator.destroy(self);
+        defer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
             .stream = try compat.tcpConnectToHost(allocator, test_host, port),
         };
-        defer self.destroy();
+        defer self.stream.close();
         try setNonBlockingFd(self.stream.handle);
 
         self.crypto_provider_state = tls_core.production_crypto.Provider.init(self.entropy_source.entropy());
@@ -14779,6 +14727,7 @@ const PureZigTlsClient = struct {
             tls_core.tls13_backend.recordConfig(alpnPolicy(alpn)),
             .{ .server_name = server_name },
         );
+        defer self.backend.deinit();
         self.record = try tls_core.encrypted_stream.PureZigRecordStream.initWithCarrierAndBackend(
             allocator,
             .client,
@@ -14787,6 +14736,7 @@ const PureZigTlsClient = struct {
             self.carrier(),
             self.backend.backend(),
         );
+        defer self.record.deinit();
         self.record.allow_unverified_certificate = true;
         try self.record.setExpectedAlpn(alpn);
 
@@ -14795,9 +14745,7 @@ const PureZigTlsClient = struct {
             _ = self.record.drive() catch |err| switch (err) {
                 error.EndOfStream,
                 error.TruncatedStream,
-                error.DecryptError,
                 error.PeerFatalAlert,
-                error.UnexpectedHandshakeMessage,
                 => {
                     if (self.backend.peer_chain_count != 0) return error.UnexpectedPeerCertificate;
                     return;
@@ -15089,14 +15037,16 @@ fn probeRawClientHelloFirstRecordType(
     try exts.appendSlice(&.{ 0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x08, 0x07, 0x04, 0x03 }); // signature_algorithms (Ed25519, ECDSA P-256)
     try exts.appendSlice(&.{ 0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20 }); // key_share
     try exts.appendSlice(&key_pair.public_key);
-    var alpn_list_len: usize = 0;
-    for (alpns) |name| alpn_list_len += 1 + name.len;
-    try exts.appendSlice(&.{ 0x00, 0x10 });
-    try exts.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(alpn_list_len + 2))));
-    try exts.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(alpn_list_len))));
-    for (alpns) |name| {
-        try exts.append(@intCast(name.len));
-        try exts.appendSlice(name);
+    if (alpns.len != 0) {
+        var alpn_list_len: usize = 0;
+        for (alpns) |name| alpn_list_len += 1 + name.len;
+        try exts.appendSlice(&.{ 0x00, 0x10 });
+        try exts.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(alpn_list_len + 2))));
+        try exts.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(alpn_list_len))));
+        for (alpns) |name| {
+            try exts.append(@intCast(name.len));
+            try exts.appendSlice(name);
+        }
     }
     try exts.appendSlice(&.{ 0x00, 0x00 });
     try exts.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(sni.len + 5))));
@@ -15129,10 +15079,6 @@ fn probeRawClientHelloFirstRecordType(
     return first[0];
 }
 
-const acme_tls_alpn_duplicate_test_alpns = [_]tls_core.algorithms.ProtocolName{
-    tls_core.algorithms.alpn.acme_tls_1,
-    tls_core.algorithms.alpn.acme_tls_1,
-};
 const acme_tls_alpn_h2_mixed_test_alpns = [_]tls_core.algorithms.ProtocolName{
     tls_core.algorithms.alpn.acme_tls_1,
     tls_core.algorithms.alpn.h2,
@@ -24115,19 +24061,21 @@ test "native TLS listener negotiates RFC 8737 TLS-ALPN-01 for a seeded challenge
     try PureZigTlsClient.expectHandshakeFailureWithServerName(allocator, tardigrade.port, "acme-tls/1", null);
     try PureZigTlsClient.expectHandshakeFailureWithServerName(allocator, tardigrade.port, "acme-tls/1", "wrong.tls-alpn-01.test");
     try PureZigTlsClient.expectHandshakeFailureWithServerName(allocator, tardigrade.port, "acme-tls/1", "unregistered.tls-alpn-01.test");
+    // A successful handshake must surface as an error from the rejection
+    // helper, with the client state freed once on that error path.
+    try std.testing.expectError(error.TestUnexpectedResult, PureZigTlsClient.expectHandshakeFailureWithServerName(allocator, tardigrade.port, "acme-tls/1", host));
     try std.testing.expectEqual(@as(u32, 0), upstream.requestCount());
 
-    // Duplicate-only `acme-tls/1` is not RFC 8737's exact singleton offer.
-    // `PureZigTlsClient` refuses to build it, so send the ClientHello as raw
-    // bytes over a real socket.  A control ClientHello that differs only by
-    // offering the token once proves the hand-built bytes are valid (the
-    // listener answers with a ServerHello handshake record, 0x16); the
-    // duplicate must be rejected before any ServerHello/certificate: the first
-    // thing back is a fatal alert record (0x15) or a bare close.
+    // Send raw ClientHellos to test ALPN rejection at the wire boundary.
+    // The singleton control proves the fixture can reach ServerHello (0x16).
+    // Each negative must receive an alert (0x15) or close before ServerHello.
+    // The listener uses the default policy requiring ALPN for HTTP/1.1.
     const control_record = try probeRawClientHelloFirstRecordType(allocator, tardigrade.port, &.{"acme-tls/1"}, host);
     try std.testing.expectEqual(@as(?u8, 0x16), control_record);
-    const duplicate_record = try probeRawClientHelloFirstRecordType(allocator, tardigrade.port, &.{ "acme-tls/1", "acme-tls/1" }, host);
-    if (duplicate_record) |content_type| try std.testing.expectEqual(@as(u8, 0x15), content_type);
+    for ([_][]const []const u8{ &.{ "acme-tls/1", "acme-tls/1" }, &.{"tardigrade-test"}, &.{} }) |offers| {
+        const rejected = try probeRawClientHelloFirstRecordType(allocator, tardigrade.port, offers, host);
+        if (rejected) |content_type| try std.testing.expectEqual(@as(u8, 0x15), content_type);
+    }
     try std.testing.expectEqual(@as(u32, 0), upstream.requestCount());
 
     // Ordinary traffic is still healthy after the negatives.

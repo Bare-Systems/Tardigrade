@@ -422,14 +422,15 @@ validation request reaches the real shipping `acme_http01_listener.Listener`
 over the Docker bridge (`--add-host NAME:host-gateway`); there is no shared
 code between the CA and the system under test.
 
-Modes: `a3 | a4 | a5 | a6 | all`. Only `a3` is implemented today:
+Modes: `a3 | a4 | a5 | a6 | all`. `a3` (#833) and `a4` (#834) are implemented today:
 
 ```sh
-zig build -Dacme-experimental
+./scripts/zig-build -Dacme-experimental
 scripts/interop/run-acme-local-ca.sh a3
+scripts/interop/run-acme-local-ca.sh a4
 ```
 
-It stands up Pebble, issues a real multi-SAN certificate for two test
+`a3` stands up Pebble, issues a real multi-SAN certificate for two test
 hostnames entirely through the shipping HTTP-01 path, then independently
 verifies (via `openssl`/`curl`, never the production ACME client) the served
 certificate's SAN and chain-of-trust against Pebble's own freshly fetched
@@ -437,22 +438,65 @@ issuing root, that an unmanaged SNI gets no credential, that the HTTP-01
 listener leaves no challenge residue, and that a restart recovers the same
 certificate with the CA process stopped (no network).
 
-`a4`/`a5`/`a6` are explicit "not yet available" gates -- running them reports
+`a4` reuses the same Pebble container to verify A4's shipping acceptance
+contract (#834): manual SNI overlap rejection (using a valid `h1` identity,
+expected exit code + reason diagnostic, plus a valid non-overlapping control),
+empty-managed-provider TLS bootstrap failing closed (explicit close/reset/alert
+for plaintext and explicit TLS rejection for unissued/unmanaged SNIs) while an
+unrelated manual SNI host keeps serving, strict TLS 1.3 ALPN `http/1.1` and
+`h2` verification against Pebble's root (plus live HTTP/3 verification when
+an HTTP/3-capable `curl` is installed), exact DNS SAN-set and same-connection
+committed-chain verification across both managed SNIs, strict durable
+`0700`/`0600` file-type and directory-tree permissions with no symlinks or
+stray `*.tmp` files, redirect coexistence and negative routing matrix, a
+second distinct Pebble-issued generation (`gen2 != gen1`) durably staged into
+the main state directory (`stage_generation_durable`: regular-file copy
+refusing symlinks, `0600` + `fsync` per file, `0700` + `fsync` generation dir,
+atomic rename, `fsync` on `generations/` parent) and activated live on the
+still-running gateway via the existing SIGHUP/`reloadAcmeManagedCredentials`
+seam with persist-before-publish `current` commit while established `gen1`
+HTTP/1.1, HTTP/2, and manual connections remain uninterrupted and concurrent
+new handshakes transition atomically from `gen1` to `gen2` (note: this is a
+harness-staged generation triggering the production live-reload seam; the
+production issuance-to-persist-to-commit ordering is separately covered by
+`src/acme/activate_tests.zig`), live rejected reload retention (invalid
+config and `0666` `current`, waiting with a monotonic deadline for the new
+post-offset rejection log event while keeping both H1 and H2 connections
+open), offline restart
+recovery, insecure `current` mode startup rejection (`InsecurePermissions`),
+corrupt-current fallback to the retained previous generation (renamed
+`*.corrupt-*`), fail-closed startup when all generations are corrupt, and
+complete secret-redaction scans across every gateway lifetime output and
+stage-captured `/status/metrics` snapshot (manual, overlap, `gen1`/`gen2`
+account and leaf key samples, and all distinct `gen1`/`gen2` HTTP-01 tokens
+and derived RFC 8555 key authorizations).
+
+HTTP/3 capability/evidence status is always recorded explicitly in the
+results JSON (`h3_evidence.status`: `verified`, `failed`,
+`unavailable_no_h3_curl`, `missing_required`, or `not_applicable`). Set
+`ACME_REQUIRE_H3=1` to fail closed if no HTTP/3-capable `curl` is installed.
+When HTTP/3-capable `curl` is unavailable, generation-lease ownership is
+covered by `src/tls/sni_provider.zig` and `src/http/native_tls_connection.zig`.
+
+`all` runs each mode inside an isolated subprocess with its own cleanup trap,
+removes stale submode result files before launch, validates freshness and
+consistency (`source_sha`, `mode`, `started_at`, non-empty `cases`, totals, and
+`outcome`), and aggregates the per-mode JSON results so resources or stale
+passes never leak across modes.
+
+`a5`/`a6` are explicit "not yet available" gates -- running them reports
 `FAIL` and a nonzero exit, never a silent skip or a false pass. They are
-deferred follow-up work (certificate publication/rotation/recovery evidence,
-successive live-renewal/restart/fault evidence, and TLS-ALPN-01 once
-#938/#939/#940 land), along with CI wiring and the full adversarial/fault-
-injection matrix (bad nonce, CA outage, concurrent distinct-hostname orders,
-cancel-mid-poll) from the harness's own backlog in #941.
+deferred follow-up work (successive natural timer-driven renewal/restart/fault
+evidence, and TLS-ALPN-01 once #940 lands), along with CI wiring.
 
 ```sh
 KEEP_LOGS=1 ACME_INTEROP_RESULTS_DIR=/tmp/acme-evidence scripts/interop/run-acme-local-ca.sh a3
 ```
 
-`KEEP_LOGS=1` keeps the per-run work directory (Pebble's extracted test
-tree, the gateway's own log, the fetched CA roots and served certificate
-chains). JSON and JUnit evidence (source SHA, Pebble image digest, Zig
-version, OS, per-case pass/fail) is always written to
-`ACME_INTEROP_RESULTS_DIR` (default `.zig-cache/acme-interop/`), independent
-of `KEEP_LOGS`.
+`KEEP_LOGS=1` retains only explicitly allowlisted safe generated metadata
+(`build.log`, `a3.conf`, `a4.conf`); raw HTTP/TLS/CA outputs, credential-bearing
+state, tap captures, private keys, and process logs are always deleted on exit.
+JSON and JUnit evidence (source SHA, Pebble image digest, Zig version, OS,
+per-case pass/fail) is always written to `ACME_INTEROP_RESULTS_DIR` (default
+`.zig-cache/acme-interop/`), independent of `KEEP_LOGS`.
 

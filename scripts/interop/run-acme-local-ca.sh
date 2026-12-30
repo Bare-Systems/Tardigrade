@@ -25,17 +25,12 @@
 # is used as before. No DNS server, no `pebble-challtestsrv`, and no code
 # sharing with the system under test.
 #
-# Modes: a3, a4, a5, a6, all. Only `a3` is implemented today (#941's
-# agreed first increment); `a4`/`a5`/`a6` are explicit, non-silent
-# "not yet available" gates -- running them (directly or via `all`)
-# reports FAIL and exits nonzero rather than reporting a false pass or
-# being silently skipped. See `docs/ACME_AUTOMATIC_HTTPS.md` and the
-# tracking issues (#833 a3, #834 a4, #835 a5, #940 a6, #837 release gate)
-# for what each mode is meant to eventually cover; the top of this file's
-# companion PR description records exactly what #941 deferred out of this
-# first increment (CI wiring, the full adversarial/fault-injection matrix,
-# multi-renewal A5 evidence, and TLS-ALPN-01 A6). This PR intentionally
-# does not close #941 -- see the PR body for the reconciled scope.
+# Modes: a3, a4, a5, a6, all. `a3` (#833) and `a4` (#834) are implemented;
+# `a5`/`a6` are explicit, non-silent "not yet available" gates -- running them
+# (directly or via `all`) reports FAIL and exits nonzero rather than reporting
+# a false pass or being silently skipped. See `docs/ACME_AUTOMATIC_HTTPS.md` and
+# the tracking issues (#833 a3, #834 a4, #835 a5, #940 a6, #837 release gate)
+# for what each mode is meant to cover.
 #
 # usage: scripts/interop/run-acme-local-ca.sh <a3|a4|a5|a6|all>
 #   TARDI_BIN                 gateway binary (default zig-out/bin/tardi;
@@ -44,10 +39,10 @@
 #   ACME_INTEROP_RESULTS_DIR   where JSON/JUnit evidence is written
 #                              (default <repo>/.zig-cache/acme-interop)
 #   KEEP_LOGS=1                keep only explicitly safe generated metadata
-#                              (a3.conf and build.log); raw HTTP/TLS/CA
-#                              outputs, credential-bearing state, tap logs,
-#                              private keys, and process logs are always
-#                              deleted on exit
+#                              (a3.conf, a4.conf, and build.log); raw
+#                              HTTP/TLS/CA outputs, credential-bearing state,
+#                              tap logs, private keys, and process logs are
+#                              always deleted on exit
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -94,8 +89,17 @@ print(s.getsockname()[1])
 PY
 }
 
+free_udp_port() {
+  python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+PY
+}
+
 # Script-scoped (not `local`, since `cleanup` below runs from the top-level
-# EXIT trap, after any mode function has already returned): the active a3
+# EXIT trap, after any mode function has already returned): the active mode
 # work dir, Pebble container name, and the gateway/tap PIDs, if any are
 # currently up.
 a3_work=""
@@ -103,13 +107,27 @@ a3_pebble_name=""
 a3_extract_name=""
 a3_tardi_pid=""
 a3_tap_pid=""
+a4_issuer_pid=""
+h3_evidence_status="not_applicable"
+h3_evidence_detail=""
+reset_cleanup_globals() {
+  a3_work=""
+  a3_pebble_name=""
+  a3_extract_name=""
+  a3_tardi_pid=""
+  a3_tap_pid=""
+  a4_issuer_pid=""
+  h3_evidence_status="not_applicable"
+  h3_evidence_detail=""
+}
 cleanup() {
-  [ -n "$a3_tardi_pid" ] && kill "$a3_tardi_pid" 2>/dev/null
-  [ -n "$a3_tap_pid" ] && kill "$a3_tap_pid" 2>/dev/null
-  [ -n "$a3_extract_name" ] && docker rm -f "$a3_extract_name" >/dev/null 2>&1
-  [ -n "$a3_pebble_name" ] && docker rm -f "$a3_pebble_name" >/dev/null 2>&1
+  [ -n "${a4_issuer_pid:-}" ] && kill "$a4_issuer_pid" 2>/dev/null
+  [ -n "${a3_tardi_pid:-}" ] && kill "$a3_tardi_pid" 2>/dev/null
+  [ -n "${a3_tap_pid:-}" ] && kill "$a3_tap_pid" 2>/dev/null
+  [ -n "${a3_extract_name:-}" ] && docker rm -f "$a3_extract_name" >/dev/null 2>&1
+  [ -n "${a3_pebble_name:-}" ] && docker rm -f "$a3_pebble_name" >/dev/null 2>&1
   wait 2>/dev/null
-  if [ -n "$a3_work" ]; then
+  if [ -n "${a3_work:-}" ]; then
     if [ "${KEEP_LOGS:-0}" = 1 ]; then
       # Allowlist-only retention: never retain raw HTTP/TLS/CA outputs,
       # credential-bearing state, tap captures, private keys, or process logs
@@ -119,15 +137,16 @@ cleanup() {
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         base="${entry##*/}"
         case "$base" in
-          build.log | a3.conf) ;;
+          build.log | a3.conf | a4.conf) ;;
           *) rm -rf -- "$entry" ;;
         esac
       done
-      echo "a3 work dir kept (only safe metadata retained): $a3_work"
+      echo "acme work dir kept (only safe metadata retained): $a3_work"
     else
       rm -rf "$a3_work"
     fi
   fi
+  reset_cleanup_globals
 }
 if [ "${ACME_INTEROP_SOURCE_ONLY:-0}" != "1" ]; then
   trap cleanup EXIT
@@ -176,6 +195,9 @@ write_results() {
     printf '  "zig_version": "%s",\n' "$zig_v"
     printf '  "os": "%s",\n' "$os_name"
     printf '  "started_at": "%s",\n' "$started_at"
+    printf '  "h3_evidence": {"status": %s, "detail": %s},\n' \
+      "$(printf '%s' "$h3_evidence_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+      "$(printf '%s' "$h3_evidence_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
     printf '  "pass": %d,\n' "$pass"
     printf '  "fail": %d,\n' "$fail"
     printf '  "cases": [\n'
@@ -476,7 +498,10 @@ check_logs_for_secrets() {
   for entry in "${secrets[@]+"${secrets[@]}"}"; do
     label="${entry%%=*}"
     value="${entry#*=}"
-    [ -n "$value" ] || continue
+    if [ -z "$value" ]; then
+      bad "$check_name" "missing or empty required secret sample for $label"
+      return 1
+    fi
     scan_pattern_in_files -F "$value" "$@"
     rc=$?
     if [ "$rc" -eq 1 ]; then
@@ -496,16 +521,21 @@ check_logs_for_secrets() {
 # same-host validation request is held until release or deadline expiry. On
 # hold timeout it fails closed: writes a value-free timeout marker and responds
 # HTTP 504 instead of forwarding to the backend listener.
+# Optional 17th argument: path to a file containing an alternate backend port
+# (and optional 18th argument: alternate log file) so A4 can route a second
+# independent issuer `tardi` process through the same Pebble HTTP port while
+# the primary `tardi` gateway keeps running uninterrupted.
 # Sets global `a3_tap_pid` to the background python3 PID.
 start_http01_tap() {
   local listen_host="$1" listen_port="$2" backend_port="$3"
   local log_path="$4" hold_host="$5" ready_path="$6" release_path="$7" timeout_path="$8"
   local reject_mode_path="$9" reject_log_path="${10}" reject_ready_path="${11}" reject_release_path="${12}" reject_timeout_path="${13}"
   local hold_timeout_s="${14:-10}" tap_out="${15}" tap_err="${16}"
+  local backend_port_file="${17:-}" alt_log_path="${18:-}"
   python3 - "$listen_host" "$listen_port" "$backend_port" "$log_path" "$hold_host" \
     "$ready_path" "$release_path" "$timeout_path" \
     "$reject_mode_path" "$reject_log_path" "$reject_ready_path" "$reject_release_path" "$reject_timeout_path" \
-    "$hold_timeout_s" \
+    "$hold_timeout_s" "$backend_port_file" "$alt_log_path" \
     >"$tap_out" 2>"$tap_err" <<'PY' &
 import http.server, os, socket, sys, threading, time
 
@@ -524,9 +554,11 @@ import http.server, os, socket, sys, threading, time
     reject_release_path,
     reject_timeout_path,
     hold_timeout_s,
-) = sys.argv[1:15]
+    backend_port_file,
+    alt_log_path,
+) = sys.argv[1:17]
 listen_port = int(listen_port)
-backend_port = int(backend_port)
+default_backend_port = int(backend_port)
 hold_timeout_s = float(hold_timeout_s)
 
 log_lock = threading.Lock()
@@ -611,7 +643,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with open(reject_log_path, "a") as f:
                     f.write(f"{host_hdr}\t{self.path}\tforced404\n")
             return
-        if host_only == hold_host and self.path.startswith("/.well-known/acme-challenge/"):
+        use_alt = False
+        target_port = default_backend_port
+        active_log = log_path
+        if backend_port_file and os.path.exists(backend_port_file):
+            try:
+                raw_p = open(backend_port_file).read().strip()
+                if raw_p:
+                    target_port = int(raw_p)
+                    use_alt = True
+                    if alt_log_path:
+                        active_log = alt_log_path
+            except (OSError, ValueError):
+                pass
+        if (not use_alt) and host_only == hold_host and self.path.startswith("/.well-known/acme-challenge/"):
             if not wait_gate(
                 hold_cond,
                 hold_state,
@@ -628,17 +673,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 self.wfile.flush()
                 with log_lock:
-                    with open(log_path, "a") as f:
+                    with open(active_log, "a") as f:
                         f.write(f"{host_hdr}\t{self.path}\ttimeout504\n")
                 return
         with log_lock:
-            with open(log_path, "a") as f:
+            with open(active_log, "a") as f:
                 f.write(f"{host_hdr}\t{self.path}\tforwarded\n")
-        self._forward(host_hdr)
+        self._forward(host_hdr, target_port)
 
-    def _forward(self, host_hdr):
+    def _forward(self, host_hdr, target_port):
         try:
-            s = socket.create_connection(("127.0.0.1", backend_port), timeout=5)
+            s = socket.create_connection(("127.0.0.1", target_port), timeout=5)
         except OSError:
             body = b"tap: backend unreachable\n"
             self.send_response(502)
@@ -1218,10 +1263,10 @@ PY
       bad "a3: served certificate's SAN independently verified to cover both managed names" "SAN did not list both $h1 and $h2"
     fi
     if [ -f "$work/chain-h1-1.pem" ]; then
-      if openssl verify -CAfile "$work/pebble-issuing-root.pem" -untrusted "$work/chain-h1-1.pem" "$work/chain-h1-0.pem" 2>"$work/verify.err" | grep -q ': OK$'; then
+      if openssl verify -CAfile "$work/pebble-issuing-root.pem" -untrusted "$work/chain-h1-1.pem" "$work/chain-h1-0.pem" >/dev/null 2>"$work/verify.err"; then
         ok "a3: served certificate chain independently verifies against the real CA's fetched issuing root"
       else
-        bad "a3: served certificate chain independently verifies against the real CA's fetched issuing root" "$(cat "$work/verify.err")"
+        bad "a3: served certificate chain independently verifies against the real CA's fetched issuing root" "openssl verify failed; $(log_summary verify_err "$work/verify.err")"
       fi
     else
       bad "a3: served certificate chain independently verifies against the real CA's fetched issuing root" "no intermediate certificate in the served chain"
@@ -1374,9 +1419,2881 @@ PY
   # returned early above.
 }
 
-run_a4() { skip_mode "a4: certificate publication/rotation/recovery" "not yet implemented by this harness (#941 first increment is a3-only; see the PR body for the deferred scope)"; }
+# Check an HTTP status code with value-free diagnostics.
+check_http_status() {
+  local check_name="$1" got_code="$2" want_code="$3" context="${4:-}"
+  if [ "$got_code" = "$want_code" ]; then
+    ok "$check_name"
+    return 0
+  fi
+  local safe_got="non_numeric"
+  case "$got_code" in
+    [0-9][0-9][0-9]) safe_got="$got_code" ;;
+    "") safe_got="none" ;;
+  esac
+  if [ -n "$context" ]; then
+    bad "$check_name" "expected HTTP $want_code, got HTTP $safe_got ($context)"
+  else
+    bad "$check_name" "expected HTTP $want_code, got HTTP $safe_got"
+  fi
+  return 1
+}
+
+# Verify durable ACME state-dir and committed-generation file types and
+# permissions (design §4.4, §9.2):
+#   - state_dir, groups, group_dir, generations, gen_dir: real dir (no symlink), mode 0700
+#   - account.key, account.json, current, leaf.key, chain.pem, meta.json: real file (no symlink), mode 0600
+#   - current_file lives directly inside state_dir/groups/<group_id>/
+#   - entire state_dir tree traversal succeeds with zero symlinks and zero *.tmp entries
+# Value-free diagnostics only.
+file_mode_octal() {
+  python3 - "$1" <<'PY'
+import os, stat, sys
+p = sys.argv[1]
+try:
+    st = os.lstat(p)
+except OSError:
+    print("missing")
+    sys.exit(1)
+if stat.S_ISLNK(st.st_mode):
+    print("symlink")
+    sys.exit(1)
+print(format(stat.S_IMODE(st.st_mode), "03o"))
+PY
+}
+
+check_state_dir_permissions() {
+  local check_name="$1" state_dir="$2" current_file="$3"
+  local gen_id="" report="" rc=0
+
+  if ! gen_id="$(read_current_generation_id "$current_file")"; then
+    bad "$check_name" "insecure or incomplete durable state (current_id=invalid)"
+    return 1
+  fi
+
+  report="$(python3 - "$state_dir" "$current_file" "$gen_id" <<'PY'
+import os, stat, sys
+
+state_dir, current_file, gen_id = sys.argv[1:4]
+failures = []
+
+def check_entry(label, path, expect_dir, expect_mode):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        failures.append(f"{label}=missing")
+        return
+    if stat.S_ISLNK(st.st_mode):
+        failures.append(f"{label}=symlink")
+        return
+    if expect_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            failures.append(f"{label}=not_dir")
+            return
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            failures.append(f"{label}=not_reg")
+            return
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != expect_mode:
+        failures.append(f"{label}={mode:03o}")
+
+real_state = os.path.abspath(state_dir)
+real_groups = os.path.abspath(os.path.join(real_state, "groups"))
+real_current = os.path.abspath(current_file)
+group_dir = os.path.dirname(real_current)
+if os.path.dirname(group_dir) != real_groups:
+    failures.append("current_parent=outside_groups")
+
+generations_dir = os.path.join(group_dir, "generations")
+gen_dir = os.path.join(generations_dir, gen_id)
+
+check_entry("state_dir", real_state, True, 0o700)
+check_entry("account.key", os.path.join(real_state, "account.key"), False, 0o600)
+check_entry("account.json", os.path.join(real_state, "account.json"), False, 0o600)
+check_entry("groups_dir", real_groups, True, 0o700)
+check_entry("group_dir", group_dir, True, 0o700)
+check_entry("current", real_current, False, 0o600)
+check_entry("generations_dir", generations_dir, True, 0o700)
+check_entry("gen_dir", gen_dir, True, 0o700)
+for fname in ("leaf.key", "chain.pem", "meta.json"):
+    check_entry(fname, os.path.join(gen_dir, fname), False, 0o600)
+
+walk_errors = 0
+symlink_count = 0
+tmp_count = 0
+def on_err(_err):
+    global walk_errors
+    walk_errors += 1
+
+for root, dirs, files in os.walk(real_state, followlinks=False, onerror=on_err):
+    for name in dirs:
+        p = os.path.join(root, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            walk_errors += 1
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            symlink_count += 1
+        if name.endswith(".tmp"):
+            tmp_count += 1
+    for name in files:
+        p = os.path.join(root, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            walk_errors += 1
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            symlink_count += 1
+        if name.endswith(".tmp"):
+            tmp_count += 1
+
+if walk_errors > 0:
+    failures.append(f"walk_errors={walk_errors}")
+if symlink_count > 0:
+    failures.append(f"symlinks={symlink_count}")
+if tmp_count > 0:
+    failures.append(f"stray_tmp={tmp_count}")
+
+if failures:
+    print(" ".join(failures))
+    sys.exit(1)
+PY
+)" || rc=$?
+
+  if [ "$rc" -eq 0 ]; then
+    ok "$check_name"
+    return 0
+  fi
+  bad "$check_name" "insecure or incomplete durable state (${report:-validator_failed})"
+  return 1
+}
+
+# Extract a certificate's SHA-256 fingerprint via openssl (fails closed if
+# missing/unparseable/empty).
+cert_fingerprint_sha256() {
+  local cert_pem="$1" fp=""
+  [ -f "$cert_pem" ] && [ -r "$cert_pem" ] || return 1
+  fp="$(openssl x509 -in "$cert_pem" -noout -fingerprint -sha256 2>/dev/null)" || return 1
+  [ -n "$fp" ] || return 1
+  printf '%s' "$fp"
+}
+
+check_cert_fingerprint_matches() {
+  local check_name="$1" cert_pem="$2" expected_fp="$3"
+  local got_fp=""
+  if [ -z "$expected_fp" ]; then
+    bad "$check_name" "expected certificate fingerprint is empty"
+    return 1
+  fi
+  if ! got_fp="$(cert_fingerprint_sha256 "$cert_pem")"; then
+    bad "$check_name" "could not read served certificate fingerprint"
+    return 1
+  fi
+  if [ "$got_fp" = "$expected_fp" ]; then
+    ok "$check_name"
+    return 0
+  fi
+  bad "$check_name" "certificate fingerprint mismatch"
+  return 1
+}
+
+check_cert_fingerprint_differs() {
+  local check_name="$1" fp_a="$2" fp_b="$3"
+  if [ -z "$fp_a" ] || [ -z "$fp_b" ]; then
+    bad "$check_name" "missing certificate fingerprint for comparison"
+    return 1
+  fi
+  if [ "$fp_a" != "$fp_b" ]; then
+    ok "$check_name"
+    return 0
+  fi
+  bad "$check_name" "expected distinct certificates, but fingerprints matched"
+  return 1
+}
+
+# Verify a raw plaintext HTTP request sent to a TLS port receives an explicit
+# rejection (clean close, TCP reset, or TLS alert) -- never a plaintext HTTP
+# response, never a connection failure, and never a silent read timeout.
+check_plaintext_rejected() {
+  local check_name="$1" port="$2" host="$3"
+  local outcome="" py_rc=0
+  outcome="$(python3 - "$port" "$host" <<'PY'
+import socket, sys
+port, host = int(sys.argv[1]), sys.argv[2]
+try:
+    s = socket.create_connection(("127.0.0.1", port), timeout=3)
+except OSError:
+    print("connect_failed")
+    sys.exit(1)
+try:
+    s.settimeout(3)
+    s.sendall(f"GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+    data = b""
+    timed_out = False
+    reset = False
+    while len(data) < 256:
+        try:
+            chunk = s.recv(256)
+        except socket.timeout:
+            timed_out = True
+            break
+        except OSError:
+            reset = True
+            break
+        if not chunk:
+            break
+        data += chunk
+finally:
+    s.close()
+
+if data.startswith(b"HTTP/") or b"HTTP/1.1 " in data or b"HTTP/1.0 " in data:
+    print("plaintext_http_response")
+elif len(data) >= 2 and data[0] == 0x15 and data[1] == 0x03:
+    print("tls_alert")
+elif data:
+    print("unexpected_data")
+elif timed_out:
+    print("read_timeout")
+elif reset:
+    print("reset")
+else:
+    print("closed_no_data")
+PY
+)" || py_rc=$?
+  if [ "$py_rc" -eq 0 ]; then
+    case "$outcome" in
+      tls_alert | closed_no_data | reset)
+        ok "$check_name"
+        return 0
+        ;;
+    esac
+  fi
+  bad "$check_name" "plaintext probe on TLS listener returned unexpected outcome (${outcome:-probe_error})"
+  return 1
+}
+
+# Verify a TCP connection succeeds and a TLS handshake for a given SNI
+# explicitly fails closed without presenting a certificate (rejects closed
+# port, timeout, signal termination, exec error, grep error, and ambiguous
+# silence). Value-free diagnostics only.
+check_no_cert_presented() {
+  local check_name="$1" port="$2" sni="$3" out_file="$4" err_file="$5"
+  if ! python3 - "$port" <<'PY' 2>/dev/null
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3)
+s.close()
+PY
+  then
+    bad "$check_name" "tcp_connect_failed"
+    return 1
+  fi
+  local s_rc=0
+  with_timeout 8 openssl s_client -connect "127.0.0.1:${port}" -servername "$sni" \
+    -alpn http/1.1 </dev/null >"$out_file" 2>"$err_file" || s_rc=$?
+  if [ "$s_rc" -eq 124 ]; then
+    bad "$check_name" "openssl_timeout (rc=$s_rc)"
+    return 1
+  fi
+  if [ "$s_rc" -eq 126 ] || [ "$s_rc" -eq 127 ]; then
+    bad "$check_name" "openssl_exec_error (rc=$s_rc)"
+    return 1
+  fi
+  if [ "$s_rc" -ge 128 ]; then
+    bad "$check_name" "openssl_signal (rc=$s_rc)"
+    return 1
+  fi
+  if [ ! -f "$out_file" ] || [ ! -r "$out_file" ] || [ ! -f "$err_file" ] || [ ! -r "$err_file" ]; then
+    bad "$check_name" "probe_output_missing_or_unreadable"
+    return 1
+  fi
+  local cert_rc=0
+  scan_pattern_in_files -F 'BEGIN CERTIFICATE' "$out_file" "$err_file" || cert_rc=$?
+  if [ "$cert_rc" -eq 1 ]; then
+    bad "$check_name" "unexpected_certificate_presented (rc=$s_rc)"
+    return 1
+  elif [ "$cert_rc" -ne 0 ]; then
+    bad "$check_name" "certificate_scan_error (rc=$s_rc)"
+    return 1
+  fi
+  local rej_rc=0
+  scan_pattern_in_files -Ei 'no peer certificate available|alert (unrecognized name|handshake failure|internal error|no application protocol|protocol version|access denied|decode error)|tlsv1 alert|ssl[ /]tls alert|ssl3_read_bytes|alert number' "$out_file" "$err_file" || rej_rc=$?
+  if [ "$rej_rc" -eq 1 ]; then
+    ok "$check_name"
+    return 0
+  elif [ "$rej_rc" -eq 0 ]; then
+    bad "$check_name" "missing_explicit_tls_rejection (rc=$s_rc)"
+    return 1
+  fi
+  bad "$check_name" "rejection_scan_error (rc=$s_rc)"
+  return 1
+}
+
+# Verify a rejected startup/config validation exited with the expected normal
+# exit code (never 0, timeout 124, exec error 126/127, or signal >=128),
+# emitted the expected reason-coded diagnostic, and leaked no secret material
+# or private key markers.
+# Usage: check_config_rejected <check_name> <rc> <out_file> <expected_reason> <expected_rc> [label=value ...]
+check_config_rejected() {
+  local check_name="$1" rc="$2" out_file="$3" expected_reason="${4:-}" expected_rc="${5:-1}"
+  shift 5
+  local -a extra_secrets=("$@")
+  case "$rc" in
+    "" | *[!0-9]*)
+      bad "$check_name" "non_numeric_exit_code"
+      return 1
+      ;;
+  esac
+  if [ "$rc" -eq 0 ]; then
+    bad "$check_name" "expected exit $expected_rc for invalid configuration, got 0"
+    return 1
+  fi
+  if [ "$rc" -eq 124 ]; then
+    bad "$check_name" "config validation timed out (rc=124)"
+    return 1
+  fi
+  if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; then
+    bad "$check_name" "config validation exec error (rc=$rc)"
+    return 1
+  fi
+  if [ "$rc" -ge 128 ]; then
+    bad "$check_name" "config validation terminated by signal (rc=$rc)"
+    return 1
+  fi
+  if [ "$rc" -ne "$expected_rc" ]; then
+    bad "$check_name" "expected exit $expected_rc, got $rc"
+    return 1
+  fi
+  if [ ! -f "$out_file" ] || [ ! -r "$out_file" ]; then
+    bad "$check_name" "config validation output file missing or unreadable"
+    return 1
+  fi
+  if [ -n "$expected_reason" ]; then
+    local reason_rc=0
+    scan_pattern_in_files -F "$expected_reason" "$out_file" || reason_rc=$?
+    if [ "$reason_rc" -eq 0 ]; then
+      bad "$check_name" "config validation exited $rc without expected reason diagnostic"
+      return 1
+    elif [ "$reason_rc" -ne 1 ]; then
+      bad "$check_name" "reason diagnostic scan failed"
+      return 1
+    fi
+  fi
+  scan_pattern_in_files -E 'BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY' "$out_file"
+  local scan_rc=$?
+  if [ "$scan_rc" -ne 0 ]; then
+    bad "$check_name" "config validation output contained private key marker or scan failed"
+    return 1
+  fi
+  local entry label value
+  for entry in "${extra_secrets[@]+"${extra_secrets[@]}"}"; do
+    label="${entry%%=*}"
+    value="${entry#*=}"
+    if [ -z "$value" ]; then
+      bad "$check_name" "missing or empty required secret sample for $label"
+      return 1
+    fi
+    scan_pattern_in_files -F "$value" "$out_file"
+    scan_rc=$?
+    if [ "$scan_rc" -ne 0 ]; then
+      bad "$check_name" "config validation output leaked $label or scan failed"
+      return 1
+    fi
+  done
+  ok "$check_name"
+  return 0
+}
+
+# Verify a certificate's X.509v3 Subject Alternative Name extension matches the
+# exact expected set of DNS names (no substring/regex/suffix/wildcard matching,
+# no duplicates, no unexpected SAN entry types). Value-free diagnostics only.
+check_cert_exact_sans() {
+  local check_name="$1" cert_pem="$2"
+  shift 2
+  if [ ! -f "$cert_pem" ] || [ ! -r "$cert_pem" ]; then
+    bad "$check_name" "certificate file missing or unreadable"
+    return 1
+  fi
+  local san_out="" o_rc=0
+  san_out="$(openssl x509 -in "$cert_pem" -noout -ext subjectAltName 2>/dev/null)" || o_rc=$?
+  if [ "$o_rc" -ne 0 ]; then
+    bad "$check_name" "openssl failed to read subjectAltName extension (rc=$o_rc)"
+    return 1
+  fi
+  local verdict="" v_rc=0
+  verdict="$(python3 - "$san_out" "$@" <<'PY'
+import sys
+san_text = sys.argv[1]
+expected_list = [h.strip().lower().rstrip(".") for h in sys.argv[2:]]
+if not expected_list or any(not h for h in expected_list):
+    print("empty_expected")
+    sys.exit(1)
+expected_set = set(expected_list)
+if len(expected_set) != len(expected_list):
+    print("duplicate_expected")
+    sys.exit(1)
+lines = [ln.strip() for ln in san_text.splitlines() if ln.strip()]
+if not lines or "Subject Alternative Name" not in lines[0]:
+    print("missing_san_extension")
+    sys.exit(1)
+entries_raw = ",".join(lines[1:])
+if not entries_raw.strip():
+    print("empty_san_extension")
+    sys.exit(1)
+actual_list = []
+for item in entries_raw.split(","):
+    part = item.strip()
+    if not part.startswith("DNS:"):
+        print("non_dns_san_entry")
+        sys.exit(1)
+    dns = part[4:].strip().lower().rstrip(".")
+    if not dns or "*" in dns:
+        print("invalid_or_wildcard_san")
+        sys.exit(1)
+    actual_list.append(dns)
+actual_set = set(actual_list)
+if len(actual_set) != len(actual_list):
+    print("duplicate_san_entry")
+    sys.exit(1)
+if actual_set != expected_set:
+    print(f"san_set_mismatch:actual={len(actual_set)}:expected={len(expected_set)}")
+    sys.exit(1)
+print("ok")
+PY
+)" || v_rc=$?
+  if [ "$v_rc" -eq 0 ] && [ "$verdict" = "ok" ]; then
+    ok "$check_name"
+    return 0
+  fi
+  bad "$check_name" "exact SAN verification failed (${verdict:-parse_error})"
+  return 1
+}
+
+# Fetch a served TLS 1.3 chain for a specific SNI with same-connection
+# hostname & CA verification, require successful exit, compare exact served
+# leaf/intermediate chain against committed chain.pem, check exact leaf
+# fingerprint, and check exact DNS SAN set. Value-free diagnostics only.
+verify_sni_chain_and_identity() {
+  local check_name="$1" port="$2" sni="$3" cafile="$4" expected_fp="$5" committed_chain="$6" prefix="$7"
+  shift 7
+  local -a expected_sans=("$@")
+  local raw="${prefix}.raw" err="${prefix}.err" s_rc=0
+  with_timeout 8 openssl s_client -tls1_3 -connect "127.0.0.1:${port}" \
+    -servername "$sni" -alpn http/1.1 -CAfile "$cafile" \
+    -verify_hostname "$sni" -verify_return_error -showcerts \
+    </dev/null >"$raw" 2>"$err" || s_rc=$?
+  if [ "$s_rc" -ne 0 ]; then
+    bad "$check_name" "openssl s_client TLS 1.3 verify failed (rc=$s_rc)"
+    return 1
+  fi
+  local count=""
+  count="$(python3 - "$raw" "$prefix" <<'PY'
+import re, sys
+data = open(sys.argv[1]).read()
+blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", data, re.S)
+for i, b in enumerate(blocks):
+    open(f"{sys.argv[2]}-{i}.pem", "w").write(b + "\n")
+print(len(blocks))
+PY
+)" || {
+    bad "$check_name" "failed to extract served certificate chain"
+    return 1
+  }
+  if [ "${count:-0}" -lt 2 ]; then
+    bad "$check_name" "expected leaf and intermediate certificates, got ${count:-0}"
+    return 1
+  fi
+  local got_fp=""
+  if ! got_fp="$(cert_fingerprint_sha256 "${prefix}-0.pem")"; then
+    bad "$check_name" "could not read served leaf fingerprint"
+    return 1
+  fi
+  if [ -z "$expected_fp" ] || [ "$got_fp" != "$expected_fp" ]; then
+    bad "$check_name" "served leaf fingerprint did not match expected generation"
+    return 1
+  fi
+  local chain_match=""
+  chain_match="$(python3 - "$committed_chain" "$raw" <<'PY'
+import hashlib, re, ssl, sys
+def ders(path):
+    text = open(path).read()
+    blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
+    return [hashlib.sha256(ssl.PEM_cert_to_DER_cert(b)).hexdigest() for b in blocks]
+committed = ders(sys.argv[1])
+served = ders(sys.argv[2])
+if not committed or not served:
+    print("empty_chain")
+    sys.exit(1)
+if committed != served:
+    print(f"chain_mismatch:served={len(served)}:committed={len(committed)}")
+    sys.exit(1)
+print("ok")
+PY
+)" || {
+    bad "$check_name" "served chain did not match committed generation (${chain_match:-error})"
+    return 1
+  }
+  local v_rc=0
+  openssl verify -CAfile "$cafile" -untrusted "${prefix}-1.pem" "${prefix}-0.pem" >/dev/null 2>"${prefix}.verify.err" || v_rc=$?
+  if [ "$v_rc" -ne 0 ]; then
+    bad "$check_name" "openssl verify against issuing root failed (rc=$v_rc; $(log_summary verify_err "${prefix}.verify.err"))"
+    return 1
+  fi
+  if [ "${#expected_sans[@]}" -gt 0 ]; then
+    local san_sub_out="" san_sub_rc=0
+    san_sub_out="$(python3 - "${prefix}-0.pem" "${expected_sans[@]}" <<'PY'
+import subprocess, sys
+cert = sys.argv[1]
+expected = [h.strip().lower().rstrip(".") for h in sys.argv[2:]]
+p = subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-ext", "subjectAltName"], capture_output=True, text=True)
+if p.returncode != 0:
+    print("ext_read_failed")
+    sys.exit(1)
+lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+if not lines or "Subject Alternative Name" not in lines[0]:
+    print("missing_san_extension")
+    sys.exit(1)
+items = [x.strip() for x in ",".join(lines[1:]).split(",") if x.strip()]
+actual = []
+for item in items:
+    if not item.startswith("DNS:"):
+        print("non_dns_san_entry")
+        sys.exit(1)
+    dns = item[4:].strip().lower().rstrip(".")
+    if not dns or "*" in dns:
+        print("invalid_or_wildcard_san")
+        sys.exit(1)
+    actual.append(dns)
+if len(set(actual)) != len(actual) or set(actual) != set(expected):
+    print(f"san_set_mismatch:actual={len(set(actual))}:expected={len(set(expected))}")
+    sys.exit(1)
+print("ok")
+PY
+)" || san_sub_rc=$?
+    if [ "$san_sub_rc" -ne 0 ]; then
+      bad "$check_name" "exact SAN verification failed (${san_sub_out:-error})"
+      return 1
+    fi
+  fi
+  ok "$check_name"
+  return 0
+}
+
+# Compute RFC 7638 / RFC 8555 JWK thumbprint for a P-256 EC private key file
+# without emitting key material. Fails closed if unavailable or non-P-256.
+compute_es256_jwk_thumbprint() {
+  local key_file="$1"
+  [ -f "$key_file" ] && [ -r "$key_file" ] || return 1
+  python3 - "$key_file" <<'PY'
+import base64, hashlib, json, subprocess, sys
+p = subprocess.run(
+    ["openssl", "pkey", "-in", sys.argv[1], "-pubout", "-outform", "DER"],
+    capture_output=True,
+)
+if p.returncode != 0 or len(p.stdout) < 65:
+    sys.exit(1)
+der = p.stdout
+# SubjectPublicKeyInfo for P-256 ends with 0x04 || x(32) || y(32) inside the BIT STRING.
+pt = der[-65:]
+if pt[0] != 0x04:
+    sys.exit(1)
+x = base64.urlsafe_b64encode(pt[1:33]).rstrip(b"=").decode("ascii")
+y = base64.urlsafe_b64encode(pt[33:65]).rstrip(b"=").decode("ascii")
+jwk = json.dumps({"crv": "P-256", "kty": "EC", "x": x, "y": y}, separators=(",", ":"), sort_keys=True)
+thumb = base64.urlsafe_b64encode(hashlib.sha256(jwk.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+print(thumb)
+PY
+}
+
+# Extract all distinct challenge tokens for a given host list from a tap log
+# (tab-separated Host, path, outcome) and derive RFC 8555 key authorizations
+# using the provided account key. Emits newline-separated `label=value` pairs.
+extract_tap_tokens_and_auths() {
+  local prefix="$1" tap_log="$2" account_key="$3"
+  shift 3
+  local thumb=""
+  thumb="$(compute_es256_jwk_thumbprint "$account_key")" || return 1
+  [ -n "$thumb" ] || return 1
+  python3 - "$prefix" "$tap_log" "$thumb" "$@" <<'PY'
+import sys
+prefix, tap_log, thumb = sys.argv[1:4]
+hosts = [h.lower() for h in sys.argv[4:]]
+seen_tokens = {}
+with open(tap_log, "r") as f:
+    for line in f:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 2:
+            continue
+        host_only = parts[0].split(":", 1)[0].lower()
+        path = parts[1]
+        if not path.startswith("/.well-known/acme-challenge/"):
+            continue
+        tok = path.rsplit("/", 1)[-1]
+        if not tok:
+            continue
+        seen_tokens.setdefault(host_only, [])
+        if tok not in seen_tokens[host_only]:
+            seen_tokens[host_only].append(tok)
+
+all_toks = set()
+for h in hosts:
+    toks = seen_tokens.get(h, [])
+    if not toks:
+        sys.exit(2)
+    for idx, tok in enumerate(toks, 1):
+        if tok in all_toks:
+            sys.exit(3)
+        all_toks.add(tok)
+        print(f"{prefix}_{h}_tok{idx}={tok}")
+        print(f"{prefix}_{h}_ka{idx}={tok}.{thumb}")
+PY
+}
+
+# Locate an HTTP/3-capable curl binary (with OpenSSL/GnuTLS cert export).
+find_h3_curl() {
+  local candidate=""
+  for candidate in "${CURL:-}" /opt/homebrew/opt/curl/bin/curl "$(command -v curl 2>/dev/null || true)"; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+    if "$candidate" --version 2>/dev/null | grep -qi 'HTTP3'; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Verify a live HTTP/3 request negotiates HTTP/3 (`200:3:0`), validates TLS 1.3
+# against the CA bundle, returns the exact expected body, and presents the
+# exact expected leaf certificate DER SHA-256 fingerprint.
+check_h3_identity_healthz() {
+  local check_name="$1" h3_curl="$2" port="$3" sni="$4" cafile="$5" expected_body="$6" expected_fp="$7" work_prefix="$8"
+  local meta_file="${work_prefix}.h3.meta" body_file="${work_prefix}.h3.body" err_file="${work_prefix}.h3.err"
+  local c_rc=0
+  "$h3_curl" --noproxy '*' -s --tlsv1.3 --http3-only \
+    --cacert "$cafile" --resolve "${sni}:${port}:127.0.0.1" --max-time 5 \
+    -o "$body_file" -w '%{http_code}:%{http_version}:%{ssl_verify_result}\n---CERTS---\n%{certs}' \
+    "https://${sni}:${port}/healthz" >"$meta_file" 2>"$err_file" || c_rc=$?
+  if [ "$c_rc" -ne 0 ]; then
+    bad "$check_name" "curl HTTP/3 probe failed (rc=$c_rc)"
+    return 1
+  fi
+  local verdict="" v_rc=0
+  verdict="$(python3 - "$meta_file" "$body_file" "$expected_body" "$expected_fp" <<'PY'
+import hashlib, re, ssl, sys
+meta_text = open(sys.argv[1]).read()
+body_text = open(sys.argv[2]).read()
+want_body = sys.argv[3]
+want_fp = sys.argv[4]
+head, sep, certs = meta_text.partition("\n---CERTS---\n")
+if not sep:
+    print("missing_certs_marker")
+    sys.exit(1)
+parts = head.strip().split(":")
+if len(parts) != 3 or parts[0] != "200" or parts[1] != "3" or parts[2] != "0":
+    print(f"bad_status_or_proto:code={parts[0] if parts else 'none'}:ver={parts[1] if len(parts)>1 else 'none'}:vfy={parts[2] if len(parts)>2 else 'none'}")
+    sys.exit(1)
+if body_text != want_body:
+    print(f"bad_body:blen={len(body_text)}")
+    sys.exit(1)
+blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", certs, re.S)
+if not blocks:
+    print("no_peer_cert")
+    sys.exit(1)
+der = ssl.PEM_cert_to_DER_cert(blocks[0])
+digest = hashlib.sha256(der).hexdigest().upper()
+got_fp = "sha256 Fingerprint=" + ":".join(digest[i:i+2] for i in range(0, len(digest), 2))
+if got_fp != want_fp:
+    print("cert_fingerprint_mismatch")
+    sys.exit(1)
+print("ok")
+PY
+)" || v_rc=$?
+  if [ "$v_rc" -eq 0 ] && [ "$verdict" = "ok" ]; then
+    ok "$check_name"
+    return 0
+  fi
+  bad "$check_name" "HTTP/3 probe verification failed (${verdict:-error})"
+  return 1
+}
+
+# Classify an HTTP/1.x response into a value-free outcome token (never emits
+# raw response status line or body bytes).
+classify_h1_response() {
+  python3 -c '
+import sys
+raw = sys.stdin.buffer.read()
+allowed = set(sys.argv[1:])
+if not raw:
+    print("empty_response")
+    sys.exit(1)
+head, sep, rest = raw.partition(b"\r\n\r\n")
+if not sep:
+    print(f"malformed_headers:len={len(raw)}")
+    sys.exit(1)
+lines = head.split(b"\r\n")
+parts = lines[0].split(b" ")
+if len(parts) < 2 or parts[0] not in (b"HTTP/1.1", b"HTTP/1.0"):
+    print(f"bad_status_line:hlen={len(lines[0])}")
+    sys.exit(1)
+code_b = parts[1]
+code = code_b.decode("ascii", "ignore") if len(code_b) == 3 and code_b.isdigit() else "non_numeric"
+if code != "200":
+    print(f"bad_status:code={code}:blen={len(rest)}")
+    sys.exit(1)
+headers = {}
+for ln in lines[1:]:
+    k, c, v = ln.partition(b":")
+    if c:
+        headers[k.strip().lower()] = v.strip()
+body = rest
+if headers.get(b"transfer-encoding", b"").lower() == b"chunked":
+    out = bytearray()
+    pos = 0
+    while True:
+        end = body.find(b"\r\n", pos)
+        if end < 0:
+            print(f"malformed_chunk:blen={len(body)}")
+            sys.exit(1)
+        size_txt = body[pos:end].split(b";", 1)[0].strip()
+        try:
+            n = int(size_txt, 16)
+        except ValueError:
+            print(f"malformed_chunk_len:blen={len(body)}")
+            sys.exit(1)
+        pos = end + 2
+        if n == 0:
+            break
+        if pos + n > len(body):
+            print(f"truncated_chunk:blen={len(body)}")
+            sys.exit(1)
+        out.extend(body[pos:pos+n])
+        pos += n + 2
+    body = bytes(out)
+elif b"content-length" in headers:
+    try:
+        cl = int(headers[b"content-length"])
+    except ValueError:
+        print(f"bad_content_length:blen={len(body)}")
+        sys.exit(1)
+    if len(body) != cl:
+        print(f"length_mismatch:got={len(body)}:want={cl}")
+        sys.exit(1)
+text = body.decode("utf-8", "replace")
+if text not in allowed:
+    print(f"bad_body:blen={len(body)}")
+    sys.exit(1)
+print("ok")
+' "$@"
+}
+
+# Select a curl binary that supports TLS 1.3 + HTTP/2 (Homebrew curl on macOS,
+# system curl on Linux). Returns 1 if none is available.
+find_h2_curl() {
+  if [ -n "${CURL:-}" ] && [ -x "${CURL}" ]; then
+    printf '%s' "$CURL"
+    return 0
+  fi
+  if [ -x /opt/homebrew/opt/curl/bin/curl ]; then
+    printf '%s' /opt/homebrew/opt/curl/bin/curl
+    return 0
+  fi
+  local sys_curl
+  sys_curl="$(command -v curl 2>/dev/null || true)"
+  if [ -n "$sys_curl" ] && "$sys_curl" --version 2>/dev/null | grep -qi 'HTTP2'; then
+    printf '%s' "$sys_curl"
+    return 0
+  fi
+  return 1
+}
+
+# Verify a strict TLS 1.3 connection negotiates the requested ALPN protocol
+# (`http/1.1` or `h2`), validates against the supplied CA bundle, and serves
+# the expected `/healthz` body.
+check_tls13_alpn_healthz() {
+  local check_name="$1" port="$2" sni="$3" alpn="$4" cafile="$5" expected_body="$6" work_prefix="$7"
+  with_timeout 8 openssl s_client -tls1_3 -connect "127.0.0.1:${port}" \
+    -servername "$sni" -alpn "$alpn" -CAfile "$cafile" -verify_return_error \
+    </dev/null >"${work_prefix}.tls.out" 2>"${work_prefix}.tls.err"
+  local s_rc=$?
+  if [ "$s_rc" -ne 0 ]; then
+    bad "$check_name" "openssl TLS 1.3 ALPN=$alpn handshake/verify failed (rc=$s_rc)"
+    return 1
+  fi
+  if ! grep -Eq 'Protocol[[:space:]]*:[[:space:]]*TLSv1\.3' "${work_prefix}.tls.out" "${work_prefix}.tls.err"; then
+    bad "$check_name" "negotiated protocol was not TLSv1.3"
+    return 1
+  fi
+  if ! grep -Fq "ALPN protocol: ${alpn}" "${work_prefix}.tls.out" "${work_prefix}.tls.err"; then
+    bad "$check_name" "ALPN negotiation did not select $alpn"
+    return 1
+  fi
+
+  if [ "$alpn" = "http/1.1" ]; then
+    local body_out=""
+    printf 'GET /healthz HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$sni" | \
+      with_timeout 8 openssl s_client -quiet -tls1_3 -connect "127.0.0.1:${port}" \
+        -servername "$sni" -alpn http/1.1 -CAfile "$cafile" -verify_return_error \
+        >"${work_prefix}.http.out" 2>"${work_prefix}.http.err"
+    if ! grep -Eq '^HTTP/1\.[01] 200' "${work_prefix}.http.out"; then
+      bad "$check_name" "TLS 1.3 HTTP/1.1 /healthz did not return 200"
+      return 1
+    fi
+    body_out="$(awk 'BEGIN{body=0} body{print} /^\r?$/{body=1}' "${work_prefix}.http.out" | tr -d '\r\n')"
+    if [ "$body_out" != "$expected_body" ]; then
+      bad "$check_name" "TLS 1.3 HTTP/1.1 /healthz body mismatch (${#body_out} bytes)"
+      return 1
+    fi
+    ok "$check_name"
+    return 0
+  fi
+
+  if [ "$alpn" = "h2" ]; then
+    local h2_curl="" http_ver="" body_out=""
+    if ! h2_curl="$(find_h2_curl)"; then
+      bad "$check_name" "no HTTP/2-capable curl binary found"
+      return 1
+    fi
+    http_ver="$("$h2_curl" --noproxy '*' -s --tlsv1.3 --http2 \
+      --cacert "$cafile" --resolve "${sni}:${port}:127.0.0.1" --max-time 5 \
+      -o "${work_prefix}.h2.body" -w '%{http_code}:%{http_version}' \
+      "https://${sni}:${port}/healthz" 2>"${work_prefix}.h2.err")"
+    if [ "$http_ver" != "200:2" ]; then
+      bad "$check_name" "TLS 1.3 HTTP/2 /healthz returned '${http_ver:-none}' instead of 200:2"
+      return 1
+    fi
+    body_out="$(cat "${work_prefix}.h2.body" 2>/dev/null || true)"
+    if [ "$body_out" != "$expected_body" ]; then
+      bad "$check_name" "TLS 1.3 HTTP/2 /healthz body mismatch (${#body_out} bytes)"
+      return 1
+    fi
+    ok "$check_name"
+    return 0
+  fi
+
+  bad "$check_name" "unsupported ALPN check '$alpn'"
+  return 1
+}
+
+# Verify a `run_a4` target binary matches the exact HEAD commit and was built
+# with `-Dacme-experimental`. Shared by `a3` and `a4`.
+ensure_tardi_bin() {
+  local label="$1" work="$2"
+  if [ -z "${TARDI_BIN:-}" ]; then
+    if ! (cd "$root" && with_timeout 180 zig build -Dacme-experimental) >"$work/build.log" 2>&1; then
+      bad "$label: prerequisites" "bounded experimental build failed or timed out; $(log_summary build_log "$work/build.log")"
+      return 1
+    fi
+  fi
+  if [ ! -x "$tardi" ]; then
+    bad "$label: prerequisites" "gateway binary not found/executable -- build with: zig build -Dacme-experimental"
+    return 1
+  fi
+  local head_sha version_out
+  head_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
+  version_out="$("$tardi" version 2>/dev/null)"
+  case "$version_out" in
+    *"commit=${head_sha}"*"acme-experimental=true"*) ;;
+    *)
+      bad "$label: prerequisites" "gateway binary does not prove it was built from commit=${head_sha} with -Dacme-experimental (version output length=${#version_out})"
+      return 1
+      ;;
+  esac
+  ok "$label: the gateway binary under test is independently confirmed to be built from this exact commit with -Dacme-experimental"
+  return 0
+}
+
+# Extract a middle base64 line from a PEM private key for secret-scan checks
+# without printing it. Fails silently (returns 1) if unavailable.
+private_key_secret_sample() {
+  local key_file="$1"
+  [ -f "$key_file" ] && [ -r "$key_file" ] || return 1
+  local line=""
+  line="$(awk '!/^-----/ && length($0) >= 24 { print; exit }' "$key_file" 2>/dev/null)"
+  [ -n "$line" ] || return 1
+  printf '%s' "$line"
+}
+
+# Durably stage an issued generation directory into <dst_gen_dir>:
+# copies leaf.key/chain.pem/meta.json as regular files (refusing symlinks),
+# applies 0600 modes and fsyncs each file, sets 0700 and fsyncs the staged
+# directory, atomically renames it into place (refusing overwrite), and fsyncs
+# the generations/ parent directory before `current` is ever touched.
+stage_generation_durable() {
+  local src_gen_dir="$1" dst_gen_dir="$2"
+  python3 - "$src_gen_dir" "$dst_gen_dir" <<'PY'
+import errno, os, shutil, stat, sys
+
+src_dir, dst_dir = sys.argv[1], sys.argv[2]
+REQUIRED = ("leaf.key", "chain.pem", "meta.json")
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+def write_all(fd, data):
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write")
+        written += n
+
+def fsync_dir(path):
+    dfd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+try:
+    st_src = os.lstat(src_dir)
+except OSError:
+    print("src_missing")
+    sys.exit(1)
+if not stat.S_ISDIR(st_src.st_mode):
+    print("src_not_dir")
+    sys.exit(1)
+
+dst_parent = os.path.dirname(os.path.abspath(dst_dir))
+try:
+    st_parent = os.lstat(dst_parent)
+except OSError:
+    print("dst_parent_missing")
+    sys.exit(1)
+if not stat.S_ISDIR(st_parent.st_mode):
+    print("dst_parent_not_dir")
+    sys.exit(1)
+
+if os.path.lexists(dst_dir):
+    print("dst_exists")
+    sys.exit(1)
+
+for name in os.listdir(src_dir):
+    st_e = os.lstat(os.path.join(src_dir, name))
+    if stat.S_ISLNK(st_e.st_mode):
+        print("src_symlink_rejected")
+        sys.exit(1)
+
+tmp_dir = f"{dst_dir}.tmp-{os.getpid()}"
+if os.path.lexists(tmp_dir):
+    print("tmp_exists")
+    sys.exit(1)
+
+os.mkdir(tmp_dir, 0o700)
+try:
+    for fname in REQUIRED:
+        src_path = os.path.join(src_dir, fname)
+        try:
+            st_f = os.lstat(src_path)
+        except OSError:
+            print(f"missing_{fname}")
+            sys.exit(1)
+        if not stat.S_ISREG(st_f.st_mode):
+            print(f"non_regular_{fname}")
+            sys.exit(1)
+        sfd = os.open(src_path, os.O_RDONLY | O_NOFOLLOW)
+        try:
+            if not stat.S_ISREG(os.fstat(sfd).st_mode):
+                print(f"non_regular_{fname}")
+                sys.exit(1)
+            chunks = []
+            while True:
+                chunk = os.read(sfd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            payload = b"".join(chunks)
+        finally:
+            os.close(sfd)
+        if not payload:
+            print(f"empty_{fname}")
+            sys.exit(1)
+        dst_path = os.path.join(tmp_dir, fname)
+        dfd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+        try:
+            write_all(dfd, payload)
+            os.fchmod(dfd, 0o600)
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    os.chmod(tmp_dir, 0o700)
+    fsync_dir(tmp_dir)
+    if os.path.lexists(dst_dir):
+        print("dst_exists")
+        sys.exit(1)
+    os.rename(tmp_dir, dst_dir)
+    fsync_dir(dst_parent)
+except BaseException:
+    if os.path.lexists(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    raise
+
+st_dst = os.lstat(dst_dir)
+if not stat.S_ISDIR(st_dst.st_mode) or stat.S_IMODE(st_dst.st_mode) != 0o700:
+    print("dst_dir_mode_invalid")
+    sys.exit(1)
+for fname in REQUIRED:
+    st_df = os.lstat(os.path.join(dst_dir, fname))
+    if not stat.S_ISREG(st_df.st_mode) or stat.S_IMODE(st_df.st_mode) != 0o600:
+        print(f"dst_file_mode_invalid_{fname}")
+        sys.exit(1)
+print("ok")
+PY
+}
+
+# Reusable pure-Python TLS 1.3 + HTTP/1.1 & HTTP/2 live-rotation verifier.
+# Extracted as a helper so `test-acme-local-ca-helpers.sh` can exercise the
+# exact response classification and H2 frame logic with malformed/sentinel
+# inputs without needing Docker or Pebble.
+run_a4_live_rotation_python() {
+  python3 - "$@" <<'PY'
+import hashlib, os, re, signal, socket, ssl, struct, sys, threading, time
+
+(
+    port_s,
+    h1,
+    h2,
+    manual_host,
+    cafile,
+    manual_ca,
+    pid_s,
+    gen1_cert_path,
+    gen2_cert_path,
+    conf_path,
+    pid_file_path,
+    current_file,
+    gen2_id,
+    gen1_id,
+    mode,
+) = sys.argv[1:16]
+extra_args = sys.argv[16:]
+
+def first_cert_sha256(path):
+    text = open(path).read()
+    blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
+    if not blocks:
+        raise ValueError("no_pem_cert")
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(blocks[0])).digest()
+
+port = int(port_s)
+pid = int(pid_s)
+gen1_sha = first_cert_sha256(gen1_cert_path)
+gen2_sha = first_cert_sha256(gen2_cert_path)
+manual_sha = first_cert_sha256(manual_ca)
+
+ALLOWED_BODIES = {b"acme-a4-ok", b"acme-a4-reloaded"}
+H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+def classify_h1_bytes(raw, allowed_bodies):
+    if not raw:
+        return False, "empty_response"
+    head, sep, rest = raw.partition(b"\r\n\r\n")
+    if not sep:
+        return False, f"malformed_headers:len={len(raw)}"
+    lines = head.split(b"\r\n")
+    parts = lines[0].split(b" ")
+    if len(parts) < 2 or parts[0] not in (b"HTTP/1.1", b"HTTP/1.0"):
+        return False, f"bad_status_line:hlen={len(lines[0])}"
+    code_b = parts[1]
+    code = code_b.decode("ascii", "ignore") if len(code_b) == 3 and code_b.isdigit() else "non_numeric"
+    if code != "200":
+        return False, f"bad_status:code={code}:blen={len(rest)}"
+    headers = {}
+    for ln in lines[1:]:
+        k, c, v = ln.partition(b":")
+        if c:
+            headers[k.strip().lower()] = v.strip()
+    body = rest
+    if headers.get(b"transfer-encoding", b"").lower() == b"chunked":
+        out = bytearray()
+        pos = 0
+        while True:
+            end = body.find(b"\r\n", pos)
+            if end < 0:
+                return False, f"malformed_chunk:blen={len(body)}"
+            size_txt = body[pos:end].split(b";", 1)[0].strip()
+            try:
+                n = int(size_txt, 16)
+            except ValueError:
+                return False, f"malformed_chunk_len:blen={len(body)}"
+            pos = end + 2
+            if n == 0:
+                break
+            if pos + n > len(body):
+                return False, f"truncated_chunk:blen={len(body)}"
+            out.extend(body[pos:pos + n])
+            pos += n + 2
+        body = bytes(out)
+    elif b"content-length" in headers:
+        try:
+            cl = int(headers[b"content-length"])
+        except ValueError:
+            return False, f"bad_content_length:blen={len(body)}"
+        if len(body) != cl:
+            return False, f"length_mismatch:got={len(body)}:want={cl}"
+    if body not in allowed_bodies:
+        return False, f"bad_body:blen={len(body)}"
+    return True, body.decode("ascii")
+
+def read_h1_response(tls):
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = tls.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    head, sep, rest = bytes(buf).partition(b"\r\n\r\n")
+    if not sep:
+        return bytes(buf)
+    headers = {}
+    for ln in head.split(b"\r\n")[1:]:
+        k, c, v = ln.partition(b":")
+        if c:
+            headers[k.strip().lower()] = v.strip()
+    body = bytearray(rest)
+    if headers.get(b"transfer-encoding", b"").lower() == b"chunked":
+        while b"\r\n0\r\n\r\n" not in body and not body.startswith(b"0\r\n\r\n"):
+            chunk = tls.recv(4096)
+            if not chunk:
+                break
+            body.extend(chunk)
+    elif b"content-length" in headers:
+        try:
+            cl = int(headers[b"content-length"])
+        except ValueError:
+            cl = 0
+        while len(body) < cl:
+            chunk = tls.recv(4096)
+            if not chunk:
+                break
+            body.extend(chunk)
+    else:
+        while True:
+            chunk = tls.recv(4096)
+            if not chunk:
+                break
+            body.extend(chunk)
+    return head + b"\r\n\r\n" + bytes(body)
+
+def make_tls_ctx(trust, alpn):
+    ctx = ssl.create_default_context(cafile=trust)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols([alpn])
+    return ctx
+
+def hpack_read_int(data, pos, prefix_bits):
+    if pos >= len(data):
+        raise ValueError("hpack_eof")
+    mask = (1 << prefix_bits) - 1
+    val = data[pos] & mask
+    pos += 1
+    if val < mask:
+        return val, pos
+    m = 0
+    while True:
+        if pos >= len(data):
+            raise ValueError("hpack_eof")
+        b = data[pos]
+        pos += 1
+        val += (b & 0x7F) << m
+        if (b & 0x80) == 0:
+            break
+        m += 7
+    return val, pos
+
+def hpack_read_str(data, pos):
+    if pos >= len(data):
+        raise ValueError("hpack_eof")
+    is_huff = (data[pos] & 0x80) != 0
+    length, pos = hpack_read_int(data, pos, 7)
+    end = pos + length
+    if end > len(data):
+        raise ValueError("hpack_eof")
+    return is_huff, data[pos:end], end
+
+def hpack_extract_status(block):
+    STATIC_STATUS = {
+        8: "200", 9: "204", 10: "206", 11: "304",
+        12: "400", 13: "404", 14: "500",
+    }
+    pos = 0
+    status = None
+    while pos < len(block):
+        b = block[pos]
+        if b & 0x80:
+            idx, pos = hpack_read_int(block, pos, 7)
+            if idx in STATIC_STATUS:
+                status = STATIC_STATUS[idx]
+        elif (b & 0xC0) == 0x40:
+            idx, pos = hpack_read_int(block, pos, 6)
+            if idx == 0:
+                _hn, name_b, pos = hpack_read_str(block, pos)
+            else:
+                name_b = b""
+            hv, val_b, pos = hpack_read_str(block, pos)
+            if idx in STATIC_STATUS or name_b == b":status":
+                status = ("huff" if hv else val_b.decode("ascii", "ignore"))
+        elif (b & 0xE0) == 0x20:
+            _sz, pos = hpack_read_int(block, pos, 5)
+        else:
+            idx, pos = hpack_read_int(block, pos, 4)
+            if idx == 0:
+                _hn, name_b, pos = hpack_read_str(block, pos)
+            else:
+                name_b = b""
+            hv, val_b, pos = hpack_read_str(block, pos)
+            if idx in STATIC_STATUS or name_b == b":status":
+                status = ("huff" if hv else val_b.decode("ascii", "ignore"))
+    return status
+
+def h2_encode_str(s):
+    b = s.encode("ascii")
+    if len(b) >= 127:
+        raise ValueError("h2_str_too_long")
+    return bytes([len(b)]) + b
+
+def h2_frame(ftype, flags, stream_id, payload):
+    return struct.pack("!I", len(payload))[1:] + bytes([ftype, flags]) + struct.pack("!I", stream_id & 0x7FFFFFFF) + payload
+
+def h2_recv_exact(tls, n):
+    out = bytearray()
+    while len(out) < n:
+        chunk = tls.recv(n - len(out))
+        if not chunk:
+            raise EOFError("h2_eof")
+        out.extend(chunk)
+    return bytes(out)
+
+class MiniH2Client:
+    def __init__(self, host, trust, port):
+        self.host = host
+        ctx = make_tls_ctx(trust, "h2")
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.tls = ctx.wrap_socket(raw, server_hostname=host)
+        self.tls.settimeout(5)
+        self.version = self.tls.version()
+        self.alpn = self.tls.selected_alpn_protocol()
+        self.peer_sha = hashlib.sha256(self.tls.getpeercert(binary_form=True)).digest()
+        self.next_stream = 1
+        self.tls.sendall(H2_PREFACE + h2_frame(4, 0, 0, b""))
+
+    def request_get(self, path="/healthz"):
+        sid = self.next_stream
+        self.next_stream += 2
+        # :method GET (0x82), :scheme https (0x87), :path literal, :authority literal
+        hblock = bytes([0x82, 0x87])
+        hblock += bytes([0x04]) + h2_encode_str(path)
+        hblock += bytes([0x01]) + h2_encode_str(self.host)
+        self.tls.sendall(h2_frame(1, 0x05, sid, hblock))
+
+        status = None
+        body = bytearray()
+        hbuf = bytearray()
+        got_end_headers = False
+        got_end_stream = False
+        while not got_end_stream:
+            hdr = h2_recv_exact(self.tls, 9)
+            length = int.from_bytes(hdr[0:3], "big")
+            ftype = hdr[3]
+            flags = hdr[4]
+            stream_id = int.from_bytes(hdr[5:9], "big") & 0x7FFFFFFF
+            payload = h2_recv_exact(self.tls, length) if length else b""
+            if ftype == 4:  # SETTINGS
+                if not (flags & 0x01):
+                    self.tls.sendall(h2_frame(4, 0x01, 0, b""))
+            elif ftype == 6:  # PING
+                if not (flags & 0x01):
+                    self.tls.sendall(h2_frame(6, 0x01, 0, payload))
+            elif ftype == 8:  # WINDOW_UPDATE
+                pass
+            elif ftype == 7:  # GOAWAY
+                raise RuntimeError("h2_goaway")
+            elif ftype == 3 and stream_id == sid:  # RST_STREAM
+                raise RuntimeError("h2_rst_stream")
+            elif ftype == 1 and stream_id == sid:  # HEADERS
+                frag = payload
+                pad = 0
+                if flags & 0x08:  # PADDED
+                    pad = frag[0]
+                    frag = frag[1:]
+                if flags & 0x20:  # PRIORITY
+                    frag = frag[5:]
+                if pad:
+                    frag = frag[:-pad]
+                hbuf.extend(frag)
+                if flags & 0x04:  # END_HEADERS
+                    got_end_headers = True
+                    status = hpack_extract_status(bytes(hbuf))
+                if flags & 0x01:  # END_STREAM
+                    got_end_stream = True
+            elif ftype == 9 and stream_id == sid:  # CONTINUATION
+                hbuf.extend(payload)
+                if flags & 0x04:
+                    got_end_headers = True
+                    status = hpack_extract_status(bytes(hbuf))
+            elif ftype == 0 and stream_id == sid:  # DATA
+                frag = payload
+                if flags & 0x08:
+                    pad = frag[0]
+                    frag = frag[1:-pad] if pad else frag[1:]
+                body.extend(frag)
+                if flags & 0x01:
+                    got_end_stream = True
+        if not got_end_headers:
+            return False, "h2_missing_headers", b""
+        if status != "200":
+            code = status if (status and len(status) == 3 and status.isdigit()) else "non_numeric"
+            return False, f"h2_bad_status:code={code}:blen={len(body)}", bytes(body)
+        return True, "ok", bytes(body)
+
+    def close(self):
+        try:
+            self.tls.close()
+        except Exception:
+            pass
+
+def open_h1_keepalive(host, trust):
+    ctx = make_tls_ctx(trust, "http/1.1")
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    tls = ctx.wrap_socket(raw, server_hostname=host)
+    tls.settimeout(5)
+    return tls
+
+def h1_keepalive_get(tls, host):
+    tls.sendall(f"GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n".encode())
+    raw = read_h1_response(tls)
+    return classify_h1_bytes(raw, ALLOWED_BODIES)
+
+def persist_current_atomic(current_path, new_id, prev_id):
+    parent = os.path.dirname(current_path)
+    tmp_path = os.path.join(parent, "current.tmp")
+    content = f"{new_id}\n{prev_id}\n".encode("ascii")
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | o_nofollow, 0o600)
+    try:
+        view = memoryview(content)
+        written = 0
+        while written < len(content):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise RuntimeError("current_short_write")
+            written += n
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, current_path)
+    dfd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    st = os.lstat(current_path)
+    if (st.st_mode & 0o777) != 0o600:
+        raise RuntimeError("current_mode_not_600")
+    if open(current_path, "rb").read() != content:
+        raise RuntimeError("current_content_mismatch")
+
+if mode == "rotate":
+    errors = []
+    err_lock = threading.Lock()
+    lock = threading.Lock()
+    counts = {
+        "h1_pre_gen1": 0, "h1_post_gen2": 0,
+        "h2_pre_gen1": 0, "h2_post_gen2": 0,
+        "manual_pre": 0, "manual_post": 0,
+    }
+    phase = {"triggered": False}
+    ready_h1 = threading.Event()
+    ready_h2 = threading.Event()
+    ready_manual = threading.Event()
+    h1_saw_gen2 = threading.Event()
+    h2_saw_gen2 = threading.Event()
+    h1_post_done = threading.Event()
+    h2_post_done = threading.Event()
+    manual_post_done = threading.Event()
+    stop = threading.Event()
+
+    def record_err(msg):
+        with err_lock:
+            if len(errors) < 10:
+                errors.append(msg)
+
+    # Hold established gen1 H1, gen1 H2, and manual H1 connections open across publication.
+    held_h1 = None
+    held_h2 = None
+    held_manual = None
+    try:
+        held_h1 = open_h1_keepalive(h1, cafile)
+        held_h1_sha = hashlib.sha256(held_h1.getpeercert(binary_form=True)).digest()
+        if held_h1.version() != "TLSv1.3":
+            print("errors=1 first=held_h1_pre_bad_ver")
+            sys.exit(1)
+        if held_h1.selected_alpn_protocol() != "http/1.1":
+            print(f"errors=1 first=held_h1_pre_bad_alpn:{held_h1.selected_alpn_protocol()}")
+            sys.exit(1)
+        if held_h1_sha != gen1_sha:
+            print("errors=1 first=held_h1_pre_bad_cert")
+            sys.exit(1)
+        ok1, b1 = h1_keepalive_get(held_h1, h1)
+        if not ok1 or b1 != "acme-a4-ok":
+            print(f"errors=1 first=held_h1_pre_{b1}")
+            sys.exit(1)
+
+        held_h2 = MiniH2Client(h2, cafile, port)
+        if held_h2.version != "TLSv1.3":
+            print("errors=1 first=held_h2_pre_bad_ver")
+            sys.exit(1)
+        if held_h2.alpn != "h2":
+            print(f"errors=1 first=held_h2_pre_bad_alpn:{held_h2.alpn}")
+            sys.exit(1)
+        if held_h2.peer_sha != gen1_sha:
+            print("errors=1 first=held_h2_pre_bad_cert")
+            sys.exit(1)
+        ok2, st2, body2 = held_h2.request_get("/healthz")
+        if not ok2 or body2 != b"acme-a4-ok":
+            print(f"errors=1 first=held_h2_pre_{st2}_blen={len(body2)}")
+            sys.exit(1)
+
+        held_manual = open_h1_keepalive(manual_host, manual_ca)
+        held_manual_sha = hashlib.sha256(held_manual.getpeercert(binary_form=True)).digest()
+        if held_manual.version() != "TLSv1.3":
+            print("errors=1 first=held_manual_pre_bad_ver")
+            sys.exit(1)
+        if held_manual.selected_alpn_protocol() != "http/1.1":
+            print(f"errors=1 first=held_manual_pre_bad_alpn:{held_manual.selected_alpn_protocol()}")
+            sys.exit(1)
+        if held_manual_sha != manual_sha:
+            print("errors=1 first=held_manual_pre_bad_cert")
+            sys.exit(1)
+        okm, bm = h1_keepalive_get(held_manual, manual_host)
+        if not okm or bm != "acme-a4-ok":
+            print(f"errors=1 first=held_manual_pre_{bm}")
+            sys.exit(1)
+    except Exception as e:
+        if held_h1 is not None:
+            try: held_h1.close()
+            except Exception: pass
+        if held_h2 is not None:
+            held_h2.close()
+        if held_manual is not None:
+            try: held_manual.close()
+            except Exception: pass
+        print(f"errors=1 first=held_setup_err:{type(e).__name__}")
+        sys.exit(1)
+
+    def worker_h1(host, trust, is_manual):
+        try:
+            ctx = make_tls_ctx(trust, "http/1.1")
+            allowed_shas = {manual_sha} if is_manual else {gen1_sha, gen2_sha}
+            while not stop.is_set():
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+                        with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                            tls.settimeout(3)
+                            if tls.version() != "TLSv1.3":
+                                record_err("h1_bad_tls_ver")
+                                continue
+                            if tls.selected_alpn_protocol() != "http/1.1":
+                                record_err("h1_bad_alpn")
+                                continue
+                            psha = hashlib.sha256(tls.getpeercert(binary_form=True)).digest()
+                            if psha not in allowed_shas:
+                                record_err("manual_wrong_cert" if is_manual else "h1_wrong_cert")
+                                continue
+                            if not is_manual and not phase["triggered"] and psha != gen1_sha:
+                                record_err("h1_early_unexpected_cert")
+                                continue
+                            tls.sendall(f"GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                            ok_r, info = classify_h1_bytes(read_h1_response(tls), ALLOWED_BODIES)
+                            if not ok_r:
+                                record_err(f"{'manual' if is_manual else 'h1'}_{info}")
+                                continue
+                            with lock:
+                                if is_manual:
+                                    if not phase["triggered"]:
+                                        counts["manual_pre"] += 1
+                                        if counts["manual_pre"] >= 2:
+                                            ready_manual.set()
+                                    elif info == "acme-a4-reloaded":
+                                        counts["manual_post"] += 1
+                                        if counts["manual_post"] >= 2:
+                                            manual_post_done.set()
+                                else:
+                                    if not phase["triggered"] and psha == gen1_sha:
+                                        counts["h1_pre_gen1"] += 1
+                                        if counts["h1_pre_gen1"] >= 2:
+                                            ready_h1.set()
+                                    elif phase["triggered"] and psha == gen2_sha and info == "acme-a4-reloaded":
+                                        h1_saw_gen2.set()
+                                        counts["h1_post_gen2"] += 1
+                                        if counts["h1_post_gen2"] >= 2:
+                                            h1_post_done.set()
+                except Exception as e:
+                    record_err(f"{'manual' if is_manual else 'h1'}_err:{type(e).__name__}")
+                time.sleep(0.015)
+        except BaseException as e:
+            record_err(f"{'manual' if is_manual else 'h1'}_fatal:{type(e).__name__}")
+
+    def worker_h2():
+        try:
+            allowed_shas = {gen1_sha, gen2_sha}
+            while not stop.is_set():
+                client = None
+                try:
+                    client = MiniH2Client(h2, cafile, port)
+                    if client.version != "TLSv1.3":
+                        record_err("h2_bad_tls_ver")
+                        continue
+                    if client.alpn != "h2":
+                        record_err("h2_bad_alpn")
+                        continue
+                    if client.peer_sha not in allowed_shas:
+                        record_err("h2_wrong_cert")
+                        continue
+                    if not phase["triggered"] and client.peer_sha != gen1_sha:
+                        record_err("h2_early_unexpected_cert")
+                        continue
+                    ok_r, st, body = client.request_get("/healthz")
+                    if not ok_r:
+                        record_err(st)
+                        continue
+                    if body not in ALLOWED_BODIES:
+                        record_err(f"h2_bad_body:blen={len(body)}")
+                        continue
+                    btxt = body.decode("ascii")
+                    with lock:
+                        if not phase["triggered"] and client.peer_sha == gen1_sha:
+                            counts["h2_pre_gen1"] += 1
+                            if counts["h2_pre_gen1"] >= 2:
+                                ready_h2.set()
+                        elif phase["triggered"] and client.peer_sha == gen2_sha and btxt == "acme-a4-reloaded":
+                            h2_saw_gen2.set()
+                            counts["h2_post_gen2"] += 1
+                            if counts["h2_post_gen2"] >= 2:
+                                h2_post_done.set()
+                except Exception as e:
+                    record_err(f"h2_err:{type(e).__name__}")
+                finally:
+                    if client is not None:
+                        client.close()
+                time.sleep(0.02)
+        except BaseException as e:
+            record_err(f"h2_fatal:{type(e).__name__}")
+
+    threads = [
+        threading.Thread(target=worker_h1, args=(h1, cafile, False)),
+        threading.Thread(target=worker_h1, args=(manual_host, manual_ca, True)),
+        threading.Thread(target=worker_h2),
+    ]
+    for t in threads:
+        t.start()
+
+    try:
+        if not (ready_h1.wait(5) and ready_h2.wait(5) and ready_manual.wait(5)):
+            record_err("pre_rotation_ready_barrier_timeout")
+        else:
+            # Persist-before-publish: durably commit current pointing to gen2 (previous=gen1)
+            # BEFORE signaling live activation.
+            persist_current_atomic(current_file, gen2_id, gen1_id)
+            with open(conf_path, "w") as cf:
+                cf.write(f'pid {pid_file_path};\nlocation = /healthz {{\n    return 200 "acme-a4-reloaded";\n}}\n')
+            phase["triggered"] = True
+            os.kill(pid, signal.SIGHUP)
+            if not (h1_saw_gen2.wait(10) and h2_saw_gen2.wait(10)):
+                record_err("gen2_transition_barrier_timeout")
+            if not (h1_post_done.wait(10) and h2_post_done.wait(10) and manual_post_done.wait(10)):
+                record_err("post_rotation_barrier_timeout")
+
+            # While new handshakes are serving gen2, verify the ALREADY-ESTABLISHED
+            # gen1 H1, gen1 H2, and manual H1 connections remain uninterrupted!
+            # H1 leases config per request while H2 pins its config lease per
+            # session, so either valid body is accepted on the held connection
+            # (whereas new gen2 connections above MUST return "acme-a4-reloaded").
+            ok1_post, b1_post = h1_keepalive_get(held_h1, h1)
+            if not ok1_post or b1_post not in ("acme-a4-ok", "acme-a4-reloaded"):
+                record_err(f"held_h1_post_{b1_post}")
+            if hashlib.sha256(held_h1.getpeercert(binary_form=True)).digest() != gen1_sha:
+                record_err("held_h1_cert_changed")
+
+            ok2_post, st2_post, body2_post = held_h2.request_get("/healthz")
+            if not ok2_post or body2_post not in ALLOWED_BODIES:
+                record_err(f"held_h2_post_{st2_post}_blen={len(body2_post)}")
+            if held_h2.peer_sha != gen1_sha:
+                record_err("held_h2_cert_changed")
+
+            okm_post, bm_post = h1_keepalive_get(held_manual, manual_host)
+            if not okm_post or bm_post not in ("acme-a4-ok", "acme-a4-reloaded"):
+                record_err(f"held_manual_post_{bm_post}")
+    except BaseException as e:
+        record_err(f"coordinator_err:{type(e).__name__}")
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=5)
+            if t.is_alive():
+                record_err("worker_thread_join_timeout")
+        try:
+            held_h1.close()
+        except Exception:
+            pass
+        held_h2.close()
+        try:
+            held_manual.close()
+        except Exception:
+            pass
+
+    print(
+        f"errors={len(errors)} "
+        f"h1_pre={counts['h1_pre_gen1']} h1_post={counts['h1_post_gen2']} "
+        f"h2_pre={counts['h2_pre_gen1']} h2_post={counts['h2_post_gen2']} "
+        f"manual_pre={counts['manual_pre']} manual_post={counts['manual_post']} "
+        f"first={errors[0] if errors else 'none'}"
+    )
+    sys.exit(0 if not errors else 1)
+
+elif mode == "hold_rejected_reload":
+    # Hold established gen2 H1 & H2 connections across a rejected SIGHUP reload.
+    # Requires log_path, pre_signal_byte_offset, and expected_reason (with
+    # optional timeout_s) so we wait with a monotonic deadline for the NEW
+    # rejection event WHILE keeping both connections open, before probing
+    # held and fresh connections.
+    if len(extra_args) < 3:
+        print("errors=1 first=missing_rejection_wait_args")
+        sys.exit(2)
+    rej_log_path = extra_args[0]
+    try:
+        rej_pre_offset = int(extra_args[1])
+    except ValueError:
+        print("errors=1 first=invalid_log_offset")
+        sys.exit(2)
+    rej_expected = extra_args[2]
+    try:
+        rej_timeout_s = float(extra_args[3]) if len(extra_args) >= 4 else 5.0
+    except ValueError:
+        print("errors=1 first=invalid_rejection_timeout")
+        sys.exit(2)
+    if not rej_log_path or rej_pre_offset < 0 or not rej_expected or rej_timeout_s <= 0:
+        print("errors=1 first=invalid_rejection_wait_args")
+        sys.exit(2)
+    rej_expected_b = rej_expected.encode("utf-8")
+
+    def wait_for_rejection_event():
+        deadline = time.monotonic() + rej_timeout_s
+        while True:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False, "gateway_exited_during_reload"
+            try:
+                st = os.stat(rej_log_path)
+                if st.st_size < rej_pre_offset:
+                    return False, "log_truncated"
+                if st.st_size > rej_pre_offset:
+                    with open(rej_log_path, "rb") as lf:
+                        lf.seek(rej_pre_offset)
+                        delta = lf.read()
+                    if rej_expected_b in delta:
+                        return True, "ok"
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False, "log_read_error"
+            if time.monotonic() >= deadline:
+                return False, "rejection_event_timeout"
+            time.sleep(0.05)
+
+    errors = []
+    held_h1 = None
+    held_h2 = None
+    rejected_seen = False
+    try:
+        held_h1 = open_h1_keepalive(h1, cafile)
+        if held_h1.version() != "TLSv1.3":
+            errors.append("held_h1_pre_bad_ver")
+        if held_h1.selected_alpn_protocol() != "http/1.1":
+            errors.append("held_h1_pre_bad_alpn")
+        if hashlib.sha256(held_h1.getpeercert(binary_form=True)).digest() != gen2_sha:
+            errors.append("held_h1_pre_not_gen2")
+        held_h2 = MiniH2Client(h2, cafile, port)
+        if held_h2.version != "TLSv1.3":
+            errors.append("held_h2_pre_bad_ver")
+        if held_h2.alpn != "h2":
+            errors.append("held_h2_pre_bad_alpn")
+        if held_h2.peer_sha != gen2_sha:
+            errors.append("held_h2_pre_not_gen2")
+        ok1, b1 = h1_keepalive_get(held_h1, h1)
+        ok2, st2, body2 = held_h2.request_get("/healthz")
+        if not ok1 or b1 != "acme-a4-reloaded":
+            errors.append(f"held_h1_pre_{b1}")
+        if not ok2 or body2 != b"acme-a4-reloaded":
+            errors.append(f"held_h2_pre_{st2}")
+        if not errors:
+            os.kill(pid, signal.SIGHUP)
+            rej_ok, rej_info = wait_for_rejection_event()
+            if not rej_ok:
+                errors.append(rej_info)
+            else:
+                rejected_seen = True
+                # Both connections remained open throughout the entire wait for
+                # the rejection event; verify they still serve gen2 uninterrupted.
+                ok1p, b1p = h1_keepalive_get(held_h1, h1)
+                ok2p, st2p, body2p = held_h2.request_get("/healthz")
+                if not ok1p or b1p != "acme-a4-reloaded":
+                    errors.append(f"held_h1_post_{b1p}")
+                if hashlib.sha256(held_h1.getpeercert(binary_form=True)).digest() != gen2_sha:
+                    errors.append("held_h1_cert_changed")
+                if not ok2p or body2p != b"acme-a4-reloaded":
+                    errors.append(f"held_h2_post_{st2p}")
+                if held_h2.peer_sha != gen2_sha:
+                    errors.append("held_h2_cert_changed")
+                held_h1.close(); held_h1 = None
+                held_h2.close(); held_h2 = None
+                # Verify new H1 & H2 handshakes still serve gen2.
+                new_h1 = open_h1_keepalive(h1, cafile)
+                try:
+                    if new_h1.version() != "TLSv1.3":
+                        errors.append("new_h1_post_bad_ver")
+                    if new_h1.selected_alpn_protocol() != "http/1.1":
+                        errors.append("new_h1_post_bad_alpn")
+                    if hashlib.sha256(new_h1.getpeercert(binary_form=True)).digest() != gen2_sha:
+                        errors.append("new_h1_post_not_gen2")
+                    okn1, bn1 = h1_keepalive_get(new_h1, h1)
+                    if not okn1 or bn1 != "acme-a4-reloaded":
+                        errors.append(f"new_h1_post_{bn1}")
+                finally:
+                    new_h1.close()
+                new_h2 = MiniH2Client(h2, cafile, port)
+                try:
+                    if new_h2.version != "TLSv1.3":
+                        errors.append("new_h2_post_bad_ver")
+                    if new_h2.alpn != "h2":
+                        errors.append("new_h2_post_bad_alpn")
+                    if new_h2.peer_sha != gen2_sha:
+                        errors.append("new_h2_post_not_gen2")
+                    okn2, stn2, bodyn2 = new_h2.request_get("/healthz")
+                    if not okn2 or bodyn2 != b"acme-a4-reloaded":
+                        errors.append(f"new_h2_post_{stn2}")
+                finally:
+                    new_h2.close()
+    except Exception as e:
+        errors.append(f"hold_err:{type(e).__name__}")
+    finally:
+        if held_h1 is not None:
+            try: held_h1.close()
+            except Exception: pass
+        if held_h2 is not None:
+            held_h2.close()
+    print(f"errors={len(errors)} rejected_seen={1 if rejected_seen else 0} first={errors[0] if errors else 'none'}")
+    sys.exit(0 if not errors else 1)
+else:
+    print("errors=1 first=unknown_mode")
+    sys.exit(2)
+PY
+}
+
+run_a4() {
+  for bin in docker openssl curl python3 git; do
+    if ! command -v "$bin" >/dev/null 2>&1; then
+      skip_mode "a4: prerequisites" "required tool '$bin' not found on PATH"
+      return
+    fi
+  done
+  if ! docker info >/dev/null 2>&1; then
+    skip_mode "a4: prerequisites" "docker daemon not reachable (docker info failed)"
+    return
+  fi
+
+  local work
+  work="$(mktemp -d)"
+  chmod 700 "$work"
+  a3_work="$work"
+  a3_pebble_name="tardi-acme-pebble-a4-$$"
+  local pebble_name="$a3_pebble_name"
+
+  if ! ensure_tardi_bin "a4" "$work"; then
+    return
+  fi
+
+  local h1=tardigrade-acme-a4-one.test
+  local h2=tardigrade-acme-a4-two.test
+  local manual_host=tardigrade-acme-a4-manual.test
+  local unmanaged=tardigrade-acme-a4-unmanaged.test
+
+  # Ephemeral manual ECDSA P-256 identity for coexistence and valid control.
+  local manual_key="$work/manual.key" manual_cert="$work/manual.crt" manual_fp="" manual_key_sample=""
+  if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$manual_key" -out "$manual_cert" -days 7 \
+    -subj "/CN=${manual_host}" -addext "subjectAltName=DNS:${manual_host}" \
+    >"$work/manual-gen.log" 2>&1; then
+    bad "a4: prerequisites" "failed to generate ephemeral manual P-256 SNI certificate"
+    return
+  fi
+  chmod 600 "$manual_key"
+  manual_fp="$(cert_fingerprint_sha256 "$manual_cert" 2>/dev/null || echo "")"
+  manual_key_sample="$(private_key_secret_sample "$manual_key" 2>/dev/null || echo "")"
+  if [ -z "$manual_fp" ] || [ -z "$manual_key_sample" ]; then
+    bad "a4: prerequisites" "could not derive manual certificate fingerprint or key sample"
+    return
+  fi
+
+  # Separate valid P-256 identity specifically matching h1 for the overlap test
+  # so overlap validation cannot be masked by a hostname mismatch.
+  local overlap_key="$work/overlap-h1.key" overlap_cert="$work/overlap-h1.crt" overlap_key_sample=""
+  if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$overlap_key" -out "$overlap_cert" -days 7 \
+    -subj "/CN=${h1}" -addext "subjectAltName=DNS:${h1}" \
+    >"$work/overlap-gen.log" 2>&1; then
+    bad "a4: prerequisites" "failed to generate ephemeral overlap h1 P-256 SNI certificate"
+    return
+  fi
+  chmod 600 "$overlap_key"
+  overlap_key_sample="$(private_key_secret_sample "$overlap_key" 2>/dev/null || echo "")"
+  if [ -z "$overlap_key_sample" ]; then
+    bad "a4: prerequisites" "could not derive overlap h1 private key sample"
+    return
+  fi
+
+  local http01_bind_host="127.0.0.1"
+  local kernel
+  kernel="$(uname -s)"
+  if [ "$kernel" = "Linux" ]; then
+    http01_bind_host="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>"$work/docker-net.log")"
+    if [ -z "$http01_bind_host" ]; then
+      bad "a4: prerequisites" "could not determine the Docker bridge network's gateway IP; $(log_summary docker_net "$work/docker-net.log")"
+      return
+    fi
+  fi
+  local -a pebble_add_host_args
+  if [ "$kernel" = "Linux" ]; then
+    pebble_add_host_args=(--add-host "${h1}:${http01_bind_host}" --add-host "${h2}:${http01_bind_host}")
+  else
+    pebble_add_host_args=(--add-host "${h1}:host-gateway" --add-host "${h2}:host-gateway")
+  fi
+
+  # Extract Pebble's test config/root and launch as an independent container.
+  local extract_cid
+  a3_extract_name="tardi-acme-extract-a4-$$"
+  extract_cid="$(docker create --name "$a3_extract_name" "$pebble_image" 2>"$work/pebble-pull.log")"
+  if [ -z "$extract_cid" ]; then
+    bad "a4: pebble image" "docker create failed; $(log_summary pebble_pull "$work/pebble-pull.log")"
+    return
+  fi
+  docker cp "$extract_cid:/test" "$work/pebble-root" >/dev/null 2>&1
+  docker rm -f "$a3_extract_name" >/dev/null 2>&1
+  a3_extract_name=""
+  if [ ! -f "$work/pebble-root/config/pebble-config.json" ]; then
+    bad "a4: pebble image" "could not extract test/config/pebble-config.json from $pebble_image"
+    return
+  fi
+
+  local http01_port http01_tardi_port pebble_dir_port pebble_mgmt_port main_port quic_port
+  http01_port="$(free_port)"
+  http01_tardi_port="$(free_port)"
+  pebble_dir_port="$(free_port)"
+  pebble_mgmt_port="$(free_port)"
+  main_port="$(free_port)"
+  quic_port="$(free_udp_port)"
+
+  python3 - "$work/pebble-root/config/pebble-config.json" "$http01_port" <<'PY'
+import json, sys
+path, port = sys.argv[1], int(sys.argv[2])
+with open(path) as f:
+    cfg = json.load(f)
+cfg["pebble"]["httpPort"] = port
+with open(path, "w") as f:
+    json.dump(cfg, f)
+PY
+
+  local tap_log="$work/http01-tap.log" tap_gen2_log="$work/http01-tap-gen2.log"
+  local tap_ready="$work/http01-tap-ready" tap_release="$work/http01-tap-release"
+  local tap_timeout="$work/http01-tap-timeout"
+  local tap_reject_mode="$work/http01-tap-reject-mode" tap_reject_log="$work/http01-tap-reject.log"
+  local tap_reject_ready="$work/http01-tap-reject-ready" tap_reject_release="$work/http01-tap-reject-release"
+  local tap_reject_timeout="$work/http01-tap-reject-timeout"
+  local tap_backend_port_file="$work/http01-tap-backend-port"
+  local tap_hold_timeout_s="${ACME_TAP_HOLD_TIMEOUT_S:-10}"
+  : >"$tap_log"
+  : >"$tap_gen2_log"
+  : >"$tap_reject_log"
+  start_http01_tap \
+    "$http01_bind_host" "$http01_port" "$http01_tardi_port" \
+    "$tap_log" "$h1" "$tap_ready" "$tap_release" "$tap_timeout" \
+    "$tap_reject_mode" "$tap_reject_log" "$tap_reject_ready" "$tap_reject_release" "$tap_reject_timeout" \
+    "$tap_hold_timeout_s" "$work/tap.out" "$work/tap.err" \
+    "$tap_backend_port_file" "$tap_gen2_log"
+
+  local tap_wait_i=0 tap_up=0
+  while [ "$tap_wait_i" -lt 40 ]; do
+    if python3 -c "import socket; socket.create_connection(('${http01_bind_host}', ${http01_port}), timeout=0.2).close()" 2>/dev/null; then
+      tap_up=1
+      break
+    fi
+    kill -0 "$a3_tap_pid" 2>/dev/null || break
+    tap_wait_i=$((tap_wait_i + 1)); sleep 0.25
+  done
+  if [ "$tap_up" -ne 1 ]; then
+    bad "a4: prerequisites" "HTTP-01 logging tap never started listening on ${http01_bind_host}:${http01_port}; $(log_summary tap_err "$work/tap.err")"
+    return
+  fi
+
+  if ! docker run -d --name "$pebble_name" \
+    -p "127.0.0.1:${pebble_dir_port}:14000" \
+    -p "127.0.0.1:${pebble_mgmt_port}:15000" \
+    "${pebble_add_host_args[@]}" \
+    -v "$work/pebble-root:/test:ro" \
+    -e PEBBLE_VA_NOSLEEP=1 \
+    "$pebble_image" -config /test/config/pebble-config.json \
+    >"$work/pebble-run.log" 2>&1; then
+    bad "a4: pebble startup" "docker run failed; $(log_summary pebble_run "$work/pebble-run.log")"
+    return
+  fi
+
+  local minica="$work/pebble-root/certs/pebble.minica.pem"
+  local i=0 pebble_ready=0
+  while [ "$i" -lt 60 ]; do
+    if curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_dir_port}/dir" >"$work/pebble-dir.json" 2>/dev/null \
+      && grep -q '"newOrder"' "$work/pebble-dir.json"; then
+      pebble_ready=1
+      break
+    fi
+    docker inspect -f '{{.State.Running}}' "$pebble_name" 2>/dev/null | grep -q true || break
+    i=$((i + 1)); sleep 0.25
+  done
+  if [ "$pebble_ready" -ne 1 ]; then
+    docker logs "$pebble_name" >"$work/pebble-startup.log" 2>&1 || true
+    bad "a4: independent CA process became ready" "Pebble never served a valid ACME directory; $(log_summary pebble_startup "$work/pebble-startup.log")"
+    return
+  fi
+  ok "a4: independent Pebble CA process is up and serving a real ACME directory over TLS"
+
+  curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_mgmt_port}/roots/0" -o "$work/pebble-issuing-root.pem" 2>/dev/null
+  if ! openssl x509 -in "$work/pebble-issuing-root.pem" -noout 2>/dev/null; then
+    bad "a4: fetched the independent CA's issuing root" "GET /roots/0 did not return a parseable certificate"
+    return
+  fi
+
+  cat >"$work/a4.conf" <<CONF
+pid $work/a4.pid;
+location = /healthz {
+    return 200 "acme-a4-ok";
+}
+CONF
+
+  local h3_curl="" h3_enabled_env="false" h3_failed=0
+  if h3_curl="$(find_h3_curl 2>/dev/null)"; then
+    h3_enabled_env="true"
+    h3_evidence_status="enabled_pending"
+    h3_evidence_detail="curl_http3"
+  elif [ "${ACME_REQUIRE_H3:-0}" = "1" ]; then
+    h3_evidence_status="missing_required"
+    h3_evidence_detail="ACME_REQUIRE_H3=1 but no HTTP/3-capable curl binary found"
+    bad "a4: HTTP/3 capability" "$h3_evidence_detail"
+    return
+  else
+    h3_evidence_status="unavailable_no_h3_curl"
+    h3_evidence_detail="no HTTP/3-capable curl binary on PATH; relying on sni_provider/native_tls_connection generation-lease unit tests"
+    echo "INFO a4: h3_evidence=${h3_evidence_status} (${h3_evidence_detail})"
+  fi
+
+  local -a all_a4_logs=()
+
+  # --- 1. Manual SNI overlap rejection (valid h1 cert + reason + control) --
+  local overlap_state="$work/state-overlap"
+  mkdir -p "$overlap_state" && chmod 700 "$overlap_state"
+  with_timeout 10 env \
+    TARDIGRADE_CONFIG_PATH="$work/a4.conf" \
+    TARDIGRADE_LISTEN_HOST=127.0.0.1 TARDIGRADE_LISTEN_PORT="$main_port" \
+    TARDIGRADE_WORKER_THREADS=1 \
+    TARDIGRADE_ERROR_LOG_PATH="$work/tardi-overlap.log" \
+    TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+    TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$overlap_state" \
+    TARDIGRADE_TLS_ACME_DOMAINS="${h1},${h2}" \
+    TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+    TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+    TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
+    TARDIGRADE_TLS_SNI_CERTS="${h1}:${overlap_cert}:${overlap_key}" \
+    "$tardi" >"$work/tardi-overlap.out" 2>&1
+  local overlap_rc=$?
+  cat "$work/tardi-overlap.out" >"$work/tardi-overlap.combined"
+  if [ -f "$work/tardi-overlap.log" ]; then
+    cat "$work/tardi-overlap.log" >>"$work/tardi-overlap.combined"
+    all_a4_logs+=("$work/tardi-overlap.log")
+  fi
+  all_a4_logs+=("$work/tardi-overlap.out")
+  check_config_rejected \
+    "a4: explicit overlap between manual SNI cert (valid h1 identity) and managed ACME domain fails config validation with reason code" \
+    "$overlap_rc" "$work/tardi-overlap.combined" \
+    "both as a manual TARDIGRADE_TLS_SNI_CERTS hostname and an ACME-managed" 2 \
+    "overlap private key=$overlap_key_sample"
+
+  start_tardi_a4() {
+    local tag="$1" target_state_dir="$2" redirect_flag="$3" sni_value="$4"
+    TARDIGRADE_CONFIG_PATH="$work/a4.conf" \
+    TARDIGRADE_LISTEN_HOST=127.0.0.1 TARDIGRADE_LISTEN_PORT="$main_port" \
+    TARDIGRADE_QUIC_PORT="$quic_port" \
+    TARDIGRADE_HTTP3_ENABLED="$h3_enabled_env" \
+    TARDIGRADE_WORKER_THREADS=4 \
+    TARDIGRADE_ERROR_LOG_PATH="$work/tardi-${tag}.log" \
+    TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+    TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$target_state_dir" \
+    TARDIGRADE_TLS_ACME_DOMAINS="${h1},${h2}" \
+    TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+    TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+    TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
+    TARDIGRADE_TLS_HTTPS_REDIRECT="$redirect_flag" \
+    TARDIGRADE_TLS_SNI_CERTS="$sni_value" \
+    TARDIGRADE_METRICS_PATH="/status/metrics" \
+    TARDIGRADE_RATE_LIMIT_RPS=500 \
+    TARDIGRADE_RATE_LIMIT_BURST=500 \
+    "$tardi" >"$work/tardi-${tag}.out" 2>&1 &
+    a3_tardi_pid=$!
+  }
+
+  stop_tardi_a4() {
+    if [ -n "$a3_tardi_pid" ]; then
+      kill "$a3_tardi_pid" 2>/dev/null || true
+      wait "$a3_tardi_pid" 2>/dev/null || true
+      a3_tardi_pid=""
+    fi
+  }
+
+  stop_issuer_a4() {
+    if [ -n "$a4_issuer_pid" ]; then
+      kill "$a4_issuer_pid" 2>/dev/null || true
+      wait "$a4_issuer_pid" 2>/dev/null || true
+      a4_issuer_pid=""
+    fi
+  }
+
+  chain_for_a4() {
+    local sni="$1" prefix="$2" s_rc=0
+    with_timeout 8 openssl s_client -tls1_3 -connect "127.0.0.1:${main_port}" -servername "$sni" \
+      -alpn http/1.1 -showcerts </dev/null >"$work/${prefix}.raw" 2>"$work/${prefix}.err" || s_rc=$?
+    [ "$s_rc" -eq 0 ] || return "$s_rc"
+    python3 - "$work/${prefix}.raw" "$work/${prefix}" <<'PY'
+import re, sys
+data = open(sys.argv[1]).read()
+blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", data, re.S)
+for i, b in enumerate(blocks):
+    open(f"{sys.argv[2]}-{i}.pem", "w").write(b + "\n")
+print(len(blocks))
+PY
+  }
+
+  wait_served_a4() {
+    local host="$1" cafile="$2" expected="$3" deadline_s="$4"
+    local started body_file="$work/served-$host.out" body=""
+    started="$(date +%s)"
+    while true; do
+      if curl -s --fail --cacert "$cafile" --resolve "${host}:${main_port}:127.0.0.1" \
+        --max-time 3 "https://${host}:${main_port}/healthz" -o "$body_file" 2>/dev/null; then
+        body="$(cat "$body_file" 2>/dev/null || true)"
+        rm -f "$body_file"
+        [ "$body" = "$expected" ] && return 0
+      fi
+      rm -f "$body_file"
+      kill -0 "$a3_tardi_pid" 2>/dev/null || return 1
+      [ $(( $(date +%s) - started )) -ge "$deadline_s" ] && return 1
+      sleep 0.4
+    done
+  }
+
+  # Valid control differing only in TARDIGRADE_TLS_SNI_CERTS hostname (manual_host vs h1).
+  local state_dir="$work/state"
+  mkdir -p "$state_dir" && chmod 700 "$state_dir"
+  local sni_manual="${manual_host}:${manual_cert}:${manual_key}"
+  start_tardi_a4 "gen1" "$state_dir" "true" "$sni_manual"
+  all_a4_logs+=("$work/tardi-gen1.log" "$work/tardi-gen1.out")
+
+  # --- 2. Pre-issuance empty-managed-provider bootstrap (held at tap) -----
+  local tap_wait_i2=0 tap_ready_seen=0
+  while [ "$tap_wait_i2" -lt 160 ]; do
+    [ -s "$tap_ready" ] && { tap_ready_seen=1; break; }
+    kill -0 "$a3_tardi_pid" 2>/dev/null || break
+    tap_wait_i2=$((tap_wait_i2 + 1)); sleep 0.25
+  done
+  if [ "$tap_ready_seen" -ne 1 ]; then
+    docker logs "$pebble_name" >"$work/pebble.log" 2>&1 || true
+    bad "a4: pre-issuance bootstrap" "Pebble never attempted HTTP-01 validation within 40s; $(log_summary tardi_gen1 "$work/tardi-gen1.log") $(log_summary pebble "$work/pebble.log")"
+    return
+  fi
+  ok "a4: valid non-overlapping manual SNI control starts cleanly alongside managed ACME config"
+
+  local real_host="" real_path="" real_token="" correct_resp="" correct_ka_ok=0
+  IFS=$'\t' read -r real_host real_path <"$tap_ready"
+  real_token="${real_path##*/}"
+
+  check_plaintext_rejected \
+    "a4: main listener rejects plaintext HTTP on the TLS port before first issuance" \
+    "$main_port" "$h1"
+
+  check_no_cert_presented \
+    "a4: managed hostname without an activated certificate fails TLS closed (no fallback cert)" \
+    "$main_port" "$h1" "$work/pre-h1.out" "$work/pre-h1.err"
+
+  check_no_cert_presented \
+    "a4: unmanaged hostname fails TLS closed before issuance" \
+    "$main_port" "$unmanaged" "$work/pre-unmanaged.out" "$work/pre-unmanaged.err"
+
+  if chain_for_a4 "$manual_host" "pre-manual" >/dev/null 2>&1 && [ -f "$work/pre-manual-0.pem" ]; then
+    check_cert_fingerprint_matches \
+      "a4: unrelated manual SNI host serves its manual certificate while ACME issuance is still pending" \
+      "$work/pre-manual-0.pem" "$manual_fp"
+  else
+    bad "a4: unrelated manual SNI host serves its manual certificate while ACME issuance is still pending" \
+      "could not fetch manual host certificate before issuance"
+  fi
+
+  correct_resp="$(curl -s --max-time 1 -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${real_path}" 2>/dev/null)"
+  if check_key_auth_response \
+    "a4: HTTP-01 challenge request is exempt from redirect and serves live key authorization during bootstrap" \
+    "$h1" "$real_token" "$correct_resp"; then
+    correct_ka_ok=1
+  fi
+
+  local pre_redir_code=""
+  pre_redir_code="$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}/healthz" 2>/dev/null)"
+  check_http_status \
+    "a4: non-challenge HTTP request for unpublished managed host returns 404 rather than redirecting to a closed door" \
+    "$pre_redir_code" "404" "pre-issuance managed host"
+
+  if ! check_tap_hold_gate \
+    "a4: pre-issuance probes completed within the bounded tap hold before release" \
+    "$tap_timeout" "$http01_tardi_port" "$h1" "$real_path" "$correct_resp" "$work/final-probe.body"; then
+    return
+  fi
+  : >"$tap_release"
+
+  # --- 3. Post-issuance live TLS 1.3 identity (gen1: H1, H2, H3) ----------
+  if ! wait_served_a4 "$h1" "$work/pebble-issuing-root.pem" "acme-a4-ok" 90; then
+    docker logs "$pebble_name" >"$work/pebble.log" 2>&1 || true
+    bad "a4: managed certificate issued and activated through shipping gateway" \
+      "gateway never served a CA-verified cert for $h1; $(log_summary tardi_gen1 "$work/tardi-gen1.log") $(log_summary pebble "$work/pebble.log")"
+    return
+  fi
+  if ! wait_served_a4 "$h2" "$work/pebble-issuing-root.pem" "acme-a4-ok" 20; then
+    bad "a4: second managed SAN served through shipping gateway" "gateway never served a CA-verified cert for $h2"
+    return
+  fi
+  ok "a4: independent Pebble CA issued and shipping gateway activated the multi-SAN identity"
+
+  local current_file="" group_dir="" gen1_id="" gen1_chain="" fp_gen1=""
+  current_file="$(find "$state_dir/groups" -maxdepth 2 -name current 2>/dev/null | head -n 1)"
+  group_dir="$(dirname "$current_file")"
+  gen1_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
+  gen1_chain="$group_dir/generations/$gen1_id/chain.pem"
+  fp_gen1="$(cert_fingerprint_sha256 "$gen1_chain" 2>/dev/null || echo "")"
+
+  verify_sni_chain_and_identity \
+    "a4: gen1 primary managed SNI serves exact committed chain, fingerprint, root trust, and exact SAN set" \
+    "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$fp_gen1" "$gen1_chain" "$work/chain-gen1-h1" "$h1" "$h2"
+  verify_sni_chain_and_identity \
+    "a4: gen1 secondary managed SNI serves exact committed chain, fingerprint, root trust, and exact SAN set" \
+    "$main_port" "$h2" "$work/pebble-issuing-root.pem" "$fp_gen1" "$gen1_chain" "$work/chain-gen1-h2" "$h1" "$h2"
+
+  verify_leaf_and_account_keys \
+    "a4: activated certificate public key matches committed leaf key and differs from account key" \
+    "$work/chain-gen1-h1-0.pem" "$current_file" "$state_dir/account.key"
+
+  check_state_dir_permissions \
+    "a4: durable state directory and committed generation files enforce strict types/permissions with no stray temps" \
+    "$state_dir" "$current_file"
+
+  check_tls13_alpn_healthz \
+    "a4: independent TLS 1.3 client negotiates HTTP/1.1 for primary managed SNI" \
+    "$main_port" "$h1" "http/1.1" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$work/h1-alpn1"
+  check_tls13_alpn_healthz \
+    "a4: independent TLS 1.3 client negotiates HTTP/2 for primary managed SNI" \
+    "$main_port" "$h1" "h2" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$work/h1-alpn2"
+  check_tls13_alpn_healthz \
+    "a4: independent TLS 1.3 client negotiates HTTP/1.1 for secondary managed SNI" \
+    "$main_port" "$h2" "http/1.1" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$work/h2-alpn1"
+  check_tls13_alpn_healthz \
+    "a4: independent TLS 1.3 client negotiates HTTP/2 for secondary managed SNI" \
+    "$main_port" "$h2" "h2" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$work/h2-alpn2"
+
+  if [ -n "$h3_curl" ]; then
+    check_h3_identity_healthz \
+      "a4: live HTTP/3 client verifies gen1 identity for primary managed SNI" \
+      "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$fp_gen1" "$work/h3-gen1-h1" || h3_failed=1
+    check_h3_identity_healthz \
+      "a4: live HTTP/3 client verifies gen1 identity for secondary managed SNI" \
+      "$h3_curl" "$quic_port" "$h2" "$work/pebble-issuing-root.pem" "acme-a4-ok" "$fp_gen1" "$work/h3-gen1-h2" || h3_failed=1
+  fi
+
+  if chain_for_a4 "$manual_host" "post-manual" >/dev/null 2>&1 && [ -f "$work/post-manual-0.pem" ]; then
+    check_cert_fingerprint_matches \
+      "a4: unrelated manual SNI host continues serving its manual certificate after ACME activation" \
+      "$work/post-manual-0.pem" "$manual_fp"
+  else
+    bad "a4: unrelated manual SNI host continues serving its manual certificate after ACME activation" \
+      "could not fetch manual host certificate post-issuance"
+  fi
+
+  check_no_cert_presented \
+    "a4: unmanaged SNI host still fails TLS closed after managed and manual identities are active" \
+    "$main_port" "$unmanaged" "$work/post-unmanaged.out" "$work/post-unmanaged.err"
+
+  check_plaintext_rejected \
+    "a4: main listener continues rejecting plaintext HTTP on the TLS port after activation" \
+    "$main_port" "$h1"
+
+  # Collect gen1 key samples and ALL gen1 tap tokens/derived key authorizations before any corruption.
+  local gen1_acct_sample="" gen1_leaf_sample=""
+  gen1_acct_sample="$(private_key_secret_sample "$state_dir/account.key" 2>/dev/null || echo "")"
+  gen1_leaf_sample="$(private_key_secret_sample "$group_dir/generations/$gen1_id/leaf.key" 2>/dev/null || echo "")"
+
+  local -a a4_secrets=(
+    "manual private key=$manual_key_sample"
+    "overlap private key=$overlap_key_sample"
+    "gen1 account key=$gen1_acct_sample"
+    "gen1 leaf key=$gen1_leaf_sample"
+  )
+  local gen1_pairs=""
+  if gen1_pairs="$(extract_tap_tokens_and_auths "gen1" "$tap_log" "$state_dir/account.key" "$h1" "$h2")"; then
+    while IFS= read -r kv; do
+      [ -n "$kv" ] && a4_secrets+=("$kv")
+    done <<<"$gen1_pairs"
+    ok "a4: captured distinct gen1 HTTP-01 tokens and derived key authorizations for both managed names"
+  else
+    bad "a4: captured distinct gen1 HTTP-01 tokens and derived key authorizations for both managed names" \
+      "missing or duplicate gen1 challenge token for one or both managed names"
+  fi
+  if [ "$correct_ka_ok" -eq 1 ]; then
+    a4_secrets+=("gen1 probed key authorization=$correct_resp")
+  fi
+
+  # Capture stage 1 /status/metrics (gen1 live).
+  local metrics_code=""
+  metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
+    --max-time 5 -o "$work/metrics-gen1.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+  check_http_status "a4: /status/metrics reachable at gen1 stage" "$metrics_code" "200" "gen1 metrics"
+  [ -f "$work/metrics-gen1.txt" ] && all_a4_logs+=("$work/metrics-gen1.txt")
+
+  # --- 4. Redirect coexistence & negative routing matrix ------------------
+  probe_redirect() {
+    local host_hdr="$1" path="$2" method="${3:-GET}"
+    local hdrs code loc
+    hdrs="$(curl -s -X "$method" -D - -o /dev/null --max-time 3 -H "Host: ${host_hdr}" "http://127.0.0.1:${http01_tardi_port}${path}" 2>/dev/null)"
+    code="$(printf '%s\n' "$hdrs" | awk 'NR==1{print $2}')"
+    loc="$(printf '%s\n' "$hdrs" | awk 'tolower($1)=="location:"{sub(/\r$/,""); sub(/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[ \t]*/,""); print; exit}')"
+    printf '%s\t%s' "$code" "$loc"
+  }
+
+  local h2_path=""
+  h2_path="$(awk -F'\t' -v h="$h2" '{split($1,a,":"); if (a[1]==h && $2 ~ /^\/\.well-known\/acme-challenge\//) {print $2; exit}}' "$tap_log")"
+
+  local r_code="" r_loc=""
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h1" "$real_path")"
+  check_http_status "a4: published h1 challenge path stays exempt from redirect and leaves no residue (404)" "$r_code" "404" "h1 live token"
+
+  if [ -n "$h2_path" ]; then
+    IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h2" "$h2_path")"
+    check_http_status "a4: published h2 challenge path stays exempt from redirect and leaves no residue (404)" "$r_code" "404" "h2 live token"
+  fi
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h1" "/.well-known/acme-challenge/not-a-published-token")"
+  check_http_status "a4: unpublished challenge token on managed host is not redirected (404)" "$r_code" "404" "unpublished token"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h1" "/healthz?foo=bar&baz=1")"
+  check_https_redirect \
+    "a4: published managed host redirects GET with path and query using 308 to configured HTTPS port" \
+    "$r_code" "$r_loc" "https://${h1}:${main_port}/healthz?foo=bar&baz=1"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "${h1}:80" "/healthz")"
+  check_https_redirect \
+    "a4: Host header with port is rewritten to configured HTTPS port in 308 Location" \
+    "$r_code" "$r_loc" "https://${h1}:${main_port}/healthz"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h2" "/healthz")"
+  check_https_redirect \
+    "a4: secondary managed SAN redirects with 308 to its canonical HTTPS host and port" \
+    "$r_code" "$r_loc" "https://${h2}:${main_port}/healthz"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h1" "/healthz" "HEAD")"
+  check_https_redirect \
+    "a4: HEAD request for published managed host redirects with 308" \
+    "$r_code" "$r_loc" "https://${h1}:${main_port}/healthz"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h1" "/healthz" "POST")"
+  check_http_status "a4: non-GET/HEAD method on HTTP-01 listener is not redirected (404)" "$r_code" "404" "POST /healthz"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$unmanaged" "/healthz")"
+  check_http_status "a4: wrong/unmanaged Host on non-challenge path is not redirected (404)" "$r_code" "404" "unmanaged host"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$unmanaged" "$real_path")"
+  check_http_status "a4: wrong/unmanaged Host on challenge path fails closed with 421" "$r_code" "421" "unmanaged challenge"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$manual_host" "/healthz")"
+  check_http_status "a4: manual SNI host on HTTP-01 listener is not redirected (404)" "$r_code" "404" "manual host"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "default.invalid" "/healthz")"
+  check_http_status "a4: default/unknown Host on HTTP-01 listener is not redirected (404)" "$r_code" "404" "default vhost"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h1" "/status/metrics")"
+  check_https_redirect \
+    "a4: security/metrics route on HTTP-01 listener is redirected to HTTPS instead of served plaintext" \
+    "$r_code" "$r_loc" "https://${h1}:${main_port}/status/metrics"
+
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$unmanaged" "/status/metrics")"
+  check_http_status "a4: security/metrics route for unmanaged Host on HTTP-01 listener returns 404" "$r_code" "404" "unmanaged metrics"
+
+  # --- 5. Obtain gen2 from Pebble WITHOUT stopping main gateway, then
+  #        perform live atomic rotation (gen1 -> gen2) across held H1/H2! ---
+  local issuer_state="$work/state-gen2-issuer" issuer_main_port="" issuer_http01_port=""
+  mkdir -p "$issuer_state" && chmod 700 "$issuer_state"
+  issuer_main_port="$(free_port)"
+  issuer_http01_port="$(free_port)"
+  printf '%s\n' "$issuer_http01_port" >"$tap_backend_port_file"
+
+  TARDIGRADE_CONFIG_PATH="$work/a4.conf" \
+  TARDIGRADE_LISTEN_HOST=127.0.0.1 TARDIGRADE_LISTEN_PORT="$issuer_main_port" \
+  TARDIGRADE_WORKER_THREADS=1 \
+  TARDIGRADE_ERROR_LOG_PATH="$work/tardi-gen2-issuer.log" \
+  TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+  TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+  TARDIGRADE_TLS_ACME_STATE_DIR="$issuer_state" \
+  TARDIGRADE_TLS_ACME_DOMAINS="${h1},${h2}" \
+  TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+  TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+  TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${issuer_http01_port}" \
+  "$tardi" >"$work/tardi-gen2-issuer.out" 2>&1 &
+  a4_issuer_pid=$!
+  all_a4_logs+=("$work/tardi-gen2-issuer.log" "$work/tardi-gen2-issuer.out")
+
+  local g2_wait=0 issuer_cur="" gen2_id="" fp_gen2=""
+  while [ "$g2_wait" -lt 160 ]; do
+    issuer_cur="$(find "$issuer_state/groups" -maxdepth 2 -name current 2>/dev/null | head -n 1)"
+    if [ -n "$issuer_cur" ] && [ -f "$issuer_cur" ]; then
+      gen2_id="$(read_current_generation_id "$issuer_cur" 2>/dev/null || echo "")"
+      if [ -n "$gen2_id" ] && [ "$gen2_id" != "$gen1_id" ]; then
+        local issuer_chain=""
+        issuer_chain="$(dirname "$issuer_cur")/generations/$gen2_id/chain.pem"
+        fp_gen2="$(cert_fingerprint_sha256 "$issuer_chain" 2>/dev/null || echo "")"
+        [ -n "$fp_gen2" ] && break
+      fi
+    fi
+    kill -0 "$a4_issuer_pid" 2>/dev/null || break
+    g2_wait=$((g2_wait + 1)); sleep 0.25
+  done
+  stop_issuer_a4
+  rm -f "$tap_backend_port_file"
+
+  if [ -z "$issuer_cur" ] || [ -z "$gen2_id" ] || [ -z "$fp_gen2" ]; then
+    bad "a4: second independent Pebble issuance produces a distinct certificate generation (gen2 != gen1)" \
+      "gen2 issuer did not commit a distinct generation while main gateway kept running"
+    return
+  fi
+  check_cert_fingerprint_differs \
+    "a4: second independent Pebble issuance produces a distinct certificate generation (gen2 != gen1)" \
+    "$fp_gen1" "$fp_gen2"
+
+  local issuer_group_dir=""
+  issuer_group_dir="$(dirname "$issuer_cur")"
+
+  # Collect gen2 key samples and ALL gen2 tap tokens/key authorizations before any staging/corruption.
+  local gen2_acct_sample="" gen2_leaf_sample=""
+  gen2_acct_sample="$(private_key_secret_sample "$issuer_state/account.key" 2>/dev/null || echo "")"
+  gen2_leaf_sample="$(private_key_secret_sample "$issuer_group_dir/generations/$gen2_id/leaf.key" 2>/dev/null || echo "")"
+  a4_secrets+=("gen2 account key=$gen2_acct_sample" "gen2 leaf key=$gen2_leaf_sample")
+  local gen2_pairs=""
+  if gen2_pairs="$(extract_tap_tokens_and_auths "gen2" "$tap_gen2_log" "$issuer_state/account.key" "$h1" "$h2")"; then
+    while IFS= read -r kv; do
+      [ -n "$kv" ] && a4_secrets+=("$kv")
+    done <<<"$gen2_pairs"
+    ok "a4: captured distinct gen2 HTTP-01 tokens and derived key authorizations for both managed names"
+  else
+    bad "a4: captured distinct gen2 HTTP-01 tokens and derived key authorizations for both managed names" \
+      "missing or duplicate gen2 challenge token for one or both managed names"
+  fi
+
+  # Verify gen2's exact SAN set before staging it for live rotation.
+  check_cert_exact_sans \
+    "a4: gen2 certificate SAN extension exactly covers both managed names" \
+    "$issuer_group_dir/generations/$gen2_id/chain.pem" "$h1" "$h2"
+
+  # Durably stage gen2 generation directory alongside gen1 in main gateway's
+  # state dir (fsyncs each file after 0600 chmod, fsyncs temp gen dir, renames
+  # atomically, and fsyncs generations/ parent). `current` STILL points to gen1;
+  # main gateway is STILL running and serving gen1!
+  # NOTE: This is harness-staged gen2 triggering the production live-reload
+  # seam (SIGHUP -> reloadAcmeManagedCredentials -> loadManagedBundleSet ->
+  # prepareReloadFromBundles -> commitPreparedReload); production
+  # issuance-to-persist-to-commit ordering is separately covered by
+  # src/acme/activate_tests.zig.
+  local gen2_chain="$group_dir/generations/$gen2_id/chain.pem"
+  local stage_verdict="" stage_rc=0
+  stage_verdict="$(stage_generation_durable "$issuer_group_dir/generations/$gen2_id" "$group_dir/generations/$gen2_id")" || stage_rc=$?
+  if [ "$stage_rc" -ne 0 ] || [ "$stage_verdict" != "ok" ]; then
+    bad "a4: live rotation staging" "durable gen2 staging failed (${stage_verdict:-rc=$stage_rc})"
+    return
+  fi
+  ok "a4: gen2 generation durably staged (0600/0700 files, directory, and parent fsynced) before committing current"
+
+  # Confirm main gateway never stopped and is still serving gen1 right before live rotation.
+  if ! kill -0 "$a3_tardi_pid" 2>/dev/null; then
+    bad "a4: main gateway remains alive continuously from gen1 issuance through live gen2 rotation" \
+      "main gateway PID exited unexpectedly before rotation"
+    return
+  fi
+  ok "a4: main gateway remains alive continuously from gen1 issuance through live gen2 rotation"
+
+  # Execute live atomic rotation via the existing SIGHUP -> reloadAcmeManagedCredentials
+  # -> loadManagedBundleSet -> prepareReloadFromBundles -> commitPreparedReload seam!
+  # Persists current=<gen2>\n<gen1>\n (fsync + 0600 + replace + dir fsync) BEFORE SIGHUP,
+  # holds established gen1 H1/H2/manual sockets across publication, runs concurrent TLS 1.3
+  # H1/H2/manual handshakes with strict ALPN/status/body/DER-SHA256 verification and
+  # Event barriers, observes gen2 while held gen1 connections still succeed, and joins all threads.
+  local rot_result="" rot_rc=0
+  rot_result="$(run_a4_live_rotation_python \
+    "$main_port" "$h1" "$h2" "$manual_host" \
+    "$work/pebble-issuing-root.pem" "$manual_cert" \
+    "$a3_tardi_pid" "$gen1_chain" "$gen2_chain" \
+    "$work/a4.conf" "$work/a4.pid" "$current_file" "$gen2_id" "$gen1_id" \
+    "rotate")" || rot_rc=$?
+  if [ "$rot_rc" -eq 0 ] && printf '%s' "$rot_result" | grep -q '^errors=0 '; then
+    ok "a4: live atomic rotation (gen1 -> gen2) succeeds across concurrent and held TLS 1.3 H1/H2/manual connections with persist-before-publish"
+  else
+    bad "a4: live atomic rotation (gen1 -> gen2) succeeds across concurrent and held TLS 1.3 H1/H2/manual connections with persist-before-publish" "$rot_result"
+  fi
+
+  # Verify both SNIs now serve the exact committed gen2 chain/fingerprint/SANs.
+  verify_sni_chain_and_identity \
+    "a4: post-rotation primary managed SNI serves exact committed gen2 chain, fingerprint, root trust, and exact SAN set" \
+    "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$fp_gen2" "$gen2_chain" "$work/chain-gen2-rot-h1" "$h1" "$h2"
+  verify_sni_chain_and_identity \
+    "a4: post-rotation secondary managed SNI serves exact committed gen2 chain, fingerprint, root trust, and exact SAN set" \
+    "$main_port" "$h2" "$work/pebble-issuing-root.pem" "$fp_gen2" "$gen2_chain" "$work/chain-gen2-rot-h2" "$h1" "$h2"
+
+  check_state_dir_permissions \
+    "a4: durable state directory retains strict types/permissions after live rotation to gen2" \
+    "$state_dir" "$current_file"
+
+  if [ -n "$h3_curl" ]; then
+    check_h3_identity_healthz \
+      "a4: live HTTP/3 client verifies rotated gen2 identity for primary managed SNI" \
+      "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a4-reloaded" "$fp_gen2" "$work/h3-gen2-h1" || h3_failed=1
+    check_h3_identity_healthz \
+      "a4: live HTTP/3 client verifies rotated gen2 identity for secondary managed SNI" \
+      "$h3_curl" "$quic_port" "$h2" "$work/pebble-issuing-root.pem" "acme-a4-reloaded" "$fp_gen2" "$work/h3-gen2-h2" || h3_failed=1
+    check_h3_identity_healthz \
+      "a4: live HTTP/3 client verifies manual SNI identity unchanged across rotation" \
+      "$h3_curl" "$quic_port" "$manual_host" "$manual_cert" "acme-a4-reloaded" "$manual_fp" "$work/h3-gen2-manual" || h3_failed=1
+    if [ "$h3_failed" -eq 0 ]; then
+      h3_evidence_status="verified"
+      h3_evidence_detail="live HTTP/3 probes verified gen1, gen2, and manual SNI"
+    else
+      h3_evidence_status="failed"
+      h3_evidence_detail="one or more live HTTP/3 probes failed"
+    fi
+  fi
+
+  # Capture stage 2 /status/metrics (post live rotation to gen2).
+  metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
+    --max-time 5 -o "$work/metrics-gen2.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+  check_http_status "a4: /status/metrics reachable at post-rotation gen2 stage" "$metrics_code" "200" "gen2 metrics"
+  [ -f "$work/metrics-gen2.txt" ] && all_a4_logs+=("$work/metrics-gen2.txt")
+
+  # Fault injection A (live): invalid config SIGHUP retains held gen2 H1/H2 connections and new handshakes.
+  local pre_badcfg_bytes=0
+  [ -f "$work/tardi-gen1.log" ] && pre_badcfg_bytes="$(wc -c <"$work/tardi-gen1.log" | tr -d '[:space:]')"
+  printf 'this_is_not_a_valid_directive {{{{\n' >"$work/a4.conf"
+  local badcfg_res="" badcfg_rc=0
+  badcfg_res="$(run_a4_live_rotation_python \
+    "$main_port" "$h1" "$h2" "$manual_host" \
+    "$work/pebble-issuing-root.pem" "$manual_cert" \
+    "$a3_tardi_pid" "$gen1_chain" "$gen2_chain" \
+    "$work/a4.conf" "$work/a4.pid" "$current_file" "$gen2_id" "$gen1_id" \
+    "hold_rejected_reload" \
+    "$work/tardi-gen1.log" "$pre_badcfg_bytes" "config reload failed during load" "5")" || badcfg_rc=$?
+  if [ "$badcfg_rc" -eq 0 ] && printf '%s' "$badcfg_res" | grep -q '^errors=0 rejected_seen=1 ' && kill -0 "$a3_tardi_pid" 2>/dev/null; then
+    ok "a4: rejected invalid-config SIGHUP retains held gen2 H1/H2 connections and serves gen2 to new handshakes"
+  else
+    bad "a4: rejected invalid-config SIGHUP retains held gen2 H1/H2 connections and serves gen2 to new handshakes" "${badcfg_res}"
+  fi
+
+  # Fault injection B (live): insecure 0666 current file during SIGHUP retains held gen2 H1/H2 connections and new handshakes.
+  local pre_badmode_bytes=0
+  [ -f "$work/tardi-gen1.log" ] && pre_badmode_bytes="$(wc -c <"$work/tardi-gen1.log" | tr -d '[:space:]')"
+  cat >"$work/a4.conf" <<CONF
+pid $work/a4.pid;
+location = /healthz {
+    return 200 "acme-a4-reloaded";
+}
+CONF
+  chmod 666 "$current_file"
+  local badmode_res="" badmode_rc=0
+  badmode_res="$(run_a4_live_rotation_python \
+    "$main_port" "$h1" "$h2" "$manual_host" \
+    "$work/pebble-issuing-root.pem" "$manual_cert" \
+    "$a3_tardi_pid" "$gen1_chain" "$gen2_chain" \
+    "$work/a4.conf" "$work/a4.pid" "$current_file" "$gen2_id" "$gen1_id" \
+    "hold_rejected_reload" \
+    "$work/tardi-gen1.log" "$pre_badmode_bytes" "InsecurePermissions" "5")" || badmode_rc=$?
+  chmod 600 "$current_file"
+  if [ "$badmode_rc" -eq 0 ] && printf '%s' "$badmode_res" | grep -q '^errors=0 rejected_seen=1 ' && kill -0 "$a3_tardi_pid" 2>/dev/null; then
+    ok "a4: rejected insecure-mode (0666) current SIGHUP logs InsecurePermissions and retains held gen2 H1/H2 connections and new handshakes"
+  else
+    bad "a4: rejected insecure-mode (0666) current SIGHUP logs InsecurePermissions and retains held gen2 H1/H2 connections and new handshakes" "${badmode_res}"
+  fi
+
+  cat >"$work/a4.conf" <<CONF
+pid $work/a4.pid;
+location = /healthz {
+    return 200 "acme-a4-ok";
+}
+CONF
+  stop_tardi_a4
+
+  # --- 6. Stop Pebble: all remaining recovery checks are strictly offline -
+  if ! docker stop --time 5 "$pebble_name" >/dev/null 2>"$work/pebble-stop.err"; then
+    bad "a4: offline recovery prerequisite" "could not stop Pebble container; $(log_summary pebble_stop "$work/pebble-stop.err")"
+    return
+  fi
+  if [ "$(docker inspect -f '{{.State.Running}}' "$pebble_name" 2>/dev/null)" != false ]; then
+    bad "a4: offline recovery prerequisite" "Pebble container is not confirmed stopped"
+    return
+  fi
+
+  # 6a. Offline restart with redirect disabled serves gen2 on both SNIs & returns 404 on HTTP.
+  start_tardi_a4 "offline-noredir" "$state_dir" "false" "$sni_manual"
+  all_a4_logs+=("$work/tardi-offline-noredir.log" "$work/tardi-offline-noredir.out")
+  if wait_served_a4 "$h1" "$work/pebble-issuing-root.pem" "acme-a4-ok" 15 \
+    && wait_served_a4 "$h2" "$work/pebble-issuing-root.pem" "acme-a4-ok" 10; then
+    verify_sni_chain_and_identity \
+      "a4: offline restart with CA stopped recovers and serves committed gen2 for primary SNI" \
+      "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$fp_gen2" "$gen2_chain" "$work/chain-offline-gen2-h1" "$h1" "$h2"
+    verify_sni_chain_and_identity \
+      "a4: offline restart with CA stopped recovers and serves committed gen2 for secondary SNI" \
+      "$main_port" "$h2" "$work/pebble-issuing-root.pem" "$fp_gen2" "$gen2_chain" "$work/chain-offline-gen2-h2" "$h1" "$h2"
+    if chain_for_a4 "$manual_host" "chain-offline-manual" >/dev/null 2>&1; then
+      check_cert_fingerprint_matches \
+        "a4: offline restart continues serving the unrelated manual SNI certificate" \
+        "$work/chain-offline-manual-0.pem" "$manual_fp"
+    else
+      bad "a4: offline restart continues serving the unrelated manual SNI certificate" "could not fetch manual cert offline"
+    fi
+    metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
+      --max-time 5 -o "$work/metrics-offline.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+    check_http_status "a4: /status/metrics reachable at offline-restart stage" "$metrics_code" "200" "offline metrics"
+    [ -f "$work/metrics-offline.txt" ] && all_a4_logs+=("$work/metrics-offline.txt")
+  else
+    bad "a4: offline restart with CA stopped recovers and serves committed gen2 for primary SNI" \
+      "gateway did not serve managed hostnames offline"
+  fi
+  IFS=$'\t' read -r r_code r_loc <<<"$(probe_redirect "$h1" "/healthz")"
+  check_http_status \
+    "a4: with https_redirect=false, non-challenge HTTP requests for a published managed host return 404 (no redirect)" \
+    "$r_code" "404" "redirect disabled"
+  stop_tardi_a4
+
+  # 6b. Insecure permissions on `current` fail startup closed with exact reason.
+  local badperm_state="$work/state-badperm"
+  cp -Rp "$state_dir" "$badperm_state"
+  chmod 666 "$badperm_state/groups/$(basename "$group_dir")/current"
+  with_timeout 10 env \
+    TARDIGRADE_CONFIG_PATH="$work/a4.conf" \
+    TARDIGRADE_LISTEN_HOST=127.0.0.1 TARDIGRADE_LISTEN_PORT="$main_port" \
+    TARDIGRADE_WORKER_THREADS=1 \
+    TARDIGRADE_ERROR_LOG_PATH="$work/tardi-badperm.log" \
+    TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+    TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$badperm_state" \
+    TARDIGRADE_TLS_ACME_DOMAINS="${h1},${h2}" \
+    TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+    TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+    TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
+    "$tardi" >"$work/tardi-badperm.out" 2>&1
+  local badperm_rc=$?
+  cat "$work/tardi-badperm.out" >"$work/tardi-badperm.combined"
+  if [ -f "$work/tardi-badperm.log" ]; then
+    cat "$work/tardi-badperm.log" >>"$work/tardi-badperm.combined"
+    all_a4_logs+=("$work/tardi-badperm.log")
+  fi
+  all_a4_logs+=("$work/tardi-badperm.out")
+  check_config_rejected \
+    "a4: insecure permissions (0666) on committed current pointer fail startup closed with InsecurePermissions" \
+    "$badperm_rc" "$work/tardi-badperm.combined" \
+    "InsecurePermissions" 1 \
+    "${a4_secrets[@]}"
+
+  # 6c. Corrupt gen2's leaf.key with current=<gen2>\n<gen1>\n: offline restart
+  # falls back to valid previous Pebble generation (gen1) on both SNIs and
+  # quarantines gen2 to *.corrupt-*.
+  printf 'corrupt-not-a-valid-key\n' >"$group_dir/generations/$gen2_id/leaf.key"
+  chmod 600 "$group_dir/generations/$gen2_id/leaf.key"
+
+  start_tardi_a4 "fallback" "$state_dir" "false" ""
+  all_a4_logs+=("$work/tardi-fallback.log" "$work/tardi-fallback.out")
+  if wait_served_a4 "$h1" "$work/pebble-issuing-root.pem" "acme-a4-ok" 15 \
+    && wait_served_a4 "$h2" "$work/pebble-issuing-root.pem" "acme-a4-ok" 10; then
+    verify_sni_chain_and_identity \
+      "a4: offline restart with corrupt gen2 falls back to valid previous Pebble gen1 for primary SNI" \
+      "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$fp_gen1" "$gen1_chain" "$work/chain-fallback-gen1-h1" "$h1" "$h2"
+    verify_sni_chain_and_identity \
+      "a4: offline restart with corrupt gen2 falls back to valid previous Pebble gen1 for secondary SNI" \
+      "$main_port" "$h2" "$work/pebble-issuing-root.pem" "$fp_gen1" "$gen1_chain" "$work/chain-fallback-gen1-h2" "$h1" "$h2"
+    local corrupt_marked=""
+    corrupt_marked="$(find "$group_dir/generations" -maxdepth 1 -name "${gen2_id}.corrupt-*" 2>/dev/null | head -n 1)"
+    if [ -n "$corrupt_marked" ]; then
+      ok "a4: corrupt current generation directory is quarantined (*.corrupt-*) rather than deleted"
+    else
+      bad "a4: corrupt current generation directory is quarantined (*.corrupt-*) rather than deleted" \
+        "no ${gen2_id}.corrupt-* directory found"
+    fi
+    metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
+      --max-time 5 -o "$work/metrics-fallback.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+    check_http_status "a4: /status/metrics reachable at post-fallback stage" "$metrics_code" "200" "fallback metrics"
+    [ -f "$work/metrics-fallback.txt" ] && all_a4_logs+=("$work/metrics-fallback.txt")
+  else
+    bad "a4: offline restart with corrupt gen2 falls back to valid previous Pebble gen1 for primary SNI" \
+      "gateway did not fall back and serve gen1 offline"
+  fi
+  stop_tardi_a4
+
+  # 6d. Corrupt the final remaining generation (gen1): fails closed with explicit TLS rejection.
+  printf 'corrupt-last-key\n' >"$group_dir/generations/$gen1_id/leaf.key"
+  chmod 600 "$group_dir/generations/$gen1_id/leaf.key"
+  start_tardi_a4 "all-corrupt" "$state_dir" "false" ""
+  all_a4_logs+=("$work/tardi-all-corrupt.log" "$work/tardi-all-corrupt.out")
+  local ac_wait=0
+  while [ "$ac_wait" -lt 20 ]; do
+    if python3 -c "import socket; socket.create_connection(('127.0.0.1', ${main_port}), timeout=0.2).close()" 2>/dev/null; then
+      break
+    fi
+    kill -0 "$a3_tardi_pid" 2>/dev/null || break
+    ac_wait=$((ac_wait + 1)); sleep 0.2
+  done
+  check_no_cert_presented \
+    "a4: offline restart when all persisted generations are corrupt fails TLS closed (no self-signed fallback)" \
+    "$main_port" "$h1" "$work/corrupt-all.out" "$work/corrupt-all.err"
+  check_plaintext_rejected \
+    "a4: offline restart when all persisted generations are corrupt still rejects plaintext HTTP" \
+    "$main_port" "$h1"
+  local gen1_corrupt_marked=""
+  gen1_corrupt_marked="$(find "$group_dir/generations" -maxdepth 1 -name "${gen1_id}.corrupt-*" 2>/dev/null | head -n 1)"
+  if [ -n "$gen1_corrupt_marked" ]; then
+    ok "a4: last corrupt generation directory is also quarantined (*.corrupt-*)"
+  else
+    bad "a4: last corrupt generation directory is also quarantined (*.corrupt-*)" \
+      "no ${gen1_id}.corrupt-* directory found"
+  fi
+  stop_tardi_a4
+
+  # --- 7. Complete secret redaction across ALL lifetime outputs & metrics --
+  check_logs_for_secrets \
+    "a4: all gateway lifetime outputs and stage metrics leak no keys, tokens, key authorizations, or manual/overlap secrets" \
+    "${a4_secrets[@]}" \
+    -- "${all_a4_logs[@]}"
+}
+
 run_a5() { skip_mode "a5: successive live renewal, restart and fault evidence" "not yet implemented by this harness (#941 first increment is a3-only; see the PR body for the deferred scope)"; }
 run_a6() { skip_mode "a6: TLS-ALPN-01 interoperability" "not available: #938/#939/#940 (RFC 8737 challenge certs and ClientHello selector) have not landed yet"; }
+
+# Isolated subshell entrypoint for run_mode_subprocess so parent-shell
+# variables (mode, pass, fail, result_rows) stay untouched across submodes.
+run_mode_isolated() {
+  local submode="$1" started_at="$2"
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  reset_cleanup_globals
+  mode="$submode"
+  pass=0
+  fail=0
+  result_rows=()
+  "run_${submode}"
+  write_results "$started_at"
+}
+
+# Run one mode inside an isolated subprocess with its own EXIT/INT/TERM trap
+# so resources and globals from one mode can never leak into or lose cleanup
+# ownership to another mode (even on early return or crash).
+run_mode_subprocess() {
+  local submode="$1" started_at="$2" sub_rc=0
+  local sub_json="$results_dir/$submode-results.json"
+  local sub_junit="$results_dir/$submode-results.junit.xml"
+  local expected_sha=""
+  expected_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
+
+  # Remove any stale submode result files before launch so a subprocess that
+  # crashes before writing results can never cause stale passes to be ingested.
+  if [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
+    if ! rm -f -- "$sub_json" 2>/dev/null || [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
+      if [ "$submode" = "a4" ]; then
+        h3_evidence_status="failed"
+        h3_evidence_detail="a4 submode results could not be cleared before launch"
+      fi
+      bad "$submode: mode aggregation" "failed to remove stale submode results JSON before launch"
+      return 1
+    fi
+  fi
+  if [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
+    if ! rm -f -- "$sub_junit" 2>/dev/null || [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
+      if [ "$submode" = "a4" ]; then
+        h3_evidence_status="failed"
+        h3_evidence_detail="a4 submode results could not be cleared before launch"
+      fi
+      bad "$submode: mode aggregation" "failed to remove stale submode results JUnit before launch"
+      return 1
+    fi
+  fi
+
+  (run_mode_isolated "$submode" "$started_at") || sub_rc=$?
+
+  if [ -L "$sub_json" ] || [ ! -f "$sub_json" ] || [ ! -r "$sub_json" ]; then
+    if [ "$submode" = "a4" ]; then
+      h3_evidence_status="failed"
+      h3_evidence_detail="a4 submode results missing or invalid"
+    fi
+    bad "$submode: mode execution" "subprocess exited without fresh regular results JSON (rc=$sub_rc)"
+    return 1
+  fi
+
+  local h3_meta_tmp=""
+  h3_meta_tmp="$(mktemp)"
+  local row_lines="" parse_rc=0
+  row_lines="$(python3 - "$sub_json" "$submode" "$expected_sha" "$started_at" "$h3_meta_tmp" <<'PY'
+import json, sys
+path, want_mode, want_sha, want_started, h3_out_path = sys.argv[1:6]
+ALLOWED_H3_STATUSES = {
+    "not_applicable",
+    "enabled_pending",
+    "missing_required",
+    "unavailable_no_h3_curl",
+    "verified",
+    "failed",
+}
+try:
+    data = json.load(open(path, "r"))
+except Exception:
+    print("ERR:invalid_json", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    print("ERR:not_object", file=sys.stderr)
+    sys.exit(1)
+if data.get("mode") != want_mode:
+    print("ERR:mode_mismatch", file=sys.stderr)
+    sys.exit(1)
+if data.get("source_sha") != want_sha:
+    print("ERR:source_sha_mismatch", file=sys.stderr)
+    sys.exit(1)
+if data.get("started_at") != want_started:
+    print("ERR:started_at_mismatch", file=sys.stderr)
+    sys.exit(1)
+h3_present = "h3_evidence" in data
+if want_mode == "a4" and not h3_present:
+    print("ERR:missing_h3_evidence", file=sys.stderr)
+    sys.exit(1)
+if h3_present:
+    h3 = data.get("h3_evidence")
+    if not isinstance(h3, dict):
+        print("ERR:invalid_h3_evidence", file=sys.stderr)
+        sys.exit(1)
+    h3_status = h3.get("status")
+    h3_detail = h3.get("detail")
+    if not isinstance(h3_status, str) or h3_status not in ALLOWED_H3_STATUSES:
+        print("ERR:invalid_h3_status", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(h3_detail, str):
+        print("ERR:invalid_h3_detail", file=sys.stderr)
+        sys.exit(1)
+    if want_mode == "a4":
+        with open(h3_out_path, "w") as hf:
+            json.dump({"status": h3_status, "detail": h3_detail}, hf)
+cases = data.get("cases")
+if not isinstance(cases, list) or len(cases) == 0:
+    print("ERR:empty_or_invalid_cases", file=sys.stderr)
+    sys.exit(1)
+pass_count = 0
+fail_count = 0
+out_rows = []
+for c in cases:
+    if not isinstance(c, dict):
+        print("ERR:invalid_case_entry", file=sys.stderr)
+        sys.exit(1)
+    name = c.get("name")
+    status = c.get("status")
+    detail = c.get("detail", "")
+    if not isinstance(name, str) or not name.strip():
+        print("ERR:empty_case_name", file=sys.stderr)
+        sys.exit(1)
+    if status not in ("pass", "fail"):
+        print("ERR:invalid_case_status", file=sys.stderr)
+        sys.exit(1)
+    if status == "pass":
+        pass_count += 1
+    else:
+        fail_count += 1
+    safe_name = name.replace("\t", " ").replace("\n", " ")
+    safe_detail = str(detail).replace("\t", " ").replace("\n", " ")
+    out_rows.append(f"{safe_name}\t{status}\t{safe_detail}")
+want_pass = data.get("pass")
+want_fail = data.get("fail")
+if not isinstance(want_pass, int) or isinstance(want_pass, bool) or not isinstance(want_fail, int) or isinstance(want_fail, bool):
+    print("ERR:invalid_totals_type", file=sys.stderr)
+    sys.exit(1)
+if want_pass != pass_count or want_fail != fail_count:
+    print("ERR:totals_mismatch", file=sys.stderr)
+    sys.exit(1)
+want_outcome = "pass" if fail_count == 0 else "fail"
+if data.get("outcome") != want_outcome:
+    print("ERR:outcome_mismatch", file=sys.stderr)
+    sys.exit(1)
+for row in out_rows:
+    print(row)
+PY
+)" || parse_rc=$?
+  if [ "$parse_rc" -ne 0 ] || [ -z "$row_lines" ]; then
+    rm -f -- "$h3_meta_tmp"
+    if [ "$submode" = "a4" ]; then
+      h3_evidence_status="failed"
+      h3_evidence_detail="a4 submode results failed validation"
+    fi
+    bad "$submode: mode aggregation" "submode results JSON failed freshness/consistency validation"
+    return 1
+  fi
+  if [ "$submode" = "a4" ]; then
+    local parsed_h3_status="" parsed_h3_detail="" h3_read_rc=0
+    parsed_h3_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$h3_meta_tmp" 2>/dev/null)" || h3_read_rc=$?
+    if [ "$h3_read_rc" -eq 0 ]; then
+      parsed_h3_detail="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["detail"], end="")' "$h3_meta_tmp" 2>/dev/null)" || h3_read_rc=$?
+    fi
+    rm -f -- "$h3_meta_tmp"
+    if [ "$h3_read_rc" -ne 0 ] || [ -z "$parsed_h3_status" ]; then
+      h3_evidence_status="failed"
+      h3_evidence_detail="a4 h3_evidence could not be extracted"
+      bad "$submode: mode aggregation" "failed to read validated h3_evidence from a4 results JSON"
+      return 1
+    fi
+    h3_evidence_status="$parsed_h3_status"
+    h3_evidence_detail="$parsed_h3_detail"
+  else
+    rm -f -- "$h3_meta_tmp"
+  fi
+  while IFS=$'\t' read -r r_name r_status r_detail; do
+    if [ "$r_status" = "pass" ]; then
+      pass=$((pass + 1))
+    else
+      fail=$((fail + 1))
+    fi
+    result_rows+=("$r_name"$'\t'"$r_status"$'\t'"$r_detail")
+  done <<<"$row_lines"
+  if [ "$sub_rc" -ne 0 ]; then
+    bad "$submode: mode execution" "subprocess exited nonzero (rc=$sub_rc)"
+    return 1
+  fi
+}
+
+run_all_modes() {
+  local started_at="$1" submode
+  for submode in a3 a4 a5 a6; do
+    run_mode_subprocess "$submode" "$started_at" || true
+  done
+}
 
 if [ "${ACME_INTEROP_SOURCE_ONLY:-0}" != "1" ]; then
   started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1385,12 +4302,7 @@ if [ "${ACME_INTEROP_SOURCE_ONLY:-0}" != "1" ]; then
     a4) run_a4 ;;
     a5) run_a5 ;;
     a6) run_a6 ;;
-    all)
-      run_a3
-      run_a4
-      run_a5
-      run_a6
-      ;;
+    all) run_all_modes "$started_at" ;;
   esac
 
   echo "acme local-CA interop ($mode): $pass passed, $fail failed"

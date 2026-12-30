@@ -466,5 +466,794 @@ for secret in "$sentinel_tok" "$sentinel_h2_tok"; do
   fi
 done
 
+# 7. A4 helper regressions (no Docker/Pebble required).
+reset_counts
+check_http_status "http status ok" "308" "308" "ctx" >/dev/null && rc=0 || rc=$?
+assert_eq "http status ok rc" "$rc" "0"
+reset_counts
+out_http="$(check_http_status "http status bad" "BAD_${sentinel_tok}" "308" "ctx")" && rc=0 || rc=$?
+assert_eq "http status bad rc" "$rc" "1"
+tests_run=$((tests_run + 1))
+if printf '%s' "$out_http" | grep -Fq -- "$sentinel_tok"; then
+  echo "FAIL: check_http_status leaked token" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+
+# State-dir permission/type/traversal checks.
+perm_state="$tmp/perm-state"
+mkdir -p "$perm_state/groups/g1/generations/1-0011223344556677"
+chmod 700 "$perm_state" "$perm_state/groups" "$perm_state/groups/g1" \
+  "$perm_state/groups/g1/generations" "$perm_state/groups/g1/generations/1-0011223344556677"
+printf 'k\n' >"$perm_state/account.key"
+printf '{}\n' >"$perm_state/account.json"
+printf '1-0011223344556677\n\n' >"$perm_state/groups/g1/current"
+printf 'k\n' >"$perm_state/groups/g1/generations/1-0011223344556677/leaf.key"
+printf 'c\n' >"$perm_state/groups/g1/generations/1-0011223344556677/chain.pem"
+printf '{}\n' >"$perm_state/groups/g1/generations/1-0011223344556677/meta.json"
+chmod 600 "$perm_state/account.key" "$perm_state/account.json" "$perm_state/groups/g1/current" \
+  "$perm_state/groups/g1/generations/1-0011223344556677/leaf.key" \
+  "$perm_state/groups/g1/generations/1-0011223344556677/chain.pem" \
+  "$perm_state/groups/g1/generations/1-0011223344556677/meta.json"
+
+reset_counts
+check_state_dir_permissions "perms valid" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms valid rc" "$rc" "0"
+
+chmod 644 "$perm_state/groups/g1/current"
+reset_counts
+check_state_dir_permissions "perms loose current" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms loose current rc" "$rc" "1"
+chmod 600 "$perm_state/groups/g1/current"
+
+# Loose intermediate parent dirs must fail.
+for parent_dir in "$perm_state/groups" "$perm_state/groups/g1" "$perm_state/groups/g1/generations"; do
+  chmod 755 "$parent_dir"
+  reset_counts
+  check_state_dir_permissions "perms loose parent" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+  assert_eq "perms loose parent $(basename "$parent_dir") rc" "$rc" "1"
+  chmod 700 "$parent_dir"
+done
+
+# Stray *.tmp outside group_dir must fail (whole state tree scanned).
+: >"$perm_state/account.json.tmp"
+reset_counts
+check_state_dir_permissions "perms stray root tmp" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms stray root tmp rc" "$rc" "1"
+rm -f "$perm_state/account.json.tmp"
+
+: >"$perm_state/groups/g1/current.tmp"
+reset_counts
+check_state_dir_permissions "perms stray tmp" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms stray tmp rc" "$rc" "1"
+rm -f "$perm_state/groups/g1/current.tmp"
+
+# Wrong file type: directory where regular file expected.
+mv "$perm_state/account.json" "$perm_state/account.json.bak"
+mkdir -p "$perm_state/account.json" && chmod 600 "$perm_state/account.json"
+reset_counts
+check_state_dir_permissions "perms wrong type dir" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms wrong type dir rc" "$rc" "1"
+rmdir "$perm_state/account.json" && mv "$perm_state/account.json.bak" "$perm_state/account.json"
+
+# Wrong file type: FIFO where leaf.key expected.
+mv "$perm_state/groups/g1/generations/1-0011223344556677/leaf.key" "$tmp/leaf.key.bak"
+mkfifo -m 600 "$perm_state/groups/g1/generations/1-0011223344556677/leaf.key"
+reset_counts
+check_state_dir_permissions "perms wrong type fifo" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms wrong type fifo rc" "$rc" "1"
+rm -f "$perm_state/groups/g1/generations/1-0011223344556677/leaf.key"
+mv "$tmp/leaf.key.bak" "$perm_state/groups/g1/generations/1-0011223344556677/leaf.key"
+
+# Symlink file must fail.
+mv "$perm_state/groups/g1/generations/1-0011223344556677/chain.pem" "$tmp/chain.pem.bak"
+ln -s "$tmp/chain.pem.bak" "$perm_state/groups/g1/generations/1-0011223344556677/chain.pem"
+reset_counts
+check_state_dir_permissions "perms symlink file" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+assert_eq "perms symlink file rc" "$rc" "1"
+rm -f "$perm_state/groups/g1/generations/1-0011223344556677/chain.pem"
+mv "$tmp/chain.pem.bak" "$perm_state/groups/g1/generations/1-0011223344556677/chain.pem"
+
+# Traversal failure inside state_dir must fail closed (skipped as root).
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$perm_state/unreadable-dir"
+  chmod 000 "$perm_state/unreadable-dir"
+  reset_counts
+  check_state_dir_permissions "perms traversal fail" "$perm_state" "$perm_state/groups/g1/current" >/dev/null && rc=0 || rc=$?
+  assert_eq "perms traversal fail rc" "$rc" "1"
+  chmod 700 "$perm_state/unreadable-dir"
+  rmdir "$perm_state/unreadable-dir"
+fi
+
+# Fingerprint match/mismatch helpers.
+fp_key2="$tmp/fp2.key"
+fp_crt2="$tmp/fp2.crt"
+openssl ecparam -name prime256v1 -genkey -noout -out "$fp_key2" 2>/dev/null
+openssl req -x509 -new -key "$fp_key2" -subj "/CN=other.test" -days 1 -out "$fp_crt2" 2>/dev/null
+fp1="$(cert_fingerprint_sha256 "$key_dir/leaf.crt")"
+fp2="$(cert_fingerprint_sha256 "$fp_crt2")"
+reset_counts
+check_cert_fingerprint_matches "fp match" "$key_dir/leaf.crt" "$fp1" >/dev/null && rc=0 || rc=$?
+assert_eq "fp match rc" "$rc" "0"
+reset_counts
+check_cert_fingerprint_matches "fp mismatch" "$key_dir/leaf.crt" "$fp2" >/dev/null && rc=0 || rc=$?
+assert_eq "fp mismatch rc" "$rc" "1"
+reset_counts
+check_cert_fingerprint_differs "fp differs ok" "$fp1" "$fp2" >/dev/null && rc=0 || rc=$?
+assert_eq "fp differs ok rc" "$rc" "0"
+reset_counts
+check_cert_fingerprint_differs "fp differs same" "$fp1" "$fp1" >/dev/null && rc=0 || rc=$?
+assert_eq "fp differs same rc" "$rc" "1"
+
+# Exact DNS SAN set verification (no regex/dot/suffix/wildcard false positives).
+san_dir="$tmp/sans"
+mkdir -p "$san_dir"
+make_san_cert() {
+  local out="$1" san_ext="$2"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "${out}.key" -out "${out}.crt" -days 1 -subj "/CN=one.test" \
+    -addext "subjectAltName=${san_ext}" >/dev/null 2>&1
+}
+make_san_cert "$san_dir/exact" "DNS:one.test,DNS:two.test"
+make_san_cert "$san_dir/suffix" "DNS:one.test.evil.test,DNS:two.test"
+make_san_cert "$san_dir/dot" "DNS:onex.test,DNS:two.test"
+make_san_cert "$san_dir/extra" "DNS:one.test,DNS:two.test,DNS:extra.test"
+make_san_cert "$san_dir/wild" "DNS:*.test,DNS:two.test"
+make_san_cert "$san_dir/dup" "DNS:one.test,DNS:one.test"
+
+reset_counts
+check_cert_exact_sans "san exact order-indep" "$san_dir/exact.crt" "two.test" "ONE.test" >/dev/null && rc=0 || rc=$?
+assert_eq "san exact rc" "$rc" "0"
+for bad_case in suffix dot extra wild dup; do
+  reset_counts
+  check_cert_exact_sans "san bad $bad_case" "$san_dir/${bad_case}.crt" "one.test" "two.test" >/dev/null && rc=0 || rc=$?
+  assert_eq "san bad $bad_case rc" "$rc" "1"
+done
+reset_counts
+check_cert_exact_sans "san missing" "$san_dir/exact.crt" "one.test" "two.test" "three.test" >/dev/null && rc=0 || rc=$?
+assert_eq "san missing rc" "$rc" "1"
+
+# Config rejection helper (expected exit, timeout/signal/exec rejection, reason code, secret scan).
+printf 'config validation failed: overlap reason-code-xyz\n' >"$tmp/cfg-clean.out"
+printf 'config validation failed: unrelated error\n' >"$tmp/cfg-wrong-reason.out"
+printf 'config validation failed: overlap reason-code-xyz %s\n' "$sentinel_tok" >"$tmp/cfg-leak.out"
+reset_counts
+check_config_rejected "cfg rejected zero rc" 0 "$tmp/cfg-clean.out" "reason-code-xyz" 1 >/dev/null && rc=0 || rc=$?
+assert_eq "cfg rejected zero rc" "$rc" "1"
+for bad_rc in 124 126 127 137 142 2; do
+  reset_counts
+  check_config_rejected "cfg rejected rc=$bad_rc" "$bad_rc" "$tmp/cfg-clean.out" "reason-code-xyz" 1 >/dev/null && rc=0 || rc=$?
+  assert_eq "cfg rejected rc=$bad_rc" "$rc" "1"
+done
+reset_counts
+check_config_rejected "cfg rejected wrong reason" 1 "$tmp/cfg-wrong-reason.out" "reason-code-xyz" 1 >/dev/null && rc=0 || rc=$?
+assert_eq "cfg rejected wrong reason rc" "$rc" "1"
+reset_counts
+check_config_rejected "cfg rejected clean" 1 "$tmp/cfg-clean.out" "reason-code-xyz" 1 "tok=$sentinel_tok" >/dev/null && rc=0 || rc=$?
+assert_eq "cfg rejected clean rc" "$rc" "0"
+reset_counts
+check_config_rejected "cfg rejected leak" 1 "$tmp/cfg-leak.out" "reason-code-xyz" 1 "tok=$sentinel_tok" >/dev/null && rc=0 || rc=$?
+assert_eq "cfg rejected leak rc" "$rc" "1"
+reset_counts
+check_config_rejected "cfg rejected empty secret" 1 "$tmp/cfg-clean.out" "reason-code-xyz" 1 "tok=" >/dev/null && rc=0 || rc=$?
+assert_eq "cfg rejected empty secret rc" "$rc" "1"
+
+# Secret scanning regressions: raw private key samples, empty secret rejection, gen2 tokens & derived auths.
+sec_dir="$tmp/sec-gen2"
+mkdir -p "$sec_dir"
+openssl ecparam -name prime256v1 -genkey -noout -out "$sec_dir/acct.key" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$sec_dir/leaf.key" 2>/dev/null
+acct_sample="$(private_key_secret_sample "$sec_dir/acct.key")"
+leaf_sample="$(private_key_secret_sample "$sec_dir/leaf.key")"
+gen2_tok_h1="GEN2_TOK_H1_SENTINEL_990"
+gen2_tok_h2="GEN2_TOK_H2_SENTINEL_990"
+printf 'h1.test:1234\t/.well-known/acme-challenge/%s\tforwarded\nh2.test:1234\t/.well-known/acme-challenge/%s\tforwarded\n' \
+  "$gen2_tok_h1" "$gen2_tok_h2" >"$sec_dir/tap-gen2.log"
+gen2_extracted="$(extract_tap_tokens_and_auths "gen2" "$sec_dir/tap-gen2.log" "$sec_dir/acct.key" "h1.test" "h2.test")"
+gen2_ka_h2="$(printf '%s\n' "$gen2_extracted" | awk -F= '/gen2_h2\.test_ka1=/{print $2}')"
+assert_eq "gen2 derived ka nonempty" "$([ -n "$gen2_ka_h2" ] && echo yes || echo no)" "yes"
+
+printf 'leaked raw acct %s\n' "$acct_sample" >"$sec_dir/leak-acct.log"
+printf 'leaked raw leaf %s\n' "$leaf_sample" >"$sec_dir/leak-leaf.log"
+printf 'leaked gen2 tok %s\n' "$gen2_tok_h2" >"$sec_dir/leak-g2tok.log"
+printf 'leaked gen2 ka %s\n' "$gen2_ka_h2" >"$sec_dir/leak-g2ka.log"
+printf 'clean log\n' >"$sec_dir/clean.log"
+
+reset_counts
+check_logs_for_secrets "scan empty secret rejected" "empty=" -- "$sec_dir/clean.log" >/dev/null && rc=0 || rc=$?
+assert_eq "scan empty secret rejected rc" "$rc" "1"
+reset_counts
+check_logs_for_secrets "scan raw acct leak" "acct=$acct_sample" -- "$sec_dir/leak-acct.log" >/dev/null && rc=0 || rc=$?
+assert_eq "scan raw acct leak rc" "$rc" "1"
+reset_counts
+check_logs_for_secrets "scan raw leaf leak" "leaf=$leaf_sample" -- "$sec_dir/leak-leaf.log" >/dev/null && rc=0 || rc=$?
+assert_eq "scan raw leaf leak rc" "$rc" "1"
+reset_counts
+check_logs_for_secrets "scan gen2 tok leak" "g2tok=$gen2_tok_h2" -- "$sec_dir/leak-g2tok.log" >/dev/null && rc=0 || rc=$?
+assert_eq "scan gen2 tok leak rc" "$rc" "1"
+reset_counts
+check_logs_for_secrets "scan gen2 ka leak" "g2ka=$gen2_ka_h2" -- "$sec_dir/leak-g2ka.log" >/dev/null && rc=0 || rc=$?
+assert_eq "scan gen2 ka leak rc" "$rc" "1"
+
+# Malformed HTTP/1.x response classifier must never emit raw peer-controlled bytes.
+malformed_sentinel="SENTINEL_PEER_RAW_990"
+malformed_out="$(printf 'HTTP/1.1 500 %s\r\nContent-Length: %d\r\n\r\n%s' "$malformed_sentinel" "${#malformed_sentinel}" "$malformed_sentinel" | classify_h1_response "acme-a4-ok" 2>&1)" && rc=0 || rc=$?
+assert_eq "classify malformed rc" "$rc" "1"
+tests_run=$((tests_run + 1))
+if printf '%s' "$malformed_out" | grep -Fq -- "$malformed_sentinel"; then
+  echo "FAIL: classify_h1_response leaked sentinel raw response bytes" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+ok_resp_out="$(printf 'HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nacme-a4-ok' | classify_h1_response "acme-a4-ok" "acme-a4-reloaded" 2>&1)" && rc=0 || rc=$?
+assert_eq "classify valid rc" "$rc" "0"
+assert_eq "classify valid out" "$ok_resp_out" "ok"
+
+# Plaintext rejected & no-cert-presented helpers:
+#   - closed port -> FAIL for both
+#   - hung server (TCP accept, no reply) -> FAIL for both
+#   - plaintext HTTP/1.1 200 -> FAIL for plaintext check
+#   - clean TCP EOF close -> PASS for plaintext check
+#   - actual TLS alert -> PASS for both
+#   - real TLS cert presented -> FAIL for no-cert check
+pt_http_port="$(free_port)"
+pt_close_port="$(free_port)"
+pt_eof_port="$(free_port)"
+pt_hung_port="$(free_port)"
+pt_tls_port="$(free_port)"
+pt_closed_port="$(free_port)"
+
+python3 - "$pt_http_port" "$pt_close_port" "$pt_eof_port" "$pt_hung_port" "$pt_tls_port" "$san_dir/exact.crt" "$san_dir/exact.key" <<'PY' &
+import socket, ssl, sys, threading, time
+p_http, p_alert, p_eof, p_hung, p_tls = [int(x) for x in sys.argv[1:6]]
+cert_p, key_p = sys.argv[6], sys.argv[7]
+stop = threading.Event()
+def make_srv(port):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(8)
+    s.settimeout(0.2)
+    return s
+def serve_payload(port, payload):
+    s = make_srv(port)
+    while not stop.is_set():
+        try:
+            c, _ = s.accept()
+        except socket.timeout:
+            continue
+        try:
+            c.settimeout(1)
+            c.recv(1024)
+            if payload:
+                c.sendall(payload)
+        except OSError:
+            pass
+        finally:
+            c.close()
+    s.close()
+def serve_hang(port):
+    s = make_srv(port)
+    held = []
+    while not stop.is_set():
+        try:
+            c, _ = s.accept()
+            held.append(c)
+        except socket.timeout:
+            continue
+    for c in held:
+        c.close()
+    s.close()
+def serve_tls(port):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert_p, key_p)
+    s = make_srv(port)
+    while not stop.is_set():
+        try:
+            c, _ = s.accept()
+        except socket.timeout:
+            continue
+        try:
+            with ctx.wrap_socket(c, server_side=True) as tls:
+                tls.recv(16)
+        except OSError:
+            pass
+    s.close()
+threads = [
+    threading.Thread(target=serve_payload, args=(p_http, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")),
+    threading.Thread(target=serve_payload, args=(p_alert, b"\x15\x03\x03\x00\x02\x02\x28")),
+    threading.Thread(target=serve_payload, args=(p_eof, b"")),
+    threading.Thread(target=serve_hang, args=(p_hung,)),
+    threading.Thread(target=serve_tls, args=(p_tls,)),
+]
+for t in threads:
+    t.start()
+stop.wait(10)
+PY
+pt_pid=$!
+stop_pt() { kill "$pt_pid" 2>/dev/null || true; wait "$pt_pid" 2>/dev/null || true; }
+wait_port "$pt_http_port"
+wait_port "$pt_close_port"
+wait_port "$pt_eof_port"
+wait_port "$pt_hung_port"
+wait_port "$pt_tls_port"
+
+reset_counts
+check_plaintext_rejected "pt rejected fail on http" "$pt_http_port" "example.test" >/dev/null && rc=0 || rc=$?
+assert_eq "pt rejected fail on http rc" "$rc" "1"
+reset_counts
+check_plaintext_rejected "pt rejected fail on closed port" "$pt_closed_port" "example.test" >/dev/null && rc=0 || rc=$?
+assert_eq "pt rejected fail on closed rc" "$rc" "1"
+reset_counts
+check_plaintext_rejected "pt rejected fail on hang timeout" "$pt_hung_port" "example.test" >/dev/null && rc=0 || rc=$?
+assert_eq "pt rejected fail on hang rc" "$rc" "1"
+reset_counts
+check_plaintext_rejected "pt rejected pass on eof" "$pt_eof_port" "example.test" >/dev/null && rc=0 || rc=$?
+assert_eq "pt rejected pass on eof rc" "$rc" "0"
+reset_counts
+check_plaintext_rejected "pt rejected pass on tls alert" "$pt_close_port" "example.test" >/dev/null && rc=0 || rc=$?
+assert_eq "pt rejected pass on tls alert rc" "$rc" "0"
+
+reset_counts
+check_no_cert_presented "nc fail on closed port" "$pt_closed_port" "example.test" "$tmp/nc1.out" "$tmp/nc1.err" >/dev/null && rc=0 || rc=$?
+assert_eq "nc fail on closed port rc" "$rc" "1"
+reset_counts
+check_no_cert_presented "nc fail on cert presented" "$pt_tls_port" "one.test" "$tmp/nc2.out" "$tmp/nc2.err" >/dev/null && rc=0 || rc=$?
+assert_eq "nc fail on cert presented rc" "$rc" "1"
+reset_counts
+check_no_cert_presented "nc pass on tls alert" "$pt_close_port" "example.test" "$tmp/nc3.out" "$tmp/nc3.err" >/dev/null && rc=0 || rc=$?
+assert_eq "nc pass on tls alert rc" "$rc" "0"
+reset_counts
+check_no_cert_presented "nc fail on hung server" "$pt_hung_port" "example.test" "$tmp/nc4.out" "$tmp/nc4.err" >/dev/null && rc=0 || rc=$?
+assert_eq "nc fail on hung server rc" "$rc" "1"
+stop_pt
+
+# Shared `all` mode subprocess isolation & cleanup lifecycle regression.
+life_dir="$tmp/lifecycle"
+mkdir -p "$life_dir/results"
+life_a3_work="$life_dir/a3-work"
+life_a4_work="$life_dir/a4-work"
+life_a5_work="$life_dir/a5-work"
+(
+  results_dir="$life_dir/results"
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+  run_a3() {
+    mkdir -p "$life_a3_work"
+    a3_work="$life_a3_work"
+    bad "a3: early fail" "simulated failure"
+    return
+  }
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+  run_a4() {
+    if [ -e "$life_a3_work" ]; then
+      bad "a4: saw leaked a3 work dir" "a3 cleanup did not run before a4"
+    else
+      ok "a4: a3 work dir already cleaned up"
+    fi
+    mkdir -p "$life_a4_work"
+    a3_work="$life_a4_work"
+    ok "a4: mock ok"
+  }
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+  run_a5() {
+    mkdir -p "$life_a5_work"
+    a3_work="$life_a5_work"
+    exit 42
+  }
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+  run_a6() {
+    if [ -e "$life_a4_work" ] || [ -e "$life_a5_work" ]; then
+      bad "a6: saw leaked prior work dir" "cleanup failed after previous mode"
+    else
+      ok "a6: prior work dirs cleaned up"
+    fi
+  }
+  reset_counts
+  run_all_modes "2026-12-30T00:00:00Z" >/dev/null
+  printf '%s\t%s\n' "$pass" "$fail" >"$life_dir/counts"
+)
+IFS=$'\t' read -r life_pass life_fail <"$life_dir/counts"
+assert_eq "lifecycle a3 dir deleted" "$([ -e "$life_a3_work" ] && echo yes || echo no)" "no"
+assert_eq "lifecycle a4 dir deleted" "$([ -e "$life_a4_work" ] && echo yes || echo no)" "no"
+assert_eq "lifecycle a5 dir deleted" "$([ -e "$life_a5_work" ] && echo yes || echo no)" "no"
+assert_eq "lifecycle pass count" "$life_pass" "3"
+assert_eq "lifecycle fail count" "$life_fail" "2"
+
+# KEEP_LOGS=1 must keep a4.conf and delete a4 credential-bearing artifacts.
+keep_a4="$tmp/keep-a4"
+mkdir -p "$keep_a4/gen1-backup" "$keep_a4/state-badperm"
+: >"$keep_a4/a4.conf"
+: >"$keep_a4/build.log"
+: >"$keep_a4/manual.key"
+: >"$keep_a4/manual.crt"
+: >"$keep_a4/metrics-gen1.txt"
+: >"$keep_a4/metrics-gen2.txt"
+: >"$keep_a4/tardi-gen1.log"
+a3_work="$keep_a4"
+KEEP_LOGS=1 cleanup >/dev/null
+a3_work=""
+for gone in gen1-backup state-badperm manual.key manual.crt metrics-gen1.txt metrics-gen2.txt tardi-gen1.log; do
+  tests_run=$((tests_run + 1))
+  if [ -e "$keep_a4/$gone" ]; then
+    echo "FAIL: KEEP_LOGS=1 retained disallowed a4 path $gone" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+done
+for kept in build.log a4.conf; do
+  tests_run=$((tests_run + 1))
+  if [ ! -e "$keep_a4/$kept" ]; then
+    echo "FAIL: KEEP_LOGS=1 deleted allowlisted a4 metadata $kept" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+done
+
+# Durable generation staging regressions (PR #990 review).
+stage_root="$tmp/stage-durable"
+mkdir -p "$stage_root/src" "$stage_root/dst-parent" "$stage_root/src-sym" "$stage_root/src-miss"
+printf 'leaf-key-bytes\n' >"$stage_root/src/leaf.key"
+printf 'chain-pem-bytes\n' >"$stage_root/src/chain.pem"
+printf '{"id":"gen2"}\n' >"$stage_root/src/meta.json"
+chmod 644 "$stage_root/src/leaf.key" "$stage_root/src/chain.pem" "$stage_root/src/meta.json"
+
+stage_out="$(stage_generation_durable "$stage_root/src" "$stage_root/dst-parent/gen2")" && rc=0 || rc=$?
+assert_eq "stage durable valid rc" "$rc" "0"
+assert_eq "stage durable valid out" "$stage_out" "ok"
+assert_eq "stage durable dir mode" "$(file_mode_octal "$stage_root/dst-parent/gen2")" "700"
+assert_eq "stage durable leaf mode" "$(file_mode_octal "$stage_root/dst-parent/gen2/leaf.key")" "600"
+assert_eq "stage durable chain mode" "$(file_mode_octal "$stage_root/dst-parent/gen2/chain.pem")" "600"
+assert_eq "stage durable meta mode" "$(file_mode_octal "$stage_root/dst-parent/gen2/meta.json")" "600"
+assert_eq "stage durable content match" "$(cat "$stage_root/dst-parent/gen2/meta.json")" '{"id":"gen2"}'
+assert_eq "stage durable no stray tmp" "$(find "$stage_root/dst-parent" -name '*.tmp*' | wc -l | tr -d '[:space:]')" "0"
+
+# Refuse overwrite of existing destination.
+stage_out="$(stage_generation_durable "$stage_root/src" "$stage_root/dst-parent/gen2")" && rc=0 || rc=$?
+assert_eq "stage durable refuse overwrite rc" "$rc" "1"
+assert_eq "stage durable refuse overwrite out" "$stage_out" "dst_exists"
+
+# Refuse symlink inside source generation directory.
+cp "$stage_root/src/chain.pem" "$stage_root/src/meta.json" "$stage_root/src-sym/"
+ln -s "$stage_root/src/leaf.key" "$stage_root/src-sym/leaf.key"
+stage_out="$(stage_generation_durable "$stage_root/src-sym" "$stage_root/dst-parent/gen-sym")" && rc=0 || rc=$?
+assert_eq "stage durable refuse symlink rc" "$rc" "1"
+assert_eq "stage durable refuse symlink out" "$stage_out" "src_symlink_rejected"
+assert_eq "stage durable symlink left no dst" "$([ -e "$stage_root/dst-parent/gen-sym" ] && echo yes || echo no)" "no"
+
+# Refuse missing required file.
+cp "$stage_root/src/chain.pem" "$stage_root/src-miss/"
+stage_out="$(stage_generation_durable "$stage_root/src-miss" "$stage_root/dst-parent/gen-miss")" && rc=0 || rc=$?
+assert_eq "stage durable refuse missing rc" "$rc" "1"
+assert_eq "stage durable refuse missing out" "$stage_out" "missing_leaf.key"
+assert_eq "stage durable missing left no dst" "$([ -e "$stage_root/dst-parent/gen-miss" ] && echo yes || echo no)" "no"
+
+# Stale submode JSON & inconsistent aggregation regressions (PR #990 review).
+agg_dir="$tmp/agg-stale"
+mkdir -p "$agg_dir/results"
+head_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
+cat >"$agg_dir/results/a3-results.json" <<JSON
+{"schema_version":1,"mode":"a3","outcome":"pass","source_sha":"${head_sha}","started_at":"2026-12-30T00:00:00Z","pass":1,"fail":0,"cases":[{"name":"stale-pass","status":"pass","detail":""}]}
+JSON
+printf '<testsuite name="stale"/>\n' >"$agg_dir/results/a3-results.junit.xml"
+(
+  results_dir="$agg_dir/results"
+  # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+  run_a3() { exit 9; }
+  reset_counts
+  run_mode_subprocess a3 "2026-12-30T01:00:00Z" >/dev/null && s_rc=0 || s_rc=$?
+  printf '%s\t%s\t%s\n' "$s_rc" "$pass" "$fail" >"$agg_dir/stale-counts"
+)
+IFS=$'\t' read -r agg_rc agg_pass agg_fail <"$agg_dir/stale-counts"
+assert_eq "stale json rc nonzero" "$([ "$agg_rc" -ne 0 ] && echo yes || echo no)" "yes"
+assert_eq "stale json pass count zero" "$agg_pass" "0"
+assert_eq "stale json fail count one" "$agg_fail" "1"
+assert_eq "stale json deleted" "$([ -e "$agg_dir/results/a3-results.json" ] && echo yes || echo no)" "no"
+assert_eq "stale junit deleted" "$([ -e "$agg_dir/results/a3-results.junit.xml" ] && echo yes || echo no)" "no"
+
+# Wrong source_sha, wrong mode, empty cases, and mismatched totals must fail validation.
+run_agg_case() {
+  local label="$1" json_payload="$2"
+  local case_dir="$agg_dir/$label"
+  mkdir -p "$case_dir"
+  (
+    results_dir="$case_dir"
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a3() { printf '%s\n' "$json_payload" >"$results_dir/a3-results.json"; }
+    reset_counts
+    # Override write_results to preserve the injected malformed payload.
+    write_results() { :; }
+    run_mode_subprocess a3 "2026-12-30T01:00:00Z" >/dev/null && c_rc=0 || c_rc=$?
+    printf '%s\t%s\t%s\n' "$c_rc" "$pass" "$fail" >"$case_dir/counts"
+  )
+  IFS=$'\t' read -r c_rc c_pass c_fail <"$case_dir/counts"
+  assert_eq "agg reject $label rc" "$([ "$c_rc" -ne 0 ] && echo yes || echo no)" "yes"
+  assert_eq "agg reject $label pass" "$c_pass" "0"
+  assert_eq "agg reject $label fail" "$c_fail" "1"
+}
+run_agg_case "wrong-sha" '{"schema_version":1,"mode":"a3","outcome":"pass","source_sha":"deadbeef","started_at":"2026-12-30T01:00:00Z","pass":1,"fail":0,"cases":[{"name":"x","status":"pass","detail":""}]}'
+run_agg_case "wrong-mode" "{\"schema_version\":1,\"mode\":\"a4\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T01:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_agg_case "empty-cases" "{\"schema_version\":1,\"mode\":\"a3\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T01:00:00Z\",\"pass\":0,\"fail\":0,\"cases\":[]}"
+run_agg_case "bad-totals" "{\"schema_version\":1,\"mode\":\"a3\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T01:00:00Z\",\"pass\":2,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_agg_case "bad-outcome" "{\"schema_version\":1,\"mode\":\"a3\",\"outcome\":\"fail\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T01:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_agg_case "wrong-started-at" "{\"schema_version\":1,\"mode\":\"a3\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-29T00:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+
+# write_results emits explicit h3_evidence field.
+h3_meta_dir="$tmp/h3-meta"
+mkdir -p "$h3_meta_dir"
+(
+  results_dir="$h3_meta_dir"
+  mode="a4"
+  h3_evidence_status="unavailable_no_h3_curl"
+  h3_evidence_detail="synthetic"
+  reset_counts
+  ok "a4: synthetic" >/dev/null
+  write_results "2026-12-30T02:00:00Z" >/dev/null
+)
+h3_status_out="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["h3_evidence"]["status"])' "$h3_meta_dir/a4-results.json")"
+assert_eq "write_results h3_evidence status" "$h3_status_out" "unavailable_no_h3_curl"
+
+# `all` mode aggregation must preserve validated A4 h3_evidence (PR #990 review).
+run_all_h3_case() {
+  local label="$1" want_status="$2" want_detail="$3" a4_rc="${4:-0}"
+  local case_dir="$tmp/all-h3-$label"
+  mkdir -p "$case_dir/results"
+  (
+    results_dir="$case_dir/results"
+    mode="all"
+    h3_evidence_status="not_applicable"
+    h3_evidence_detail=""
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a3() { ok "a3: ok"; }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a4() {
+      h3_evidence_status="$want_status"
+      h3_evidence_detail="$want_detail"
+      if [ "$a4_rc" -ne 0 ]; then
+        bad "a4: h3 required" "$want_detail"
+        write_results "2026-12-30T03:00:00Z" >/dev/null
+        exit "$a4_rc"
+      fi
+      ok "a4: ok"
+    }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a5() { ok "a5: ok"; }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a6() { ok "a6: ok"; }
+    reset_counts
+    run_all_modes "2026-12-30T03:00:00Z" >/dev/null
+    write_results "2026-12-30T03:00:00Z" >/dev/null
+  )
+  local got_status="" got_detail=""
+  got_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["h3_evidence"]["status"])' "$case_dir/results/all-results.json")"
+  got_detail="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["h3_evidence"]["detail"], end="")' "$case_dir/results/all-results.json")"
+  assert_eq "all h3 $label status" "$got_status" "$want_status"
+  assert_eq "all h3 $label detail" "$got_detail" "$want_detail"
+}
+run_all_h3_case "verified" "verified" "live HTTP/3 probes verified gen1, gen2, and manual SNI" 0
+run_all_h3_case "unavailable" "unavailable_no_h3_curl" $'no curl\tavailable' 0
+run_all_h3_case "missing-required-nonzero" "missing_required" "ACME_REQUIRE_H3=1 but no HTTP/3-capable curl binary found" 7
+
+# Missing, invalid, or crashed A4 h3_evidence must fail aggregation and not report not_applicable.
+run_a4_h3_reject_case() {
+  local label="$1" json_payload="$2"
+  local case_dir="$tmp/all-h3-rej-$label"
+  mkdir -p "$case_dir/results"
+  (
+    results_dir="$case_dir/results"
+    mode="all"
+    h3_evidence_status="not_applicable"
+    h3_evidence_detail=""
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a4() {
+      if [ -n "$json_payload" ]; then
+        printf '%s\n' "$json_payload" >"$results_dir/a4-results.json"
+      else
+        exit 9
+      fi
+    }
+    write_results() { :; }
+    reset_counts
+    run_mode_subprocess a4 "2026-12-30T03:00:00Z" >/dev/null && c_rc=0 || c_rc=$?
+    printf '%s\t%s\t%s\t%s\n' "$c_rc" "$pass" "$fail" "$h3_evidence_status" >"$case_dir/out"
+  )
+  local c_rc="" c_pass="" c_fail="" c_h3=""
+  IFS=$'\t' read -r c_rc c_pass c_fail c_h3 <"$case_dir/out"
+  assert_eq "agg a4 h3 reject $label rc" "$([ "$c_rc" -ne 0 ] && echo yes || echo no)" "yes"
+  assert_eq "agg a4 h3 reject $label pass" "$c_pass" "0"
+  assert_eq "agg a4 h3 reject $label fail" "$c_fail" "1"
+  assert_eq "agg a4 h3 reject $label status" "$c_h3" "failed"
+}
+run_a4_h3_reject_case "missing-field" "{\"schema_version\":1,\"mode\":\"a4\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T03:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_a4_h3_reject_case "invalid-status" "{\"schema_version\":1,\"mode\":\"a4\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T03:00:00Z\",\"h3_evidence\":{\"status\":\"bogus\",\"detail\":\"\"},\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
+run_a4_h3_reject_case "crashed-no-json" ""
+
+# Delayed rejected-reload regression (PR #990 review):
+# hold_rejected_reload MUST wait for the NEW rejection log event while keeping
+# both H1 and H2 connections open, rather than sleeping 0.6s and exiting early.
+rej_dir="$tmp/rej-reload"
+mkdir -p "$rej_dir"
+rej_port="$(free_port)"
+rej_log="$rej_dir/tardi.log"
+rej_cert="$rej_dir/srv.crt"
+rej_key="$rej_dir/srv.key"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$rej_key" -out "$rej_cert" -days 2 \
+  -subj "/CN=one.test" -addext "subjectAltName=DNS:one.test,DNS:two.test" \
+  >/dev/null 2>&1
+
+start_mock_rej_server() {
+  local mode_arg="$1" log_arg="$2" ready_arg="$3" delay_s="$4"
+  python3 - "$rej_port" "$rej_cert" "$rej_key" "$mode_arg" "$log_arg" "$ready_arg" "$delay_s" <<'PY' >/dev/null 2>&1 &
+import os, signal, socket, ssl, struct, sys, threading, time
+
+port = int(sys.argv[1])
+cert_p, key_p = sys.argv[2], sys.argv[3]
+behavior, log_path, ready_path = sys.argv[4], sys.argv[5], sys.argv[6]
+delay_s = float(sys.argv[7])
+stop = threading.Event()
+h2_preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+def h2_frame(ftype, flags, sid, payload):
+    return struct.pack("!I", len(payload))[1:] + bytes([ftype, flags]) + struct.pack("!I", sid & 0x7FFFFFFF) + payload
+
+def recv_exact(conn, n):
+    out = bytearray()
+    while len(out) < n:
+        ch = conn.recv(n - len(out))
+        if not ch:
+            return None
+        out.extend(ch)
+    return bytes(out)
+
+def on_sighup(_sig, _frame):
+    def emit():
+        time.sleep(delay_s)
+        msg = None
+        if behavior == "delayed_match":
+            msg = b"2026-12-30 rejected: EXPECTED_REJ_REASON\n"
+        elif behavior == "wrong_reason":
+            msg = b"2026-12-30 rejected: DIFFERENT_REASON\n"
+        if msg is not None:
+            with open(log_path, "ab") as f:
+                f.write(msg)
+                f.flush()
+    threading.Thread(target=emit, daemon=True).start()
+
+signal.signal(signal.SIGHUP, on_sighup)
+
+def handle_h1(tls):
+    buf = bytearray()
+    body = b"acme-a4-reloaded"
+    resp = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode() + body
+    while not stop.is_set():
+        ch = tls.recv(4096)
+        if not ch:
+            return
+        buf.extend(ch)
+        while b"\r\n\r\n" in buf:
+            idx = buf.index(b"\r\n\r\n")
+            del buf[:idx + 4]
+            tls.sendall(resp)
+
+def handle_h2(tls):
+    pref = recv_exact(tls, len(h2_preface))
+    if pref != h2_preface:
+        return
+    tls.sendall(h2_frame(4, 0, 0, b""))
+    body = b"acme-a4-reloaded"
+    # HPACK literal indexed :status 200 (0x88)
+    hblock = b"\x88"
+    while not stop.is_set():
+        hdr = recv_exact(tls, 9)
+        if hdr is None:
+            return
+        length = int.from_bytes(hdr[0:3], "big")
+        ftype, flags = hdr[3], hdr[4]
+        sid = int.from_bytes(hdr[5:9], "big") & 0x7FFFFFFF
+        payload = recv_exact(tls, length) if length else b""
+        if ftype == 4 and not (flags & 1):
+            tls.sendall(h2_frame(4, 1, 0, b""))
+        elif ftype == 6 and not (flags & 1):
+            tls.sendall(h2_frame(6, 1, 0, payload))
+        elif ftype == 1 and (flags & 1):
+            tls.sendall(h2_frame(1, 0x04, sid, hblock))
+            tls.sendall(h2_frame(0, 0x01, sid, body))
+
+def handle_conn(raw, ctx):
+    try:
+        with ctx.wrap_socket(raw, server_side=True) as tls:
+            tls.settimeout(8)
+            alpn = tls.selected_alpn_protocol()
+            if alpn == "h2":
+                handle_h2(tls)
+            else:
+                handle_h1(tls)
+    except OSError:
+        pass
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.load_cert_chain(cert_p, key_p)
+ctx.set_alpn_protocols(["h2", "http/1.1"])
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+srv.settimeout(0.2)
+with open(ready_path, "w") as rf:
+    rf.write("ready\n")
+try:
+    while not stop.is_set():
+        try:
+            c, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except InterruptedError:
+            continue
+        threading.Thread(target=handle_conn, args=(c, ctx), daemon=True).start()
+finally:
+    srv.close()
+PY
+  echo $!
+}
+
+wait_file() {
+  local f="$1" i=0
+  while [ "$i" -lt 40 ]; do
+    [ -s "$f" ] && return 0
+    i=$((i + 1)); sleep 0.05
+  done
+  return 1
+}
+
+# 1. Delayed matching event (0.9s > old 0.6s sleep): must wait and succeed with rejected_seen=1.
+: >"$rej_log"
+printf '2026-12-30 pre-existing: EXPECTED_REJ_REASON\n' >>"$rej_log"
+rej_pre_bytes="$(wc -c <"$rej_log" | tr -d '[:space:]')"
+rej_ready="$rej_dir/ready1"
+rej_pid="$(start_mock_rej_server delayed_match "$rej_log" "$rej_ready" 0.9)"
+wait_file "$rej_ready"
+t0="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
+rej_res="$(run_a4_live_rotation_python \
+  "$rej_port" "one.test" "two.test" "one.test" \
+  "$rej_cert" "$rej_cert" "$rej_pid" "$rej_cert" "$rej_cert" \
+  "$rej_dir/mock.conf" "$rej_dir/mock.pid" "$rej_dir/current" "g2" "g1" \
+  "hold_rejected_reload" "$rej_log" "$rej_pre_bytes" "EXPECTED_REJ_REASON" "3.0")" && rc=0 || rc=$?
+elapsed_ok="$(python3 -c 'import sys,time; t0=float(sys.argv[1]); print("yes" if (time.monotonic()-t0)>=0.8 else "no")' "$t0")"
+kill "$rej_pid" 2>/dev/null || true; wait "$rej_pid" 2>/dev/null || true
+assert_eq "delayed reject rc" "$rc" "0"
+assert_eq "delayed reject waited" "$elapsed_ok" "yes"
+assert_eq "delayed reject saw event" "$(printf '%s' "$rej_res" | grep -q '^errors=0 rejected_seen=1 ' && echo yes || echo no)" "yes"
+
+# 2. Missing event (even though pre-offset log contained EXPECTED_REJ_REASON!): must fail.
+: >"$rej_log"
+printf '2026-12-30 pre-existing: EXPECTED_REJ_REASON\n' >>"$rej_log"
+rej_pre_bytes="$(wc -c <"$rej_log" | tr -d '[:space:]')"
+rej_port="$(free_port)"
+rej_ready="$rej_dir/ready2"
+rej_pid="$(start_mock_rej_server missing "$rej_log" "$rej_ready" 0.1)"
+wait_file "$rej_ready"
+rej_res="$(run_a4_live_rotation_python \
+  "$rej_port" "one.test" "two.test" "one.test" \
+  "$rej_cert" "$rej_cert" "$rej_pid" "$rej_cert" "$rej_cert" \
+  "$rej_dir/mock.conf" "$rej_dir/mock.pid" "$rej_dir/current" "g2" "g1" \
+  "hold_rejected_reload" "$rej_log" "$rej_pre_bytes" "EXPECTED_REJ_REASON" "0.6")" && rc=0 || rc=$?
+kill "$rej_pid" 2>/dev/null || true; wait "$rej_pid" 2>/dev/null || true
+assert_eq "missing reject rc" "$rc" "1"
+assert_eq "missing reject timeout" "$(printf '%s' "$rej_res" | grep -q 'rejected_seen=0 first=rejection_event_timeout' && echo yes || echo no)" "yes"
+
+# 3. Wrong reason written after pre-offset: must fail.
+: >"$rej_log"
+printf '2026-12-30 pre-existing: EXPECTED_REJ_REASON\n' >>"$rej_log"
+rej_pre_bytes="$(wc -c <"$rej_log" | tr -d '[:space:]')"
+rej_port="$(free_port)"
+rej_ready="$rej_dir/ready3"
+rej_pid="$(start_mock_rej_server wrong_reason "$rej_log" "$rej_ready" 0.1)"
+wait_file "$rej_ready"
+rej_res="$(run_a4_live_rotation_python \
+  "$rej_port" "one.test" "two.test" "one.test" \
+  "$rej_cert" "$rej_cert" "$rej_pid" "$rej_cert" "$rej_cert" \
+  "$rej_dir/mock.conf" "$rej_dir/mock.pid" "$rej_dir/current" "g2" "g1" \
+  "hold_rejected_reload" "$rej_log" "$rej_pre_bytes" "EXPECTED_REJ_REASON" "0.6")" && rc=0 || rc=$?
+kill "$rej_pid" 2>/dev/null || true; wait "$rej_pid" 2>/dev/null || true
+assert_eq "wrong reject rc" "$rc" "1"
+assert_eq "wrong reject timeout" "$(printf '%s' "$rej_res" | grep -q 'rejected_seen=0 first=rejection_event_timeout' && echo yes || echo no)" "yes"
+
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

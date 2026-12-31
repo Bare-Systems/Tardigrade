@@ -548,13 +548,14 @@ test "ACME client: failure classes distinguish transport, protocol, persistence 
     for ([_]anyerror{ error.DialFailed, error.Timeout, error.ConnectionFailed, error.MalformedResponse, error.HeadersTooLarge, error.ResponseTooLarge, error.RedirectRejected }) |e| {
         try testing.expectEqual(C.transport, client_mod.classify(e));
     }
-    for ([_]anyerror{ error.BadDirectory, error.NotJson, error.MissingNonce, error.CaRejected, error.RateLimited, error.CrossHostUrl, error.NotHttps, error.BadAccountResponse, error.UnexpectedStatus, error.TermsNotAgreed }) |e| {
+    for ([_]anyerror{ error.BadDirectory, error.NotJson, error.MissingNonce, error.CaRejected, error.RateLimited, error.CrossHostUrl, error.NotHttps, error.BadAccountResponse, error.UnexpectedStatus, error.TermsNotAgreed, error.NoHttp01Challenge, error.NoTlsAlpn01Challenge, error.NoSupportedChallenge }) |e| {
         try testing.expectEqual(C.protocol, client_mod.classify(e));
     }
     for ([_]anyerror{ error.InsecurePermissions, error.CorruptState, error.Locked, error.InconsistentState, error.DirectoryMismatch, error.IoFailure, error.UnsafeFileType }) |e| {
         try testing.expectEqual(C.persistence, client_mod.classify(e));
     }
     try testing.expectEqual(C.resource, client_mod.classify(error.OutOfMemory));
+    try testing.expectEqual(C.resource, client_mod.classify(error.TlsAlpnRegistryUnavailable));
 
     var env = try Env.init();
     defer env.deinit();

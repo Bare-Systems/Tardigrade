@@ -1782,6 +1782,75 @@ test "multi-SNI TLS-ALPN-01 (#940): two independent groups issue distinct certs 
     try testing.expect(!std.mem.eql(u8, loaded_a.chain_pem, loaded_b.chain_pem));
 }
 
+test "multi-SNI TLS-ALPN-01 (#940): unpermitted challenge offer records protocol failure class and missing registry records resource" {
+    const allocator = testing.allocator;
+    var dirs = try TestDirs.init(allocator);
+    defer dirs.deinit(allocator);
+
+    var ca = acme.fake_ca.FakeCa.init(allocator);
+    defer ca.deinit();
+    ca.script.authz.no_http01 = false;
+    ca.script.authz.include_tls_alpn01 = false;
+    ca.script.new_order.expires_override = "2099-01-01T00:00:00Z";
+
+    var store = NativeCredentialStore.init(allocator);
+    defer store.deinit();
+    var challenge_store = ChallengeStore.init(allocator);
+    defer challenge_store.deinit();
+    var tls_alpn_registry = acme.tls_alpn_challenges.Registry.init(allocator);
+    defer tls_alpn_registry.deinit();
+    var published = PublishedHosts.init(allocator);
+    defer published.deinit();
+    const trust_anchors = try testTrustAnchors(allocator);
+    defer trust_anchors.release();
+
+    const groups = try acme.groups.parse("no-offer.example.test");
+    var worker = newTestWorker(allocator, &dirs, groups, &store, &challenge_store, &published, trust_anchors);
+    worker.challenge_policy = try acme.groups.parseChallengePolicy("tls-alpn-01");
+    worker.tls_alpn_registry = &tls_alpn_registry;
+
+    const scheduled = try tick(&worker);
+    try testing.expect(scheduled.due[0]);
+    try attemptDueGroupsWithDialer(&worker, scheduled, ca.dialer());
+
+    var id_buf: [acme.groups.group_id_len]u8 = undefined;
+    const gid = acme.groups.groupId(&id_buf, &.{"no-offer.example.test"});
+    {
+        var state = try acme.state.StateDir.open(dirs.state_dir);
+        defer state.close();
+        var groups_dir = try state.openOrCreateSubdir(acme.activate.groups_dir_name);
+        defer groups_dir.close();
+        var group_dir = try groups_dir.openOrCreateSubdir(gid);
+        defer group_dir.close();
+        const record = (try acme.renewal_state.load(allocator, &group_dir)).?;
+        try testing.expectEqual(@as(u32, 1), record.failures);
+        try testing.expectEqual(acme.client.FailureClass.protocol, record.last_failure_class.?);
+    }
+
+    _ = try tick(&worker);
+    var statuses: [1]GroupStatus = undefined;
+    worker.snapshotStatus(&statuses);
+    try testing.expectEqual(acme.client.FailureClass.protocol, statuses[0].last_failure_class.?);
+    try testing.expectEqual(@as(usize, 0), tls_alpn_registry.slots.items.len);
+    try testing.expect(!published.isPublished("no-offer.example.test"));
+
+    // Verify missing local registry wiring classifies as .resource, never .transport.
+    ca.script.authz.no_http01 = true;
+    ca.script.authz.include_tls_alpn01 = true;
+    worker.tls_alpn_registry = null;
+    try attemptDueGroupsWithDialer(&worker, scheduled, ca.dialer());
+    {
+        var state = try acme.state.StateDir.open(dirs.state_dir);
+        defer state.close();
+        var groups_dir = try state.openOrCreateSubdir(acme.activate.groups_dir_name);
+        defer groups_dir.close();
+        var group_dir = try groups_dir.openOrCreateSubdir(gid);
+        defer group_dir.close();
+        const record = (try acme.renewal_state.load(allocator, &group_dir)).?;
+        try testing.expectEqual(acme.client.FailureClass.resource, record.last_failure_class.?);
+    }
+}
+
 test {
     std.testing.refAllDecls(@This());
 }

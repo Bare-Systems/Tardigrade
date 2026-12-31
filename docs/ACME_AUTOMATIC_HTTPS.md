@@ -794,7 +794,7 @@ changes no operator-visible support claim until A7.
 | **A3 Orders / HTTP-01** (#833) | `src/acme/orders.zig`: `Order`, `Authorization`, challenge, finalize, download using A2's transport; CSR writer (G4); `ChallengeStore` hardening (G5); dedicated challenge listener `acme_http01_listen` (G9, §8.0). Produces `IssuedChain{ key, chain_pem }`. Replaces the `acme_client.zig` stub surface. | protocol, CSR, challenge listener | token charset, host-bound store, listener limits §8.0, bind-before-drop, serialized CA traffic. |
 | **A4 Activation** (#834) | startup TLS-topology change so `automatic_https` yields an initially-empty TLS provider (G11, §7.4.1); `src/acme/activate.zig`: `verifyIssued()` (§6.4), `persist()` generation model (§9.2), bytes-based `prepareReloadFromBundles` (G2) on `NativeCredentialStore`; automatic-HTTPS wiring and HTTP→HTTPS redirect (G8, §8.3). Publishes through the existing provider. | verification, persistence, publish, redirect | persist-before-publish; `current` is the only commit point; no independent store; constant-time key binding. |
 | **A5 Renewal** (#835) | `src/acme/renewal_policy.zig`: pure due-date/backoff decision. `src/acme/renewal_state.zig`: durable per-group retry record. `src/acme_renewal.zig`: `Worker`, the single lifetime-managed scheduler (replaces A4's one-shot bootstrap thread), cancel/restart/reload (§5.4–5.5, G7); bounded status snapshot (§9.4). | worker lifecycle | failure floor across restarts; interruptible waits; no CA hammering. |
-| **A6 TLS-ALPN-01 / multi-SNI** (#836 / #932 / #938 / #939 / #940) | Validation-cert bundle selectable only under exclusive `acme-tls/1` ALPN (§8.4); `ChallengePolicy` (`http-01`, `tls-alpn-01`, or both in preference order), per-group order wiring for multiple SNI names, binding-scoped cleanup, and Pebble `a6` harness. | `src/acme/groups.zig`, `tls_alpn_challenges.zig`, `tls_alpn_identity.zig`, `tls_alpn_credential.zig`, `orders.zig`, `acme_renewal.zig` | native TCP TLS only (never UDP/H3); no fallback outside configured policy; validation cert never selectable for normal ALPN. |
+| **A6 TLS-ALPN-01 / multi-SNI** (#836 / #932 / #938 / #939 / #940) | Validation-cert bundle selectable only under exclusive `acme-tls/1` ALPN (§8.4); `ChallengePolicy` (`http-01`, `tls-alpn-01`, or both in preference order), per-group order wiring for multiple SNI names, binding-scoped cleanup, and Pebble `a6` harness. See §10.6 for the six-checkbox evidence map and operator runbook. | `src/acme/groups.zig`, `tls_alpn_challenges.zig`, `tls_alpn_identity.zig`, `tls_alpn_credential.zig`, `orders.zig`, `acme_renewal.zig` | native TCP TLS only (never UDP/H3); no fallback outside configured policy; validation cert never selectable for normal ALPN. |
 | **A7 Interop / release gating** | Local-CA interop in CI, TLS client matrix, fuzz targets, docs/support-matrix/CHANGELOG, flip the gate and update `TLS_DEPENDENCY_POLICY.md` and `SUPPORT_MATRIX.md`. | release | no support claim before all of §11 passes; production CA never contacted by CI. |
 
 This split matches the existing child issues (#832 accounts/JWS/transport,
@@ -1047,9 +1047,92 @@ Behavior worth knowing:
 - A cancelled attempt (`error.Cancelled` from `orders.obtain`, mid-shutdown) is dropped without writing a durable record: the next process start recomputes the schedule fresh from committed certificate validity alone, so there is nothing useful to persist, and a shutdown racing an attempt never gets charged an extra failure.
 - A setup failure that makes every group's attempt in a pass moot (opening the ACME account) is itself classified with `client.classify`: a `persistence`-class failure (state-dir ownership/permissions, a corrupt or mismatched account record) is design §5.2's "Fatal configuration" and stops the worker for the process lifetime with a loud log, serving continuing on whatever was last published. Any other class is logged and retried no sooner than the bounded failure floor, so a transient setup failure (e.g. a momentarily unreachable CA) cannot hot-loop.
 - Status is exposed through `Worker.snapshotStatus` (index-aligned with `group_list.slice()`) and exported as the low-cardinality `tardigrade_acme_renewal_*` metrics family (`src/http/metrics.zig`, `src/gateway_state.zig`): committed expiry, next attempt time, consecutive failures, last failure class (closed enum), and `activation_pending`, labeled only by the group's own `groups.groupId` hex digest -- never a raw hostname, CA URL, key, token, or nonce.
-- Not implemented: the design's "jittered 0–10 min start offset" fleet-thundering-herd mitigation (a single-instance deployment has no fleet to stagger against) and TLS-ALPN-01/DNS-01 challenge types (#836/A6, out of scope here).
+- Not implemented in A5 (at the time of #835): the design's "jittered 0–10 min start offset" fleet-thundering-herd mitigation (a single-instance deployment has no fleet to stagger against) and DNS-01 (out of scope). Native TCP TLS `tls-alpn-01` (`acme-tls/1`) was subsequently added in A6 (#836 / #940; see §10.6).
 - Run with `zig build test-acme` or `zig build test` (`acme_renewal.zig` is reached from `edge_gateway.zig`'s import, `renewal_policy.zig`/`renewal_state.zig` from `acme/root.zig`); coverage includes deterministic fake-clock due/not-due/near-expiry/expired/renamed-group decisions, a simulated CA verification failure that durably records the failure without persisting or publishing anything, a corrupt retry record falling back to a conservative cooldown, a restart recovering a pre-crash failure floor from disk alone, two successive rotations against the same fake CA followed by a no-CA-contact restart recovery of the second generation, and a `start`/`stopAndJoin` cancellation test asserting shutdown returns promptly rather than blocking for a full wake interval.
 - Independent local-CA shipping-gateway acceptance evidence lives in `scripts/interop/run-acme-local-ca.sh a5` (built with the test-only, default-off `-Dacme-renewal-test-hook` option for injectable clock offset and bounded wake interval; never enabled for release builds). It exercises `A -> B -> C` automatic renewal against Pebble with pinned HTTP/1.1 and HTTP/2 connections, overlapping `SIGHUP`, restart recovery during CA outage, `429`/`Retry-After`, authorization failure, corrupt `renewal.json`, persistence failure, `SIGTERM` mid-challenge, expired cert + unreachable CA fail-closed behavior, and secret-free metrics/logs. Multi-node coordination beyond a single Tardigrade instance remains out of scope; shared-storage or fleet deployments require external coordination.
+
+### 10.6 A6 as implemented (#836 / #932 / #938 / #939 / #940)
+
+A6 extends automatic HTTPS to multiple independent `;`-delimited SNI order
+groups and native TCP TLS `tls-alpn-01` (`acme-tls/1`, RFC 8737) behind
+`-Dacme-experimental` (default off, general TLS profile only; stable promotion
+remains gated on #837/#759). No second scheduler or certificate store is added:
+A6 reuses the serialized `acme_renewal.Worker` (#835), atomic
+persist-before-publish `acme.activate` (#834), and the existing native TCP
+`sni_provider.ReloadableProvider` (never `h3_credential_provider` / UDP HTTP/3).
+
+#### Operator runbook (TLS-ALPN-01 and multi-SNI)
+
+- **TCP challenge reachability**: `tls-alpn-01` is validated directly over the
+  shipping native **TCP** TLS listener (`TARDIGRADE_LISTEN_HOST` /
+  `TARDIGRADE_LISTEN_PORT`, typically `:443` in production). It is **not**
+  served over UDP/QUIC HTTP/3. When `TARDIGRADE_TLS_ACME_CHALLENGES=tls-alpn-01`
+  and `TARDIGRADE_TLS_HTTPS_REDIRECT=false`, the gateway does **not** bind or
+  require `TARDIGRADE_TLS_ACME_HTTP01_LISTEN` (port 80).
+- **Challenge policy & preference**: `TARDIGRADE_TLS_ACME_CHALLENGES` accepts
+  canonical lowercase CSV `http-01`, `tls-alpn-01`, `http-01,tls-alpn-01`, or
+  `tls-alpn-01,http-01`. No fallback outside the configured policy occurs.
+  Duplicate, uppercase, empty, or unsupported entries (such as `dns-01`) fail
+  `tardi check` with exit code 2.
+- **Initial bootstrap behavior**: before a group's first certificate is
+  committed, ordinary H1/H2/H3 and mixed-ALPN handshakes for that host fail
+  closed (never presenting a temporary challenge certificate or a fallback
+  identity). During active `tls-alpn-01` validation, only an exact matching
+  SNI with an **exclusive** `acme-tls/1` ALPN offer receives the ephemeral
+  RFC 8737 certificate.
+- **Failure classes & recovery diagnostics**:
+  - `protocol`: CA responded but offered no permitted challenge
+    (`NoHttp01Challenge`, `NoTlsAlpn01Challenge`, `NoSupportedChallenge`),
+    returned `429`/`Retry-After`, or rejected authorization/acknowledgement.
+    Check CA challenge reachability and `TARDIGRADE_TLS_ACME_CHALLENGES`.
+  - `resource`: local runtime/memory exhaustion or missing local TLS-ALPN
+    challenge registry (`TlsAlpnRegistryUnavailable`).
+  - `persistence`: state-directory permissions/ownership, corrupt state, or
+    failed atomic commit (`chmod`, disk full). Existing committed `current`
+    generations stay intact and live.
+  - `transport`: dial, TLS, timeout, or CA outage. Backoff is persisted in
+    `groups/<id>/renewal.json` and survives restarts; valid non-expired
+    generations continue serving across restarts and `SIGHUP` reloads.
+- **Manual-vs-managed SNI precedence**: overlap between `TARDIGRADE_TLS_SNI_CERTS`
+  and `TARDIGRADE_TLS_ACME_DOMAINS` is rejected by `tardi check`. Unknown or
+  absent SNI never obtains a managed or temporary identity.
+
+#### Six-checkbox evidence map (#940)
+
+Status below reflects evidence implemented in this branch; **#940 remains open
+until the required CI and live `a6` results (including HTTP/3 if required by
+the target environment) are reviewed and archived for the final PR HEAD SHA.**
+
+| #940 checkbox | Code / earlier child evidence | Shipping-path `a6` & test evidence |
+| --- | --- | --- |
+| 1. Two independent managed hostnames issued/served with distinct certs; wrong/absent SNI fails closed | `src/acme/groups.zig` (`groupId is stable under reordering and distinguishes name sets`, `parse rejects duplicate names within a group and across groups`), `src/acme_renewal.zig` (`multi-SNI TLS-ALPN-01 (#940): two independent groups issue distinct certs via the ALPN registry with zero residue`), #932 (`TLS-ALPN registry selects only exact SNI and exclusive acme ALPN`) | `run-acme-local-ca.sh a6`: distinct SHA-256 group IDs, `alpha.a6.test` + `beta.a6.test` gen1/gen2 distinct fingerprints/SANs/chains, `unknown.a6.test` and absent SNI fail closed via `check_no_cert_presented` (live TCP + zero PEM cert + explicit TLS alert) |
+| 2. Real independent CA completes `acme-tls/1` validation & issuance; active-challenge negatives, expiry, cancel & concurrent probes behave as required | #938 (`ACME TLS-ALPN identity: independent decode of every acceptance property`, `... unauthorized leases are rejected, wiped, and leave no identity slot held`), #939 (`selects exactly the registry's RFC 8737 identity for an exact SNI and exclusive acme-tls/1 offer`, `never falls through when a non-exclusive offer claims negotiated acme-tls/1`, `fails closed, never falling through, for an exclusive offer with no live authorized entry`), `src/acme/orders_tests.zig` (`ACME orders (#940): tls-alpn-01 publishes only to the ALPN registry...`, `... hostile tls-alpn-01 responses fail closed...`) | `run-acme-local-ca.sh a6` raw TCP bridge hold/drop barrier against Pebble `tlsPort`: while `alpha` validation is held, probes exact SNI+`acme-tls/1` (critical 32-byte `id-pe-acmeIdentifier`, single DNS SAN), rejects wrong/absent SNI, hides temp cert on mixed/ordinary/absent ALPN, runs 8 simultaneous probes with FD/thread/time observations, verifies drop/failure cleanup and `SIGTERM` mid-active-challenge cleanup + restart no-orphan check |
+| 3. HTTP-01 functional for separate or same eligible group; redirect exempts only authorized HTTP-01; no fallback outside policy | `src/acme/orders_tests.zig` (`ACME orders (#940): challenge policy enforces strict no-fallback and preference order`), `src/acme_renewal.zig` (`multi-SNI TLS-ALPN-01 (#940): unpermitted challenge offer records protocol failure class and missing registry records resource`), `src/acme/client_tests.zig` (`failure classes distinguish transport, protocol, persistence and resource`) | `run-acme-local-ca.sh a6` Phase 4a (`http-01,tls-alpn-01` single process + `strip_challenges_by_host` forcing `alpha` to `tls-alpn-01` and `beta` to `http-01`, active hold verifying `200`/`404`/no pre-publish redirect and post-publish `308`), Phase 4b (`tls-alpn-01,http-01` reverse preference), Phase 5 (`gamma.a6.test` HTTP-01-only regression) |
+| 4. Rotate both hosts, reload/restart, simulate CA outage/invalid cert/partial persistence; H1/H2 interop & H3 normal handshake regression | Reuse of A4 (`src/acme/activate.zig`) and A5 (`src/acme_renewal.zig`) paths without a second scheduler/store | `run-acme-local-ca.sh a6` Phase 2 (`gen1 -> gen2` rotation for both hosts with active-challenge isolation preserving `gen1` HTTPS leaves during renewal, H1/H2 healthz, H3 probes when H3 `curl` is installed with explicit `h3_evidence` rollup in `all` mode), Phase 3 (`corrupt_cert`, `chmod 500 generations/`, `drop`, `SIGHUP`, `SIGTERM`, offline outage restart keeping `gen2` unchanged) |
+| 5. Bounded fd/thread/time under parallel probes, cancellation & shutdown; no stale leases, leaked secrets, or orphaned temp certs | #932 (`TLS-ALPN registry wipes secret material on remove, expire, deinit, and lease release`, `TLS-ALPN registry concurrent lookup, retirement, and reactivation stay generation-consistent`), #938 (`ACME TLS-ALPN identity: live identities are bounded and slots are returned`, `ACME TLS-ALPN identity: deinit wipes the key...`) | `run-acme-local-ca.sh a6`: bounded simultaneous active-challenge probe storm records `elapsed`, `fd_delta`, `thr_delta`; `SIGTERM` exits within `<5s` with no `current.tmp` or orphaned challenge cert after restart; strict `check_logs_for_secrets` scans all gateway logs & metrics with mandatory non-empty samples for all account/leaf keys, HTTP-01 tokens/key_auths, and extracted `acmeIdentifier` hex digests |
+| 6. Docs, reproducible commands, pinned CA config/version, CI artifacts & native dependency policy | `src/acme_test_root.zig` (`ACME implementation stays behind the native compat boundary (#832)`), `docs/CONFIGURATION.md`, `docs/SUPPORT_MATRIX.md` (`experimental` only), `scripts/interop/README.md`, `CHANGELOG.md` | Reproducible commands below; pinned Pebble image `ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef` (`PEBBLE_VA_NOSLEEP=1`, `PEBBLE_AUTHZREUSE=0`, `PEBBLE_WFE_NONCEREJECT=0`, pinned to Pebble's 90-day `default` profile, `tlsPort`/`httpPort` rewritten to ephemeral ports); durable results emitted to `ACME_INTEROP_RESULTS_DIR` (`a6-results.json`, `a6-results.junit.xml`, default `.zig-cache/acme-interop/`) with `source_sha`, `pebble_image`, `zig_version`, `os`, and `h3_evidence` |
+
+#### Reproducible verification commands
+
+```sh
+# Formatting & shell helper regressions
+zig fmt --check build.zig src/ tests/
+shellcheck scripts/interop/run-acme-local-ca.sh scripts/interop/test-acme-local-ca-helpers.sh
+bash scripts/interop/test-acme-local-ca-helpers.sh
+
+# Pure-Zig experimental ACME & renewal/config suites
+./scripts/zig-build test-acme -Dacme-experimental --summary all --error-style verbose --test-timeout 60s
+./scripts/zig-build test-exe-filtered -Dacme-experimental -Dexe-test-filter="multi-SNI TLS-ALPN-01" --summary all --test-timeout 60s
+./scripts/zig-build test-exe-filtered -Dacme-experimental -Dexe-test-filter="automatic HTTPS" --summary all --test-timeout 60s
+./scripts/zig-build test-fast -Dacme-experimental --summary all --test-timeout 30s
+
+# Independent local-CA (Pebble) shipping-gateway A6 suite
+# (requires Docker; add ACME_REQUIRE_H3=1 when HTTP/3-capable curl is installed)
+./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook --summary all
+scripts/interop/run-acme-local-ca.sh a6
+# Or run all modes with aggregated H3 evidence:
+scripts/interop/run-acme-local-ca.sh all
+```
 
 ## 11. Test plan
 

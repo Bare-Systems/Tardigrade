@@ -47,16 +47,18 @@ release gates for the same evidence.
 
 ### Required For Release Candidate
 
-- For any automatic-HTTPS maturity or shipping-policy change, dispatch the
+- For any automatic-HTTPS release or shipping-policy change, dispatch the
   `ACME local-CA release gate` workflow for the candidate SHA with
   `require_h3=true` (the default; weekly scheduled runs also enforce
   `ACME_REQUIRE_H3=1`). Passing `require_h3=false` produces non-release
-  diagnostic evidence only and must not be cited for #837 promotion. The gate
-  must retain passing, validator-checked `{a3,a4,a5,a6,all}-results.json` and
-  matching JUnit summaries from `scripts/interop/run-acme-local-ca.sh all`
-  with `h3_evidence.status == "verified"` for `all` and each of `a4`, `a5`,
-  and `a6`. This gate uses only the pinned local Pebble CA and test
-  credentials—never a public CA.
+  diagnostic evidence only and must not be cited for release evidence. The gate
+  builds the standard general-profile binary for A3/A4 (no test hooks) and a
+  `-Dacme-renewal-test-hook` binary for A5/A6, and must retain passing,
+  validator-checked `{a3,a4,a5,a6,all}-results.json` and matching JUnit
+  summaries from `scripts/interop/run-acme-local-ca.sh all` with
+  `acme_experimental == false` and `h3_evidence.status == "verified"` for `all`
+  and each of `a4`, `a5`, and `a6`. This gate uses only the pinned local Pebble
+  CA and test credentials—never a public CA.
 - `.github/workflows/release.yml` must build Linux and Darwin archives from
   the selected release SHA with `-Dcpu=baseline`, the default general native
   TLS profile, and Linux `*-linux-gnu.2.28` targets.
@@ -194,6 +196,8 @@ transient evidence solely for archival purposes.
 ## Artifacts
 
 - [ ] Confirm `scripts/release-metadata.sh` resolves the intended tag/version
+- [ ] Confirm `scripts/verify-release-identity.sh` accepts the built `general`-profile `tardi version` output (and rejects test/experimental hooks and `appliance`)
+- [ ] Confirm `ACME local-CA release gate` passed with `require_h3=true` on the candidate SHA (when automatic HTTPS or TLS/ACME paths changed)
 - [ ] Update `docs/SUPPORT_MATRIX.md` when public behavior or maturity claims changed
 - [ ] Run `./scripts/test-install.sh` against a ReleaseFast native build (`-Dtls-profile=general`, the default)
 - [ ] Render the Homebrew formula from this release tag with

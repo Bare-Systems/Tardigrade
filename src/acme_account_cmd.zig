@@ -2,7 +2,8 @@
 //! automatic-HTTPS configuration before activation exists. It opens the ACME
 //! state directory, loads the CA trust anchors, and creates or loads the
 //! account — and stops there. It never requests an order or touches a
-//! certificate. Available only in builds with `-Dacme-experimental`.
+//! certificate. Supported on the general TLS profile; rejected on the
+//! appliance profile.
 //!
 //! Output is non-sensitive by construction: the account is identified by a
 //! 4-byte fingerprint, failures by class and static error name.

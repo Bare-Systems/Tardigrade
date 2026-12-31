@@ -102,15 +102,9 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "version", app_version);
     build_options.addOption([]const u8, "commit", commit_sha);
     build_options.addOption([]const u8, "tls_profile", @tagName(tls_profile));
-    // Native ACME implementation slices land behind this option before the
-    // release-gating phase (docs/ACME_AUTOMATIC_HTTPS.md §4.5). Off by default
-    // and never set for release artifacts.
-    const acme_experimental = b.option(
-        bool,
-        "acme-experimental",
-        "Enable native ACME implementation slices (account bootstrap, #832) before they are supported; never for release builds",
-    ) orelse false;
-    build_options.addOption(bool, "acme_experimental", acme_experimental);
+    // Native Automatic HTTPS is built in for the `general` TLS profile
+    // (opt-in via operator configuration) and rejected fail-closed on the
+    // `appliance` profile (docs/ACME_AUTOMATIC_HTTPS.md).
     // #863 review: the real-process H2 session test hook (`run()`'s
     // `h2_session_test_hook` wiring in `edge_gateway.zig`) is reachable by
     // any *local* process on a shipping binary that happens to have
@@ -131,9 +125,9 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
     build_options.addOption(bool, "acme_tls_alpn_test_hook_enabled", acme_tls_alpn_test_hook);
     // #835: compile-time-gated injectable clock offset and bounded wake
-    // interval for the independent local-CA A5 renewal acceptance harness
-    // (`scripts/interop/run-acme-local-ca.sh a5`). Off by default and never
-    // set for release builds or ordinary `-Dacme-experimental` artifacts.
+    // interval for the independent local-CA A5/A6 renewal acceptance harness
+    // (`scripts/interop/run-acme-local-ca.sh`). Off by default and never set
+    // for release builds.
     const acme_renewal_test_hook = b.option(
         bool,
         "acme-renewal-test-hook",
@@ -410,7 +404,6 @@ pub fn build(b: *std.Build) void {
     );
     integration_options.addOption([]const u8, "h3_interop_tool_path", b.getInstallPath(.bin, "h3_interop_tool"));
 
-    integration_options.addOption(bool, "acme_experimental", acme_experimental);
     integration_options.addOption(bool, "h2_test_hook_enabled", h2_test_hook);
     integration_options.addOption(bool, "acme_tls_alpn_test_hook_enabled", acme_tls_alpn_test_hook);
 
@@ -531,7 +524,7 @@ pub fn build(b: *std.Build) void {
         "generic proxy response cache collapses concurrent misses to one origin fill (#934)",
         "h3interop.cache_fill_reset releases waiter and unrelated QUIC request progresses before owner (#934)",
         "h3interop.rfc9220.gateway",
-        "documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)",
+        "documented automatic-HTTPS config example validates on general builds and fails closed on appliance (#837)",
     };
     const integration_smoke_step = b.step("test-integration-smoke", "Run the curated PR-smoke live-process integration subset (#945), including deterministic H1/H3 cache-collapse acceptance; fails closed if any named case matches nothing");
     for (integration_smoke_filters) |filter_name| {
@@ -590,27 +583,20 @@ pub fn build(b: *std.Build) void {
         integration_h2_transport_smoke_step.dependOn(&run_integration_h2_transport_smoke_tests.step);
     }
 
-    // #945: the focused ACME-experimental smoke case for ordinary PRs --
-    // the real HTTP-01 issuance -> CA-verified native TLS listener
-    // acceptance test -- instead of the full `test-integration
-    // -Dacme-experimental` suite (see ci.yml's `acme-experimental-integration`
-    // job). Pair with `test-acme -Dacme-experimental` for the unit side.
+    // #945: the focused ACME smoke cases for ordinary PRs -- real HTTP-01
+    // issuance -> CA-verified native TLS listener, synthetic TLS-ALPN-01
+    // negotiation, and documented config-example validation -- instead of
+    // running the full `test-integration` suite twice (see ci.yml's ACME
+    // job). Pair with `test-acme` for the unit side.
     const integration_acme_smoke_filters = &[_][]const u8{
         "automatic HTTPS (#884): a live HTTP-01 issuance activates a CA-verified TLS listener",
         "native TLS listener negotiates RFC 8737 TLS-ALPN-01 for a seeded challenge and closes without HTTP dispatch (#939)",
-        "documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)",
+        "documented automatic-HTTPS config example validates on general builds and fails closed on appliance (#837)",
     };
-    const integration_acme_smoke_step = b.step("test-integration-acme-smoke", "Run the focused ACME-experimental PR-smoke case (#945): a live HTTP-01 issuance activating a CA-verified native TLS listener; requires -Dacme-experimental and fails closed without it or if the filter matches nothing");
-    if (!acme_experimental or !acme_tls_alpn_test_hook) {
-        // The target case checks `integration_options.acme_experimental` at
-        // runtime and calls `return error.SkipZigTest` when it's unset, so
-        // the #944 compiled-test-inventory zero-match guard below cannot see
-        // this case: the filter still matches a real named test, which still
-        // compiles and "passes" by skipping -- exactly the "skipped/success"
-        // false-green #945 forbids for a curated smoke selection. Check the
-        // flag directly instead of relying on the runtime skip to surface.
-        const missing_acme_experimental = b.addFail("test-integration-acme-smoke requires -Dacme-experimental -Dacme-tls-alpn-test-hook; its target cases otherwise skip or cannot activate the test-only TLS-ALPN challenge");
-        integration_acme_smoke_step.dependOn(&missing_acme_experimental.step);
+    const integration_acme_smoke_step = b.step("test-integration-acme-smoke", "Run the focused ACME PR-smoke cases (#945): live HTTP-01 issuance, TLS-ALPN-01 negotiation, and config-example validation; requires -Dacme-tls-alpn-test-hook and fails closed without it or if any filter matches nothing");
+    if (!acme_tls_alpn_test_hook) {
+        const missing_acme_tls_alpn_hook = b.addFail("test-integration-acme-smoke requires -Dacme-tls-alpn-test-hook; its TLS-ALPN-01 target case otherwise skips without activating the test-only challenge");
+        integration_acme_smoke_step.dependOn(&missing_acme_tls_alpn_hook.step);
     } else {
         // Guard every curated case independently.  An aggregate probe could
         // still pass when one of the filters was renamed or removed.

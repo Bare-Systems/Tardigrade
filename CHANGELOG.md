@@ -2,32 +2,55 @@
 
 All notable user-facing changes to Tardigrade are documented here.
 
-## [Unreleased]
+## [0.10.0] - 2026-12-31
+
+Native Automatic HTTPS release: pure-Zig ACME certificate management
+(account lifecycle, HTTP-01, native TCP TLS-ALPN-01, multi-SNI order groups,
+durable atomic activation, and automatic renewal) is now promoted to `stable`
+for the `general` TLS profile and included in standard release binaries
+without any experimental build flag. Automatic certificate management remains
+opt-in via operator configuration, and the `appliance` TLS profile continues
+to fail closed.
 
 ### Added
 
-- **Experimental multi-SNI ACME TLS-ALPN-01 (`acme-tls/1`) integration (#940 / #836).**
-  Behind `-Dacme-experimental` (general TLS profile only; still off by default
-  in release builds), `TARDIGRADE_TLS_ACME_CHALLENGES` now accepts
-  `http-01`, `tls-alpn-01`, or both comma-separated in preference order without
-  duplicates, enforcing strict no-fallback outside the configured policy.
-  `src/acme/groups.zig` adds `ChallengeType`/`ChallengePolicy` and
-  defense-in-depth duplicate rejection; `src/acme/orders.zig` and
-  `src/acme_renewal.zig` drive binding-scoped RFC 8737 challenge activation and
-  cleanup via the existing native TCP TLS registry (never UDP/H3);
-  `src/edge_gateway.zig` skips binding the HTTP-01 listener when only
-  `tls-alpn-01` is configured without `https_redirect`; and
-  `scripts/interop/run-acme-local-ca.sh a6` adds real Pebble TLS-ALPN-01
-  multi-SNI interoperability verification.
+- **Native Automatic HTTPS (ACME) promoted to stable on the `general` TLS
+  profile (#759, #836, #837).** Standard `general`-profile release binaries
+  now include the pure-Zig ACME client and automatic-HTTPS runtime with no
+  `-Dacme-experimental` flag required (`automatic_https` /
+  `TARDIGRADE_TLS_AUTOMATIC_HTTPS` defaults to `false`). The `appliance`
+  profile continues to reject automatic HTTPS fail-closed with exit code 2.
+  Added runnable `examples/automatic-https/` configuration validated by
+  `scripts/validate-examples.sh`.
+- **Multi-SNI ACME TLS-ALPN-01 (`acme-tls/1`) integration (#940 / #836).**
+  `TARDIGRADE_TLS_ACME_CHALLENGES` accepts `http-01`, `tls-alpn-01`, or both
+  comma-separated in preference order without duplicates, enforcing strict
+  no-fallback outside the configured policy. `src/acme/groups.zig` adds
+  `ChallengeType`/`ChallengePolicy` and defense-in-depth duplicate rejection;
+  `src/acme/orders.zig` and `src/acme_renewal.zig` drive binding-scoped
+  RFC 8737 challenge activation and cleanup via the existing native TCP TLS
+  registry (never UDP/H3); `src/edge_gateway.zig` skips binding the HTTP-01
+  listener when only `tls-alpn-01` is configured without `https_redirect`; and
+  `scripts/interop/run-acme-local-ca.sh a6` verifies real Pebble TLS-ALPN-01
+  multi-SNI interoperability (validated in run `52991751774` on `b30da1189`:
+  222/222 passing with mandatory HTTP/3 coverage).
 
 ### Changed
 
-- **ACME local-CA release gate (#837).** A retained, dispatchable/weekly
-  independent Pebble A3–A6 matrix now runs the real experimental `tardi`
-  binary and uploads only redacted JSON/JUnit evidence. The configuration,
-  dependency policy, support matrix, and release checklist now accurately
-  describe native automatic HTTPS as experimental and default-off; this does
-  not promote it to a shipped/stable feature.
+- **Removed the `-Dacme-experimental` build gate (#837).** Standard
+  `general`-profile builds (`zig build`, release archives, DEB/RPM) now ship
+  opt-in Automatic HTTPS directly, and `tardi version` no longer emits
+  `acme-experimental=...`. `scripts/verify-release-identity.sh` accepts both
+  legacy and new `general`-profile release identities while rejecting
+  `acme-experimental=true` and `acme-renewal-test-hook=true`.
+- **ACME local-CA release gate (#837).** `.github/workflows/acme-local-ca.yml`
+  runs the independent Pebble A3–A6 matrix with mandatory HTTP/3 verification
+  and uploads only redacted JSON/JUnit evidence. A3 and A4 now execute against
+  the unmodified standard binary (no test hooks); A5 and A6 continue to use
+  only `-Dacme-renewal-test-hook` for deterministic clock offsets.
+- **CI job rename.** Renamed `acme-experimental-integration` to
+  `acme-integration` in `.github/workflows/ci.yml` and dropped
+  `-Dacme-experimental` from its test invocations.
 - GitHub Actions now cache the complete Zig 0.16.0 distribution separately
   from build artifacts, verify pinned official checksums on every install,
   and support configurable HTTPS fallback mirrors, including Cloudflare R2.
@@ -40,6 +63,11 @@ All notable user-facing changes to Tardigrade are documented here.
   coverage on x86_64 and ARM64); retain direct manual macOS validation and both
   native macOS release artifact builders. Keep the required CI result strict
   for every remaining job and correct workflow shell lint findings.
+
+### Fixed
+
+- Waited for live A6 certificate publication before running identity checks in
+  the independent Pebble harness (#837, #994).
 
 ## [0.9.1] - 2026-11-06
 

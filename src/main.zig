@@ -143,25 +143,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // (#379): operators and release audits verify from this line
             // which backend a binary was built with. Every supported
             // production build is native-only (#649) -- there is no
-            // foreign-implementation backend left to report. `commit` and
-            // `acme-experimental` let an external harness (e.g. #941's
-            // independent-CA interop script) confirm a given binary was
-            // actually built from a specific source commit with a specific
-            // build option, rather than trusting an arbitrary executable
-            // bit on a possibly stale/differently-configured artifact.
+            // foreign-implementation backend left to report. `commit` lets an
+            // external harness (e.g. #941's independent-CA interop script)
+            // confirm a given binary was actually built from a specific source
+            // commit, rather than trusting an arbitrary executable bit on a
+            // possibly stale/differently-configured artifact. Test-only build
+            // hooks are surfaced explicitly so release audits reject them.
             if (build_options.acme_renewal_test_hook_enabled) {
-                try stdout.print("{s} (tls-profile={s}, tls-backend=native, commit={s}, acme-experimental={}, acme-renewal-test-hook=true)\n", .{
+                try stdout.print("{s} (tls-profile={s}, tls-backend=native, commit={s}, acme-renewal-test-hook=true)\n", .{
                     http.SERVER_VERSION,
                     build_options.tls_profile,
                     build_options.commit,
-                    build_options.acme_experimental,
                 });
             } else {
-                try stdout.print("{s} (tls-profile={s}, tls-backend=native, commit={s}, acme-experimental={})\n", .{
+                try stdout.print("{s} (tls-profile={s}, tls-backend=native, commit={s})\n", .{
                     http.SERVER_VERSION,
                     build_options.tls_profile,
                     build_options.commit,
-                    build_options.acme_experimental,
                 });
             }
             try stdout.flush();
@@ -523,14 +521,13 @@ fn environmentRequestsValidate() bool {
     return std.mem.eql(u8, env, "1") or std.ascii.eqlIgnoreCase(env, "true");
 }
 
-/// `tardi acme-account` (#832): bootstrap the ACME account only. Experimental
-/// builds (`-Dacme-experimental`) on the general profile; everything else
-/// reports why it is unavailable.
+/// `tardi acme-account` (#832): bootstrap the ACME account only. Supported on
+/// the general TLS profile; appliance-profile builds fail closed.
 fn executeAcmeAccountCommandOrExit(allocator: std.mem.Allocator, options: CommonOptions) !void {
     var stderr_buf: [2048]u8 = undefined;
     var stderr = compat.stderrWriter(&stderr_buf);
-    if (!build_options.acme_experimental or edge_config.is_appliance_tls_profile) {
-        try stderr.print("error: acme-account requires a general-profile build compiled with -Dacme-experimental; automatic HTTPS remains disabled in default release artifacts\n", .{});
+    if (edge_config.is_appliance_tls_profile) {
+        try stderr.print("error: acme-account requires the general TLS profile; automatic HTTPS is unsupported on the appliance profile\n", .{});
         try stderr.flush();
         std.process.exit(EXIT_CONFIG_INVALID);
     }

@@ -412,24 +412,25 @@ CURL=/opt/homebrew/opt/curl/bin/curl scripts/interop/run-h1-h2-mtls-interop.sh  
 
 ## #941: independent local-CA ACME shipping-gateway harness
 
-`run-acme-local-ca.sh` runs the real `tardi run` binary (`-Dacme-experimental`,
-general profile) against the upstream **Pebble** RFC 8555 test CA, pinned by
-digest and started as a separate Docker container -- not `src/acme/fake_ca.zig`
-or `src/acme/live_ca_server.zig`, which back the existing in-tree component
-suites (`src/acme/orders_tests.zig`, `src/acme/live_http01_tests.zig`,
-`tests/integration.zig`'s `acme-experimental` cases). Pebble's own HTTP-01
-validation request reaches the real shipping `acme_http01_listener.Listener`
-over the Docker bridge (`--add-host NAME:host-gateway`); there is no shared
-code between the CA and the system under test.
+`run-acme-local-ca.sh` runs the real `tardi run` binary (standard general TLS
+profile; no `-Dacme-experimental` flag) against the upstream **Pebble** RFC 8555
+test CA, pinned by digest and started as a separate Docker container -- not
+`src/acme/fake_ca.zig` or `src/acme/live_ca_server.zig`, which back the
+existing in-tree component suites (`src/acme/orders_tests.zig`,
+`src/acme/live_http01_tests.zig`, `tests/integration.zig`'s ACME cases).
+Pebble's own HTTP-01 validation request reaches the real shipping
+`acme_http01_listener.Listener` over the Docker bridge (`--add-host
+NAME:host-gateway`); there is no shared code between the CA and the system
+under test.
 
 Modes: `a3 | a4 | a5 | a6 | all`. All four modes are implemented:
 
 ```sh
-./scripts/zig-build -Dacme-experimental
+./scripts/zig-build
 scripts/interop/run-acme-local-ca.sh a3
 scripts/interop/run-acme-local-ca.sh a4
 
-./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook
+./scripts/zig-build -Dacme-renewal-test-hook
 scripts/interop/run-acme-local-ca.sh a5
 scripts/interop/run-acme-local-ca.sh a6
 ```
@@ -489,7 +490,7 @@ consistency (`source_sha`, `mode`, `started_at`, non-empty `cases`, totals, and
 with a worst-first top-level `h3_evidence` rollup, and aggregates the per-mode
 JSON results so resources or stale passes never leak across modes.
 
-`a5` (#835) runs `tardi` built with `-Dacme-experimental -Dacme-renewal-test-hook`
+`a5` (#835) runs `tardi` built with `-Dacme-renewal-test-hook`
 (a compile-time-gated, test-only injectable clock offset and bounded wake
 interval; off by default and never set for release builds) against Pebble behind
 a local TLS fault-injection proxy (`PEBBLE_AUTHZREUSE=0`,
@@ -510,7 +511,7 @@ HTTP-01 challenge, expired certificate + unreachable CA fail-closed behavior
 without hot retries, and secret-redaction scans across all gateway outputs and
 metrics snapshots.
 
-`a6` (#836 / #940) drives `tardi run` (`-Dacme-experimental -Dacme-renewal-test-hook`,
+`a6` (#836 / #940) drives `tardi run` (`-Dacme-renewal-test-hook`,
 general profile) with `TARDIGRADE_TLS_ACME_CHALLENGES` against Pebble behind a
 local CA fault/challenge-filter proxy and a raw TCP bridge (zero TLS mutation)
 forwarding `tlsPort` straight to the shipping native TLS 1.3 listener. It

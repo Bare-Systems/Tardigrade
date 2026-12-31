@@ -129,7 +129,7 @@ class CIPlatformPolicy(unittest.TestCase):
         """.split()))
         self.assertEqual(smoke, set("""
             mode format lint dependency-audit test websocket-reactor test-general-native-tls
-            examples security integration-test acme-experimental-integration h3-mtls-interop h1-h2-mtls-interop
+            examples security integration-test acme-integration h3-mtls-interop h1-h2-mtls-interop
         """.split()))
         self.assertEqual(optional, {"dependency-review"})
         self.assertEqual(env["PR_JOBS"], "dependency-review")

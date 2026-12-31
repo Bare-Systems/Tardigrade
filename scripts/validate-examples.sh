@@ -63,6 +63,16 @@ check "tls-termination" \
     "TARDIGRADE_TLS_KEY_PATH=$FIXTURE_KEY" \
     "TARDIGRADE_UPSTREAM_BASE_URL=http://127.0.0.1:8080"
 
+acme_state_dir="$(mktemp -d "${TMPDIR:-/tmp}/tardigrade-example-acme.XXXXXX")"
+trap 'rm -rf "$acme_state_dir"' EXIT
+chmod 700 "$acme_state_dir"
+check "automatic-https" \
+    examples/automatic-https/tardigrade.conf \
+    "TARDIGRADE_TLS_ACME_STATE_DIR=$acme_state_dir" \
+    "TARDIGRADE_TLS_ACME_DIRECTORY_URL=https://127.0.0.1:14000/dir" \
+    "TARDIGRADE_TLS_ACME_HTTP01_LISTEN=127.0.0.1:18080" \
+    "TARDIGRADE_LISTEN_PORT=18443"
+
 check "virtual-hosts" \
     examples/virtual-hosts/tardigrade.conf
 

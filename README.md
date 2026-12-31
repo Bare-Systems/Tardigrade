@@ -110,6 +110,9 @@ tardi version
   for safe connection drops, and bounded streaming for larger transfers.
 - TLS termination for stable HTTP/1.1 and HTTP/2 over TCP, plus native
   HTTP/3/QUIC over UDP.
+- Native Automatic HTTPS (ACME) on the general TLS profile — opt-in issuance,
+  multi-SNI management, HTTP-01 and TCP TLS-ALPN-01 challenges, durable atomic
+  activation, and automatic renewal with zero external TLS dependencies.
 - Hot reloads and graceful drain behavior for operator-managed deployments.
 - Structured access logs, request IDs, W3C `traceparent` forwarding, and
   Prometheus metrics at `/status/metrics` by default.
@@ -118,11 +121,11 @@ tardi version
 - Native packaging with release archives, DEB/RPM packages, service files,
   checksums, SBOMs, and provenance attestation.
 
-The stable Core v1 contract covers the documented HTTP/1.1, HTTP/2, and
-HTTP/3/QUIC edge paths. WebSocket/SSE, ACME, FastCGI, uWSGI, SCGI, memcached,
-and BearClaw-specific flows exist in-tree, but they are not all stable Core v1
-surfaces. Check the [support matrix](docs/SUPPORT_MATRIX.md) before depending
-on a specific feature.
+The stable Core v1 contract covers the documented HTTP/1.1, HTTP/2,
+HTTP/3/QUIC, and opt-in Automatic HTTPS (general TLS profile) edge paths.
+WebSocket/SSE, FastCGI, uWSGI, SCGI, memcached, and BearClaw-specific flows
+exist in-tree, but they are not all stable Core v1 surfaces. Check the
+[support matrix](docs/SUPPORT_MATRIX.md) before depending on a specific feature.
 
 ## More info
 

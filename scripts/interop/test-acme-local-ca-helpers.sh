@@ -2078,13 +2078,17 @@ assert_eq "a5 missing tap tokens scan rc" "$rc" "1"
 
 # record_tardi_metadata parses profile/experimental/hook into write_results.
 reset_cleanup_globals
-record_tardi_metadata "0.6.0 (tls-profile=general, tls-backend=native, commit=abc123, acme-experimental=true, acme-renewal-test-hook=true)"
+record_tardi_metadata "0.10.0 (tls-profile=general, tls-backend=native, commit=abc123, acme-renewal-test-hook=true)"
 assert_eq "metadata profile" "$tardi_profile" "general"
-assert_eq "metadata acme_experimental" "$tardi_acme_experimental" "true"
+assert_eq "metadata acme_experimental default false" "$tardi_acme_experimental" "false"
 assert_eq "metadata renewal_test_hook" "$tardi_renewal_test_hook" "true"
 reset_cleanup_globals
-record_tardi_metadata "0.6.0 (tls-profile=general, tls-backend=native, commit=abc123, acme-experimental=true)"
+record_tardi_metadata "0.10.0 (tls-profile=general, tls-backend=native, commit=abc123)"
 assert_eq "metadata renewal_test_hook default false" "$tardi_renewal_test_hook" "false"
+assert_eq "metadata acme_experimental default false (standard)" "$tardi_acme_experimental" "false"
+reset_cleanup_globals
+record_tardi_metadata "0.9.1 (tls-profile=general, tls-backend=native, commit=abc123, acme-experimental=true)"
+assert_eq "metadata legacy acme_experimental parsed" "$tardi_acme_experimental" "true"
 
 # validate-acme-results.py enforces exact SHA, metadata, counts, JUnit, and required H3.
 val_dir="$tmp/validate-results"
@@ -2103,7 +2107,7 @@ def write_mode(m, h3_status, hook=True):
         "source_sha": sha,
         "pebble_image": img,
         "profile": "general",
-        "acme_experimental": True,
+        "acme_experimental": False,
         "renewal_test_hook": hook,
         "zig_version": "0.16.0",
         "os": "Linux x86_64",
@@ -2151,16 +2155,16 @@ import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
 d["h3_evidence_by_mode"]["a5"]["status"] = "verified"
-d["acme_experimental"] = False
+d["acme_experimental"] = True
 json.dump(d, open(p, "w"))
 PY
 python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
-assert_eq "validator rejects non-experimental metadata" "$rc" "1"
+assert_eq "validator rejects experimental metadata" "$rc" "1"
 python3 - "$val_dir/all-results.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
-d["acme_experimental"] = True
+d["acme_experimental"] = False
 json.dump(d, open(p, "w"))
 PY
 python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?

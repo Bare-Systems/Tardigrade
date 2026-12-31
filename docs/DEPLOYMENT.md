@@ -24,9 +24,10 @@ Read this guide alongside:
   that trigger it.
 - [Observability](OBSERVABILITY.md) — logging and metrics fields in detail.
 - [Support matrix](SUPPORT_MATRIX.md) — the stable/experimental contract.
-- [ACME automatic HTTPS](ACME_AUTOMATIC_HTTPS.md) — experimental
-  (`-Dacme-experimental`, general profile only) design, recovery, and evidence
-  map; see the [copy/paste staging example](CONFIGURATION.md#experimental-automatic-https-example).
+- [ACME automatic HTTPS](ACME_AUTOMATIC_HTTPS.md) — native automatic HTTPS
+  (stable on the general TLS profile, opt-in via configuration) design,
+  recovery, and evidence map; see the
+  [copy/paste staging example](CONFIGURATION.md#automatic-https-example).
 - [packaging/README.md](../packaging/README.md) — what's actually built and
   published (DEB/RPM/archives) versus local-build-only (Docker).
 - [examples/production-baseline/](../examples/production-baseline/README.md)
@@ -535,15 +536,17 @@ See [examples/production-baseline/](../examples/production-baseline/README.md)
 for a config-level pre-production checklist covering TLS, HSTS, and rate
 limiting values.
 
-## Experimental automatic HTTPS (ACME)
+## Automatic HTTPS (ACME)
 
-Native automatic HTTPS stays **experimental and default-off** behind
-`-Dacme-experimental` (general TLS profile only). Default release artifacts and
-the `appliance` profile reject `automatic_https` / `acme_*` settings at
-config validation (`tardi check`).
+Native automatic HTTPS is **stable** on the `general` TLS profile and included
+in standard release binaries with no special build flag. It remains **opt-in**
+(`automatic_https` defaults to `false`). The `appliance` profile rejects
+`automatic_https` / `acme_*` settings fail-closed at config validation
+(`tardi check`).
 
-- **Configuration example:** use the
-  [experimental automatic-HTTPS example](CONFIGURATION.md#experimental-automatic-https-example)
+- **Configuration example:** use
+  [examples/automatic-https/](../examples/automatic-https/README.md) or the
+  [automatic-HTTPS example](CONFIGURATION.md#automatic-https-example)
   with DNS and public TCP ports 80/443 reachable for every listed name, and
   start with the CA staging directory (staging certificates are not publicly
   trusted).

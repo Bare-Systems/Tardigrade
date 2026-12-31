@@ -141,8 +141,10 @@ def validate_mode_json(
 
     if data.get("profile") != "general":
         fail(f"{json_path}: profile {data.get('profile')!r} != 'general'")
-    if data.get("acme_experimental") is not True:
-        fail(f"{json_path}: acme_experimental {data.get('acme_experimental')!r} != True")
+    if data.get("acme_experimental") is not False:
+        fail(f"{json_path}: acme_experimental {data.get('acme_experimental')!r} != False")
+    if mode in ("a3", "a4") and data.get("renewal_test_hook") is not False:
+        fail(f"{json_path}: renewal_test_hook {data.get('renewal_test_hook')!r} != False for standard binary mode")
     if mode in ("a5", "a6", "all") and data.get("renewal_test_hook") is not True:
         fail(f"{json_path}: renewal_test_hook {data.get('renewal_test_hook')!r} != True")
 

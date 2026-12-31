@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Independent local-CA shipping-gateway ACME acceptance harness (#941).
 #
-# Drives the real `tardi run` binary (built with `-Dacme-experimental`,
-# general TLS profile) through a genuinely independent RFC 8555 server --
+# Drives the real `tardi run` binary (standard general TLS profile build; no
+# `-Dacme-experimental` flag) through a genuinely independent RFC 8555 server --
 # the upstream Pebble test CA, pinned by digest and run as a *separate
 # process* (a Docker container) -- rather than any in-tree Zig CA logic.
 # `src/acme/fake_ca.zig` and `src/acme/live_ca_server.zig` are never used
 # here: those back the existing component/composition suites
 # (`src/acme/orders_tests.zig`, `src/acme/live_http01_tests.zig`,
-# `tests/integration.zig`'s `acme-experimental` cases), which this harness
+# `tests/integration.zig`'s ACME cases), which this harness
 # is deliberately independent evidence *on top of*, not a replacement for.
 #
 # Pebble's own HTTP-01 validation connection reaches a small logging/holding
@@ -32,9 +32,9 @@
 #
 # usage: scripts/interop/run-acme-local-ca.sh <a3|a4|a5|a6|all>
 #   TARDI_BIN                 gateway binary (default zig-out/bin/tardi;
-#                              must be built with -Dacme-experimental)
-#   TARDI_A5_BIN              optional override for a5 (must be built with
-#                              -Dacme-experimental -Dacme-renewal-test-hook)
+#                              standard general-profile build with no test hooks)
+#   TARDI_A5_BIN              optional override for a5/a6 (built with
+#                              -Dacme-renewal-test-hook only)
 #   PEBBLE_IMAGE               pinned Pebble image reference (default below)
 #   ACME_INTEROP_RESULTS_DIR   where JSON/JUnit evidence is written
 #                              (default <repo>/.zig-cache/acme-interop)
@@ -154,7 +154,7 @@ prof = re.search(r'tls-profile=([a-zA-Z0-9_-]+)', text)
 exp = re.search(r'acme-experimental=(true|false)', text)
 hook = re.search(r'acme-renewal-test-hook=(true|false)', text)
 print(prof.group(1) if prof else "unknown")
-print(exp.group(1) if exp else "null")
+print(exp.group(1) if exp else "false")
 print(hook.group(1) if hook else "false")
 PY
 )"
@@ -900,33 +900,37 @@ run_a3() {
   # --- build (or verify) the exact shipping binary under test ------------
   # An executable bit alone proves nothing about which commit or build
   # options produced it: whatever happened to sit at zig-out/bin/tardi (or
-  # wherever TARDI_BIN points) could be stale, or built without
-  # -Dacme-experimental, while this JSON evidence still records the
-  # current `git rev-parse HEAD`. The default path always rebuilds from
-  # the current worktree; a TARDI_BIN override is assumed to be a
-  # deliberately prepared artifact, so it skips the rebuild but is still
-  # required to prove its own commit/acme-experimental provenance below.
+  # wherever TARDI_BIN points) could be stale or compiled with test hooks,
+  # while this JSON evidence still records the current `git rev-parse HEAD`.
+  # The default path always rebuilds from the current worktree; a TARDI_BIN
+  # override is assumed to be a deliberately prepared standard artifact, so
+  # it skips the rebuild but is still required to prove its commit/profile
+  # provenance below.
   if [ -z "${TARDI_BIN:-}" ]; then
-    if ! (cd "$root" && with_timeout 180 ./scripts/zig-build -Dacme-experimental) >"$work/build.log" 2>&1; then
-      bad "a3: prerequisites" "bounded experimental build failed or timed out: $(tail -20 "$work/build.log")"
+    if ! (cd "$root" && with_timeout 180 ./scripts/zig-build) >"$work/build.log" 2>&1; then
+      bad "a3: prerequisites" "bounded standard build failed or timed out: $(tail -20 "$work/build.log")"
       return
     fi
   fi
   if [ ! -x "$tardi" ]; then
-    bad "a3: prerequisites" "gateway binary not found/executable at $tardi -- build with: ./scripts/zig-build -Dacme-experimental"
+    bad "a3: prerequisites" "gateway binary not found/executable at $tardi -- build with: ./scripts/zig-build"
     return
   fi
   local head_sha version_out
   head_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
   version_out="$("$tardi" version 2>/dev/null)"
   case "$version_out" in
-    *"commit=${head_sha}"*"acme-experimental=true"*) ;;
+    *"acme-experimental=true"* | *"acme-renewal-test-hook=true"*)
+      bad "a3: prerequisites" "$tardi unexpectedly reports an experimental or renewal-hook flag (tardi version: '${version_out}'); a3 requires the standard general-profile binary"
+      return
+      ;;
+    *"tls-profile=general, tls-backend=native, commit=${head_sha}"*) ;;
     *)
-      bad "a3: prerequisites" "$tardi does not prove it was built from this commit with -Dacme-experimental (tardi version: '${version_out}'; expected commit=${head_sha} and acme-experimental=true); set TARDI_BIN to a binary built from this exact commit with -Dacme-experimental, or unset TARDI_BIN to let this harness build one"
+      bad "a3: prerequisites" "$tardi does not prove it was built from this commit on the general native profile (tardi version: '${version_out}'; expected tls-profile=general, tls-backend=native, commit=${head_sha}); set TARDI_BIN to a standard binary built from this exact commit, or unset TARDI_BIN to let this harness build one"
       return
       ;;
   esac
-  ok "a3: the gateway binary under test is independently confirmed to be built from this exact commit with -Dacme-experimental"
+  ok "a3: the standard gateway binary under test is independently confirmed to be built from this exact commit with no experimental or test hooks"
   record_tardi_metadata "$version_out"
 
   local h1=tardigrade-acme-a3-one.test
@@ -2454,31 +2458,35 @@ check_tls13_alpn_healthz() {
   return 1
 }
 
-# Verify a `run_a4` target binary matches the exact HEAD commit and was built
-# with `-Dacme-experimental`. Shared by `a3` and `a4`.
+# Verify a `run_a4` target binary matches the exact HEAD commit and is a
+# standard general-profile native build with no experimental or test hooks.
 ensure_tardi_bin() {
   local label="$1" work="$2"
   if [ -z "${TARDI_BIN:-}" ]; then
-    if ! (cd "$root" && with_timeout 180 zig build -Dacme-experimental) >"$work/build.log" 2>&1; then
-      bad "$label: prerequisites" "bounded experimental build failed or timed out; $(log_summary build_log "$work/build.log")"
+    if ! (cd "$root" && with_timeout 180 ./scripts/zig-build) >"$work/build.log" 2>&1; then
+      bad "$label: prerequisites" "bounded standard build failed or timed out; $(log_summary build_log "$work/build.log")"
       return 1
     fi
   fi
   if [ ! -x "$tardi" ]; then
-    bad "$label: prerequisites" "gateway binary not found/executable -- build with: zig build -Dacme-experimental"
+    bad "$label: prerequisites" "gateway binary not found/executable -- build with: ./scripts/zig-build"
     return 1
   fi
   local head_sha version_out
   head_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
   version_out="$("$tardi" version 2>/dev/null)"
   case "$version_out" in
-    *"commit=${head_sha}"*"acme-experimental=true"*) ;;
+    *"acme-experimental=true"* | *"acme-renewal-test-hook=true"*)
+      bad "$label: prerequisites" "gateway binary unexpectedly reports an experimental or renewal-hook flag (version output length=${#version_out})"
+      return 1
+      ;;
+    *"tls-profile=general, tls-backend=native, commit=${head_sha}"*) ;;
     *)
-      bad "$label: prerequisites" "gateway binary does not prove it was built from commit=${head_sha} with -Dacme-experimental (version output length=${#version_out})"
+      bad "$label: prerequisites" "gateway binary does not prove it was built from commit=${head_sha} on the general native profile (version output length=${#version_out})"
       return 1
       ;;
   esac
-  ok "$label: the gateway binary under test is independently confirmed to be built from this exact commit with -Dacme-experimental"
+  ok "$label: the standard gateway binary under test is independently confirmed to be built from this exact commit with no experimental or test hooks"
   record_tardi_metadata "$version_out"
   return 0
 }
@@ -4450,26 +4458,30 @@ ensure_tardi_a5_bin() {
     if [ -x "$root/scripts/zig-build" ]; then
       build_cmd=("$root/scripts/zig-build")
     fi
-    if ! (cd "$root" && with_timeout 180 "${build_cmd[@]}" -Dacme-experimental -Dacme-renewal-test-hook) >"$work/build.log" 2>&1; then
-      bad "$label: prerequisites" "bounded experimental+renewal-hook build failed or timed out; $(log_summary build_log "$work/build.log")"
+    if ! (cd "$root" && with_timeout 180 "${build_cmd[@]}" -Dacme-renewal-test-hook) >"$work/build.log" 2>&1; then
+      bad "$label: prerequisites" "bounded renewal-hook build failed or timed out; $(log_summary build_log "$work/build.log")"
       return 1
     fi
   fi
   if [ ! -x "$bin" ]; then
-    bad "$label: prerequisites" "gateway binary not found/executable at $bin -- build with: ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook"
+    bad "$label: prerequisites" "gateway binary not found/executable at $bin -- build with: ./scripts/zig-build -Dacme-renewal-test-hook"
     return 1
   fi
   local head_sha version_out
   head_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
   version_out="$("$bin" version 2>/dev/null)"
   case "$version_out" in
-    *"commit=${head_sha}"*"acme-experimental=true"*"acme-renewal-test-hook=true"*) ;;
+    *"acme-experimental=true"*)
+      bad "$label: prerequisites" "gateway binary unexpectedly reports acme-experimental=true (version output length=${#version_out})"
+      return 1
+      ;;
+    *"tls-profile=general, tls-backend=native, commit=${head_sha}"*"acme-renewal-test-hook=true"*) ;;
     *)
-      bad "$label: prerequisites" "gateway binary does not prove it was built from commit=${head_sha} with -Dacme-experimental -Dacme-renewal-test-hook (version output length=${#version_out})"
+      bad "$label: prerequisites" "gateway binary does not prove it was built from commit=${head_sha} on the general native profile with -Dacme-renewal-test-hook (version output length=${#version_out})"
       return 1
       ;;
   esac
-  ok "$label: the gateway binary under test is independently confirmed built from this commit with -Dacme-experimental -Dacme-renewal-test-hook"
+  ok "$label: the gateway binary under test is independently confirmed built from this commit on the general native profile with -Dacme-renewal-test-hook"
   record_tardi_metadata "$version_out"
   return 0
 }
@@ -7894,9 +7906,9 @@ PY
     else
       tardi_profile="mixed"
     fi
-    if [ "$sub_exp" = "true" ] && [ "$tardi_acme_experimental" != "false" ]; then
+    if [ "$sub_exp" = "true" ]; then
       tardi_acme_experimental="true"
-    elif [ "$sub_exp" = "false" ]; then
+    elif [ "$sub_exp" = "false" ] && [ "$tardi_acme_experimental" = "null" ]; then
       tardi_acme_experimental="false"
     fi
     if [ "$sub_hook" = "true" ]; then

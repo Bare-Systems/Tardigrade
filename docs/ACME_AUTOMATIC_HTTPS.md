@@ -3,13 +3,16 @@
 Started as phase **A1** of epic #759 (under #773), this document now records
 the native ACME design, implementation boundaries, and release evidence.
 
-> **Status: experimental, not shipped.** A general-profile build compiled
-> with `-Dacme-experimental` drives native account creation, issuance,
-> activation, persistence, renewal, multi-SNI, and HTTP-01/TLS-ALPN-01.
-> Default release artifacts and the appliance profile reject
-> `TARDIGRADE_TLS_ACME_ENABLED=true` at config validation. The A7 gate retains
-> independent Pebble evidence and keeps the public maturity at
-> `experimental`; it does not promote this feature to stable.
+> **Status: stable on the `general` TLS profile (opt-in, v0.10.0).** Standard
+> `general`-profile release binaries include native account creation, issuance,
+> activation, persistence, renewal, multi-SNI, and HTTP-01/TLS-ALPN-01 with no
+> experimental build flag. Automatic certificate management remains **opt-in**
+> (`automatic_https` / `TARDIGRADE_TLS_AUTOMATIC_HTTPS` defaults to `false`).
+> The `appliance` profile continues to reject `TARDIGRADE_TLS_ACME_ENABLED=true`
+> fail-closed at config validation. Independent Pebble A3–A6 release-gate
+> evidence with mandatory HTTP/3 coverage passed on `b30da1189`
+> ([run 52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774),
+> 222/222 passing, `h3_evidence=verified`).
 
 Contents: [1 History](#1-history-and-reuse-rule) ·
 [2 Audit](#2-audit-of-current-code) ·
@@ -107,7 +110,7 @@ implementation/evidence map is in §10.5–§10.6 and the A7 release gate below.
 | Certificate/key/domain verification before activation | `pki.x509`, `pki.identity`, appliance key-binding precedent | A4 |
 | Atomic activation with uninterrupted connections | `ReloadableProvider` | A4 (G2) |
 | Renewal with backoff and restart recovery | none | A5 |
-| TLS-ALPN-01 and multi-SNI | Native RFC 8737 `acme-tls/1` challenge certs, ClientHello selector, per-group order wiring, and Pebble `a6` harness (experimental behind `-Dacme-experimental`, TCP TLS only) | A6 (#836 / #940) |
+| TLS-ALPN-01 and multi-SNI | Native RFC 8737 `acme-tls/1` challenge certs, ClientHello selector, per-group order wiring, and Pebble `a6` harness (stable on `general` profile, TCP TLS only) | A6 (#836 / #940) |
 | No foreign TLS/crypto in production | `docs/TLS_DEPENDENCY_POLICY.md` mechanical gate | all; A7 re-verifies |
 | Deterministic CI without a real CA | none | §11, A7 |
 | Observability without secret leakage | metrics/log infrastructure | §9, A2–A5 |
@@ -158,7 +161,7 @@ muscle memory keep working.
 | `TARDIGRADE_TLS_ACME_ACCOUNT_KEY_PATH` | `acme_account_key_path` | path | `<state_dir>/account.key` | Override only for operators who pre-provision a key. |
 | `TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH` | `acme_ca_bundle_path` | path | `""` | Trust anchors used to verify the **ACME directory server**. Empty uses the system bundle. Required for private/test CAs. Loaded before privilege drop (§9.3). Never affects downstream client verification. |
 | `TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY` | `acme_renew_days_before_expiry` | u32 | `30` | Renewal window; `1..=60`, and must be less than the certificate lifetime (§5.5). |
-| `TARDIGRADE_TLS_ACME_CHALLENGES` | `acme_challenges` | enum CSV | `http-01` | `http-01`, `tls-alpn-01`, or both comma-separated in preference order (`http-01,tls-alpn-01`, `tls-alpn-01,http-01`). Experimental (`-Dacme-experimental`, general profile only); `tls-alpn-01` is native TCP TLS only, never UDP/H3. No fallback to unconfigured challenge types. |
+| `TARDIGRADE_TLS_ACME_CHALLENGES` | `acme_challenges` | enum CSV | `http-01` | `http-01`, `tls-alpn-01`, or both comma-separated in preference order (`http-01,tls-alpn-01`, `tls-alpn-01,http-01`). General profile only; `tls-alpn-01` is native TCP TLS only, never UDP/H3. No fallback to unconfigured challenge types. |
 | `TARDIGRADE_TLS_ACME_EAB_KID` / `_EAB_HMAC_KEY_PATH` | `acme_eab_*` | | unset | External account binding. **Out of scope for A2–A7**; reserved so the grammar does not change later. Set → config error until implemented. |
 | `TARDIGRADE_TLS_ACME_HTTP01_LISTEN` | `acme_http01_listen` | `host:port` | `0.0.0.0:80` | Dedicated challenge listener (§8.0). Required (and cannot overlap the main listener) when `http-01` or `https_redirect` is enabled; not bound in `tls-alpn-01`-only mode with redirect off. Startup-fixed. |
 | `TARDIGRADE_TLS_HTTPS_REDIRECT` | `https_redirect` | bool | `false` | Optional HTTP→HTTPS redirect (§8.3). Only valid with `automatic_https`. |
@@ -241,17 +244,16 @@ permission bits. Existing keys are never rewritten or loosened.
 4. Profile gate (§4.6).
 5. Interaction rules (§4.7).
 
-The general profile accepts this configuration only with the build-time
-`acme_experimental` option; it remains off in release artifacts. The appliance
-profile and every build without that option fail with
-`UnsupportedNativeTlsConfiguration`. A7 retains independent local-CA evidence
-and documents the experimental boundary; it does not change the release gate.
+The `general` TLS profile accepts this configuration in standard release
+binaries (no experimental build flag needed); `automatic_https` remains
+opt-in (`false` by default). The `appliance` profile fails closed with
+`UnsupportedNativeTlsConfiguration`.
 
 ### 4.6 Profile behavior
 
 | Profile | Behavior |
 | --- | --- |
-| `general` | Experimental when compiled with `-Dacme-experimental`; default release artifacts reject it. |
+| `general` | **Stable (opt-in)** in standard release binaries; `automatic_https` defaults to `false`. |
 | `appliance` | **Unsupported, fail closed**, unchanged. The appliance contract is exactly one operator-provisioned Ed25519 identity with a required `TARDIGRADE_TLS_SERVER_NAME` (`docs/BARE_APPLIANCE_TLS.md`); ACME issues ECDSA P-256 leaves and manages a dynamic bundle set. Supporting it would be a separate product decision with its own issue, not an extension of this track. The existing `tls_acme_enabled` rejection and its test stay. |
 
 ### 4.7 Manual certificate interaction
@@ -841,12 +843,11 @@ Behavior worth knowing:
   `acme_http01_listen` (§8.0) is validated as of #881 (§10.2). Still open for
   later phases: `https_redirect` (A4), and the §4.7 overlap rule with manual
   SNI certificates (A4).
-- `acme_experimental` (`zig build -Dacme-experimental`, off by default and for
-  release artifacts) is the §4.5 build gate. Only general-profile builds with
-  it accept the validated opt-in, and `tardi acme-account` is the sole
-  consumer: it opens the state dir, loads trust anchors, and creates or loads
-  the account, then stops. `tardi run` refuses ACME-enabled configs in every
-  build; nothing issues or activates a certificate.
+- Build-gate history: during A2–A7 development, `acme_experimental`
+  (`-Dacme-experimental`) gated incremental slices before release readiness.
+  As of v0.10.0, that flag is removed and native Automatic HTTPS is built into
+  standard `general`-profile binaries (opt-in via config; `appliance` remains
+  fail-closed).
 - `TlsDialer` owns a retained trust-anchor reference for its lifetime.
 - The atomic write path checks `close()` and has a `close_file` fault point.
 - State-directory ownership (effective uid) and mode are validated on the
@@ -1052,9 +1053,9 @@ Behavior worth knowing:
 ### 10.6 A6 as implemented (#836 / #932 / #938 / #939 / #940)
 
 A6 extends automatic HTTPS to multiple independent `;`-delimited SNI order
-groups and native TCP TLS `tls-alpn-01` (`acme-tls/1`, RFC 8737) behind
-`-Dacme-experimental` (default off, general TLS profile only; stable promotion
-remains gated on #837/#759). No second scheduler or certificate store is added:
+groups and native TCP TLS `tls-alpn-01` (`acme-tls/1`, RFC 8737), promoted to
+`stable` on the `general` TLS profile in v0.10.0 (opt-in via config; `appliance`
+remains fail-closed). No second scheduler or certificate store is added:
 A6 reuses the serialized `acme_renewal.Worker` (#835), atomic
 persist-before-publish `acme.activate` (#834), and the existing native TCP
 `sni_provider.ReloadableProvider` (never `h3_credential_provider` / UDP HTTP/3).
@@ -1118,18 +1119,19 @@ zig fmt --check build.zig src/ tests/
 shellcheck scripts/interop/run-acme-local-ca.sh scripts/interop/test-acme-local-ca-helpers.sh
 bash scripts/interop/test-acme-local-ca-helpers.sh
 
-# Pure-Zig experimental ACME, renewal/config, full suite & gateway smoke
-./scripts/zig-build test-acme -Dacme-experimental --summary all --error-style verbose --test-timeout 60s
-./scripts/zig-build test -Dacme-experimental --summary all --test-timeout 60s
-./scripts/zig-build test-integration-acme-smoke -Dacme-experimental -Dacme-tls-alpn-test-hook --summary all --error-style verbose --test-timeout 60s
-./scripts/zig-build test-exe-filtered -Dacme-experimental -Dacme-renewal-test-hook -Dexe-test-filter="multi-SNI TLS-ALPN-01" --summary all --test-timeout 60s
+# Pure-Zig ACME, renewal/config, full suite & gateway smoke
+./scripts/zig-build test-acme --summary all --error-style verbose --test-timeout 60s
+./scripts/zig-build test --summary all --test-timeout 60s
+./scripts/zig-build test-integration-acme-smoke -Dacme-tls-alpn-test-hook --summary all --error-style verbose --test-timeout 60s
+./scripts/zig-build test-exe-filtered -Dacme-renewal-test-hook -Dexe-test-filter="multi-SNI TLS-ALPN-01" --summary all --test-timeout 60s
 
-# Independent local-CA (Pebble) shipping-gateway A6 suite
+# Independent local-CA (Pebble) shipping-gateway suite
 # (requires Docker and non-root user; ACME_REQUIRE_H3=1 requires HTTP/3-capable curl)
-./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook --summary all
-ACME_REQUIRE_H3=1 scripts/interop/run-acme-local-ca.sh a6
-# Or run all modes with aggregated H3 evidence:
-scripts/interop/run-acme-local-ca.sh all
+# A3/A4 use the standard binary (no test hooks); A5/A6 use -Dacme-renewal-test-hook.
+mkdir -p .zig-cache
+./scripts/zig-build --summary all && cp zig-out/bin/tardi .zig-cache/tardi-standard
+./scripts/zig-build -Dacme-renewal-test-hook --summary all && cp zig-out/bin/tardi .zig-cache/tardi-a5
+TARDI_BIN=.zig-cache/tardi-standard TARDI_A5_BIN=.zig-cache/tardi-a5 ACME_REQUIRE_H3=1 scripts/interop/run-acme-local-ca.sh all
 ```
 
 ### 10.7 Final A7 and epic acceptance reconciliation (#837, #833–#836, #759)
@@ -1148,97 +1150,101 @@ scripts/interop/run-acme-local-ca.sh all
   ([run 52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070)).
   The pinned Pebble CA and static HTTP/3 `curl` live exclusively inside
   `scripts/interop/` (outside the shipping build graph).
-- **Explicit maturity decision (default-off / `experimental`):**
-  Merging PR #993 **does not** enable automatic HTTPS in default release
-  artifacts or promote it beyond `experimental` in `docs/SUPPORT_MATRIX.md`.
-  Only a general-profile build compiled with `-Dacme-experimental` accepts
-  validated `automatic_https` / `acme_*` configs; default releases and the
-  `appliance` profile fail closed with exit code 2.
-- **Workflow-dispatch status:** `.github/workflows/acme-local-ca.yml` requires
-  `ACME_REQUIRE_H3=1` by default (and unconditionally on schedule), provisions
-  a SHA-256-pinned HTTP/3-capable `curl` with OpenSSL `%{certs}` support
-  (`scripts/interop/install-h3-curl-ci.sh`, verifying the binary SHA-256 before
-  executing it and rejecting symlinks), disables core dumps (`ulimit -c 0`), and
-  validates `{a3,a4,a5,a6,all}-results.{json,junit.xml}` (including UTC
-  `started_at`, `zig_version`/`os` provenance, aggregate `(name, status, detail)`
-  equality, and JUnit case parity) via `scripts/interop/validate-acme-results.py`.
-  PR #993 is implementation-only (`Refs #837`); because this new workflow is
-  not yet on `main`, an exact-HEAD `workflow_dispatch` artifact link is
-  **blocked / pending post-merge dispatch**; do **not** close #837 (or #836 /
-  #759) until that workflow run publishes a verified H3 artifact.
+- **Explicit maturity decision (stable on `general`, opt-in; v0.10.0):**
+  Following the verified A3–A6 independent Pebble release-gate run
+  ([52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774)
+  on `b30da11892a068c9ce03195d3f3e0c85f2ec7e1c`, 222/222 passing with
+  `h3_evidence=verified` across `a4`, `a5`, `a6`, and `all`), native Automatic
+  HTTPS is promoted to `stable` in `docs/SUPPORT_MATRIX.md` for the `general`
+  TLS profile and included in standard release binaries without
+  `-Dacme-experimental`. Automatic certificate management remains opt-in
+  (`automatic_https` defaults to `false`), and the `appliance` profile fails
+  closed with exit code 2.
+- **Retained release-gate artifact:** `.github/workflows/acme-local-ca.yml`
+  requires `ACME_REQUIRE_H3=1` by default (and unconditionally on schedule),
+  provisions a SHA-256-pinned HTTP/3-capable `curl` with OpenSSL `%{certs}`
+  support (`scripts/interop/install-h3-curl-ci.sh`), disables core dumps
+  (`ulimit -c 0`), and validates `{a3,a4,a5,a6,all}-results.{json,junit.xml}`
+  via `scripts/interop/validate-acme-results.py`.
+  Verified pre-promotion artifact `acme-local-ca-52991751774`
+  (`sha256:786005e4c081acbb59799639a773539074ba3c43ad0c00bb67575cadab61a74d`,
+  `source_sha=b30da11892a068c9ce03195d3f3e0c85f2ec7e1c`,
+  `pebble_image=ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef`,
+  `zig_version=0.16.0`, `os=Linux x86_64`, `a3=28`, `a4=70`, `a5=36`, `a6=88`,
+  `all=222/0`, `h3_evidence=verified`).
 
 #### Per-checkbox acceptance map
 
-Status legend: **pass** = verified by in-tree tests/CI on HEAD or merged
-ancestor; **blocked** = awaiting retained exact-HEAD `acme-local-ca.yml`
-`workflow_dispatch` artifact (with `ACME_REQUIRE_H3=1`) on `main`.
+Status legend: **pass** = verified by in-tree tests/CI and retained
+`acme-local-ca.yml` artifact [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774)
+(with `ACME_REQUIRE_H3=1`, `a3=28`, `a4=70`, `a5=36`, `a6=88`, `all=222/0`).
 
 ##### #833 (A3 — order lifecycle and HTTP-01, merged PR #989 `65de0bb73`)
 
 | Original checkbox | Test / command | Result | Commit / artifact |
 | --- | --- | --- | --- |
-| 1. Independent local ACME server completes HTTP-01 issuance through shipping `tardi` | `scripts/interop/run-acme-local-ca.sh a3`; `src/acme/live_http01_tests.zig` (`ACME A3 (#883 P1): live issuance through a real independent TLS CA and the real gateway listener succeeds end to end`) | pass (unit/live CA); blocked (retained workflow artifact) | `65de0bb73` / PR #989; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 2. Non-challenge requests retain normal route/auth/redirect semantics | `src/http/acme_http01_listener.zig` (`Listener serves a managed host's live challenge for GET and HEAD, fails closed otherwise (#881)`); `run-acme-local-ca.sh a3` | pass (unit); blocked (retained workflow artifact) | `65de0bb73` / PR #989; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 3. Rejected/expired/incorrect challenge, invalid identifier, bad CSR, stuck authz, CA downtime bounded with cleanup/no secret leak | `src/acme/orders_tests.zig` (`... invalid authorization fails closed...`, `... authorization polling times out...`, `... rejected CSR (badCSR) fails...`); `src/acme/live_http01_tests.zig` (`... TTL ... 404s after it expires...`, `... key authorization mismatch...`); `run-acme-local-ca.sh a3` (`check_logs_for_secrets`) | pass (unit/live CA); blocked (retained workflow artifact) | `65de0bb73` / PR #989; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 4. Concurrent multi-host orders cannot cross-serve tokens, overwrite active certs, or leak challenge state | `src/acme/live_http01_tests.zig` (`... a live token never cross-serves to a sibling managed host`, `ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one fails and the other succeeds`) | pass | `65de0bb73` / PR #989; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 5. Unit tests for state transitions + live integration + malformed/fuzzed CA responses | `src/acme/orders_tests.zig` (`... malformed authorization/new-order response fails closed`, `... oversized certificate response is rejected`); `src/acme/json_limits.zig` (`fuzz: ACME: bounded JSON admission and typed parse stay leak-free`); `src/acme/client_tests.zig` (`fuzz: ACME: untrusted directory documents...`, `fuzz: ACME: arbitrary account response bodies...`); `src/acme/live_http01_tests.zig` (`... malformed JSON from the real independent TLS CA...`) | pass | `65de0bb73` / PR #989; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 6. No silent automatic retry on errors requiring a fresh order/challenge | `src/acme/client_tests.zig` (`badNonce is retried with the fresh nonce within a finite budget`, `persistent badNonce fails after exactly the retry budget`, `a zero retry budget makes one attempt`); `src/acme/orders_tests.zig` (`... invalid order after finalize fails closed`) | pass | `65de0bb73` / PR #989; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
+| 1. Independent local ACME server completes HTTP-01 issuance through shipping `tardi` | `scripts/interop/run-acme-local-ca.sh a3`; `src/acme/live_http01_tests.zig` (`ACME A3 (#883 P1): live issuance through a real independent TLS CA and the real gateway listener succeeds end to end`) | pass | `65de0bb73` / PR #989; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (`a3`: 28/28) |
+| 2. Non-challenge requests retain normal route/auth/redirect semantics | `src/http/acme_http01_listener.zig` (`Listener serves a managed host's live challenge for GET and HEAD, fails closed otherwise (#881)`); `run-acme-local-ca.sh a3` | pass | `65de0bb73` / PR #989; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 3. Rejected/expired/incorrect challenge, invalid identifier, bad CSR, stuck authz, CA downtime bounded with cleanup/no secret leak | `src/acme/orders_tests.zig`; `src/acme/live_http01_tests.zig`; `run-acme-local-ca.sh a3` (`check_logs_for_secrets`) | pass | `65de0bb73` / PR #989; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 4. Concurrent multi-host orders cannot cross-serve tokens, overwrite active certs, or leak challenge state | `src/acme/live_http01_tests.zig` (`... a live token never cross-serves to a sibling managed host`, `ACME A3 (#833): concurrent distinct-hostname orders stay isolated when one fails and the other succeeds`) | pass | `65de0bb73` / PR #989; CI `test-acme` [52991706919](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991706919) |
+| 5. Unit tests for state transitions + live integration + malformed/fuzzed CA responses | `src/acme/orders_tests.zig`; `src/acme/json_limits.zig` (`fuzz: ACME: ...`); `src/acme/client_tests.zig` (`fuzz: ACME: ...`); `src/acme/live_http01_tests.zig` | pass | `65de0bb73` / PR #989; CI `test-acme` [52991706919](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991706919) |
+| 6. No silent automatic retry on errors requiring a fresh order/challenge | `src/acme/client_tests.zig` (`badNonce is retried...`); `src/acme/orders_tests.zig` (`... invalid order after finalize fails closed`) | pass | `65de0bb73` / PR #989; CI `test-acme` [52991706919](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991706919) |
 
 ##### #834 (A4 — persist issued certs and atomic activation, merged PR #990 `9dbb86e0d`)
 
 | Original checkbox | Test / command | Result | Commit / artifact |
 | --- | --- | --- | --- |
-| 1. Live shipping server atomically activates A3 cert and serves validated TLS handshake | `tests/integration.zig` (`automatic HTTPS (#884, G11)...`); `scripts/interop/run-acme-local-ca.sh a4` | pass (integration smoke); blocked (retained workflow artifact) | `9dbb86e0d` / PR #990; CI `acme-experimental-integration` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 2. Rotation during concurrent H1/H2 and supported H3 handshakes/connections preserves healthy traffic | `scripts/interop/run-acme-local-ca.sh a4` (with `ACME_REQUIRE_H3=1` verifying `gen1`, `gen2`, manual SNI over H1/H2/H3) | blocked (retained H3 workflow artifact) | `9dbb86e0d` / PR #990; `acme-local-ca.yml` |
-| 3. Interrupted writes, mismatched key/cert/domain, malformed chain, unreadable state, failed reload retain prior identity; restart recovers last committed | `src/acme/activate_tests.zig` (`verifyChain rejects...`, `verifyAndPersist writes a recoverable generation...`, `loadCommitted never promotes...`); `run-acme-local-ca.sh a4` | pass (unit); blocked (retained workflow artifact) | `9dbb86e0d` / PR #990; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 4. Automatic-HTTPS redirect and HTTP-01 coexist with negative routing tests | `src/http/acme_http01_listener.zig` (`Listener's optional https_redirect (#884, design §8.3)...`, `... non-default HTTPS port...`); `run-acme-local-ca.sh a4` | pass (unit); blocked (retained workflow artifact) | `9dbb86e0d` / PR #990; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 5. Secrets securely stored/wiped and absent from logs/config dumps; bounded observability labels | `src/acme/client_tests.zig` (`secrets and CA text never appear in state files or diagnostics`); `run-acme-local-ca.sh a4` (`check_logs_for_secrets`) | pass (unit); blocked (retained workflow artifact) | `9dbb86e0d` / PR #990; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 6. Deterministic integration tests cover generation pinning, atomic replacement, manual-cert coexistence, restart | `src/acme_activation.zig` (`verifyAndPersist + loadManagedBundleSet + prepareReloadFromBundles...`, `recoverFromDisk publishes a manual SNI-only identity...`); `run-acme-local-ca.sh a4` | pass (unit); blocked (retained workflow artifact) | `9dbb86e0d` / PR #990; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
+| 1. Live shipping server atomically activates A3 cert and serves validated TLS handshake | `tests/integration.zig` (`automatic HTTPS (#884, G11)...`); `scripts/interop/run-acme-local-ca.sh a4` | pass | `9dbb86e0d` / PR #990; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (`a4`: 70/70) |
+| 2. Rotation during concurrent H1/H2 and supported H3 handshakes/connections preserves healthy traffic | `scripts/interop/run-acme-local-ca.sh a4` (`ACME_REQUIRE_H3=1` verifying `gen1`, `gen2`, manual SNI over H1/H2/H3) | pass | `9dbb86e0d` / PR #990; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (`h3_evidence=verified`, 5 H3 probes) |
+| 3. Interrupted writes, mismatched key/cert/domain, malformed chain, unreadable state, failed reload retain prior identity; restart recovers last committed | `src/acme/activate_tests.zig`; `run-acme-local-ca.sh a4` | pass | `9dbb86e0d` / PR #990; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 4. Automatic-HTTPS redirect and HTTP-01 coexist with negative routing tests | `src/http/acme_http01_listener.zig`; `run-acme-local-ca.sh a4` | pass | `9dbb86e0d` / PR #990; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 5. Secrets securely stored/wiped and absent from logs/config dumps; bounded observability labels | `src/acme/client_tests.zig`; `run-acme-local-ca.sh a4` (`check_logs_for_secrets`) | pass | `9dbb86e0d` / PR #990; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 6. Deterministic integration tests cover generation pinning, atomic replacement, manual-cert coexistence, restart | `src/acme_activation.zig`; `run-acme-local-ca.sh a4` | pass | `9dbb86e0d` / PR #990; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
 
 ##### #835 (A5 — automatic renewal scheduler, bounded backoff, restart recovery, merged PR #991 `7457dfbb0`)
 
 | Original checkbox | Test / command | Result | Commit / artifact |
 | --- | --- | --- | --- |
-| 1. Deterministic fake-clock tests cover not-yet-due, due, overlapping/reload, near-expiry, expired, success | `src/acme/renewal_policy.zig` and `src/acme_renewal.zig` tests via `./scripts/zig-build test-acme -Dacme-experimental` | pass | `7457dfbb0` / PR #991; CI `test-acme` [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 2. Simulated CA outage, rate limiting, rejected order, corrupt state, persistence/activation failure retain last valid cert and schedule bounded retries | `src/acme_renewal.zig` tests; `run-acme-local-ca.sh a5` (429/`Retry-After`, authz fail, corrupt `renewal.json`, non-root `chmod 500 generations/`, expired+outage) | pass (unit); blocked (retained workflow artifact) | `7457dfbb0` / PR #991; `acme-local-ca.yml` |
-| 3. Restart and hot reload restore state, avoid duplicate overlapping renewals; graceful shutdown settles active attempts | `tests/integration.zig` (`ACME automatic renewal scheduler (#835 A5)...`); `run-acme-local-ca.sh a5` (`SIGHUP` overlap, `SIGTERM` mid-challenge `<5s`, restart recovery during outage) | pass (integration); blocked (retained workflow artifact) | `7457dfbb0` / PR #991; `acme-local-ca.yml` |
-| 4. Successful renewals activate atomically through A4 while established H1/H2/H3 connections retain prior generations | `run-acme-local-ca.sh a5` (`A -> B -> C` with pinned H1/H2 + `ACME_REQUIRE_H3=1` probes on `genA`, `genB`, `genC`) | blocked (retained H3 workflow artifact) | `7457dfbb0` / PR #991; `acme-local-ca.yml` |
-| 5. Renewal status/next attempt/expiry/failure observable without key/token/hostname explosion | `run-acme-local-ca.sh a5` (`check_a5_renewal_metrics`, mandatory immediate `genA`/`genB`/`genC` + `account.key` + `extract_tap_tokens_and_auths` scan in `check_logs_for_secrets`); helper regressions in `scripts/interop/test-acme-local-ca-helpers.sh` | pass (helper regressions); blocked (retained workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
-| 6. Local CA integration verifies multiple successive rotations and restart recovery; docs cover limits/recovery | `run-acme-local-ca.sh a5` (`A -> B -> C` + restart recovery); `docs/ACME_AUTOMATIC_HTTPS.md` §10.5–10.6, `docs/DEPLOYMENT.md` | pass (docs); blocked (retained workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
+| 1. Deterministic fake-clock tests cover not-yet-due, due, overlapping/reload, near-expiry, expired, success | `src/acme/renewal_policy.zig` and `src/acme_renewal.zig` tests via `./scripts/zig-build test-acme` | pass | `7457dfbb0` / PR #991; CI [52991706919](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991706919) |
+| 2. Simulated CA outage, rate limiting, rejected order, corrupt state, persistence/activation failure retain last valid cert and schedule bounded retries | `src/acme_renewal.zig` tests; `run-acme-local-ca.sh a5` (429/`Retry-After`, authz fail, corrupt `renewal.json`, non-root `chmod 500 generations/`, expired+outage) | pass | `7457dfbb0` / PR #991; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (`a5`: 36/36) |
+| 3. Restart and hot reload restore state, avoid duplicate overlapping renewals; graceful shutdown settles active attempts | `tests/integration.zig` (`ACME automatic renewal scheduler (#835 A5)...`); `run-acme-local-ca.sh a5` (`SIGHUP` overlap, `SIGTERM` mid-challenge `<5s`, restart recovery during outage) | pass | `7457dfbb0` / PR #991; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 4. Successful renewals activate atomically through A4 while established H1/H2/H3 connections retain prior generations | `run-acme-local-ca.sh a5` (`A -> B -> C` with pinned H1/H2 + `ACME_REQUIRE_H3=1` probes on `genA`, `genB`, `genC`) | pass | `7457dfbb0` / PR #991; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (`h3_evidence=verified`, 3 H3 probes) |
+| 5. Renewal status/next attempt/expiry/failure observable without key/token/hostname explosion | `run-acme-local-ca.sh a5` (`check_a5_renewal_metrics`, mandatory immediate `genA`/`genB`/`genC` + `account.key` + `extract_tap_tokens_and_auths` scan in `check_logs_for_secrets`); helper regressions | pass | `b30da1189` / PR #994; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 6. Local CA integration verifies multiple successive rotations and restart recovery; docs cover limits/recovery | `run-acme-local-ca.sh a5` (`A -> B -> C` + restart recovery); `docs/ACME_AUTOMATIC_HTTPS.md` §10.5–10.6, `docs/DEPLOYMENT.md` | pass | `b30da1189` / PR #994; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
 
-##### #836 (A6 — multi-SNI managed identities and TLS-ALPN-01 — **OPEN**, reconciled separately)
+##### #836 (A6 — multi-SNI managed identities and TLS-ALPN-01)
 
 | Original checkbox | Test / command | Result | Commit / artifact |
 | --- | --- | --- | --- |
-| 1. Two+ independently managed SNI hostnames issued, selected, and renewed in one process without leakage/downtime | `src/acme_renewal.zig` (`multi-SNI TLS-ALPN-01 (#940): two independent groups issue distinct certs via the ALPN registry with zero residue`); `run-acme-local-ca.sh a6` | pass (unit); blocked (retained workflow artifact) | `bbb384893` / PR #992; §10.6 |
-| 2. Independent local ACME peer completes TLS-ALPN-01 through shipping listener; negatives (wrong SNI, wrong/no ALPN, expired/cancelled, concurrent, normal HTTPS) | `src/acme/tls_alpn_identity.zig`, `src/acme/orders_tests.zig`, `run-acme-local-ca.sh a6` Phase 1–2 (hold/drop bridge, 8 parallel probes, `state_expiry`) | pass (unit); blocked (retained workflow artifact) | `bbb384893` / PR #992; §10.6 |
-| 3. Temporary challenge creds never replace active identity, stay handshake-safe, and wipe/retire on completion/fail/reload | `src/acme/tls_alpn_identity.zig` (`deinit wipes the key...`, `unauthorized leases are rejected, wiped...`, `ABA`); `run-acme-local-ca.sh a6` Phase 6 secret scan | pass (unit); blocked (retained workflow artifact) | `bbb384893` / PR #992; §10.6 |
-| 4. Explicit config validation and docs define challenge selection, listener requirements, precedence, profile limits | `src/edge_config.zig`; `docs/CONFIGURATION.md`; `docs/ACME_AUTOMATIC_HTTPS.md` §10.6; `docs/DEPLOYMENT.md` | pass | PR #993 HEAD |
-| 5. Multi-SNI issuance/rotation/restart and native TLS paths pass deterministic integration/interop | `run-acme-local-ca.sh a6` (Phases 2–5, H1/H2/H3 with `ACME_REQUIRE_H3=1`) | blocked (retained H3 workflow artifact) | `bbb384893` / PR #992; `acme-local-ca.yml` |
-| 6. Reuse existing TLS/PKI primitives without foreign production TLS dependencies | `src/acme_test_root.zig` (`ACME implementation stays behind the native compat boundary (#832)`); CI `Production dependency audit (Linux)` | pass | `bbb384893` / PR #992; CI [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
+| 1. Two+ independently managed SNI hostnames issued, selected, and renewed in one process without leakage/downtime | `src/acme_renewal.zig` (`multi-SNI TLS-ALPN-01 (#940)...`); `run-acme-local-ca.sh a6` | pass | `b30da1189` / PR #994; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (`a6`: 88/88) |
+| 2. Independent local ACME peer completes TLS-ALPN-01 through shipping listener; negatives (wrong SNI, wrong/no ALPN, expired/cancelled, concurrent, normal HTTPS) | `src/acme/tls_alpn_identity.zig`, `src/acme/orders_tests.zig`, `run-acme-local-ca.sh a6` Phase 1–2 (hold/drop bridge, 8 parallel probes, `state_expiry`) | pass | `b30da1189` / PR #994; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 3. Temporary challenge creds never replace active identity, stay handshake-safe, and wipe/retire on completion/fail/reload | `src/acme/tls_alpn_identity.zig` (`deinit wipes the key...`, `unauthorized leases are rejected, wiped...`, `ABA`); `run-acme-local-ca.sh a6` Phase 6 secret scan | pass | `b30da1189` / PR #994; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 4. Explicit config validation and docs define challenge selection, listener requirements, precedence, profile limits | `src/edge_config.zig`; `docs/CONFIGURATION.md`; `docs/ACME_AUTOMATIC_HTTPS.md` §10.6; `docs/DEPLOYMENT.md`; `examples/automatic-https/` | pass | v0.10.0 release PR |
+| 5. Multi-SNI issuance/rotation/restart and native TLS paths pass deterministic integration/interop | `run-acme-local-ca.sh a6` (Phases 2–5, H1/H2/H3 with `ACME_REQUIRE_H3=1`) | pass | `b30da1189` / PR #994; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (`h3_evidence=verified`, 4 H3 probes) |
+| 6. Reuse existing TLS/PKI primitives without foreign production TLS dependencies | `src/acme_test_root.zig` (`ACME implementation stays behind the native compat boundary (#832)`); CI `Production dependency audit (Linux)` | pass | `b30da1189`; CI [52991706919](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991706919) |
 
 ##### #837 (A7 — release gate)
 
 | Original checkbox | Test / command | Result | Commit / artifact |
 | --- | --- | --- | --- |
-| 1. Native shipping binary obtains, activates, persists, and renews test ACME cert with no foreign shipping TLS/crypto backend | `run-acme-local-ca.sh all`; `src/acme_test_root.zig`; CI `Production dependency audit (Linux)` | pass (audit/unit); blocked (retained workflow artifact) | PR #993 HEAD; CI [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) |
-| 2. HTTP-01 and supported TLS-ALPN-01, single-/multi-host, and safe rotation pass independent local-CA and client interop | `ACME_REQUIRE_H3=1 scripts/interop/run-acme-local-ca.sh all` via `.github/workflows/acme-local-ca.yml` | blocked (workflow not yet dispatched on `main`) | PR #993 HEAD; `acme-local-ca.yml` |
-| 3. Failure scenarios preserve last valid credential; no private material leaks to logs, metrics, crash artifacts, or test outputs | `ulimit -c 0`; `run-acme-local-ca.sh a5` immediate `genA`/`genB`/`genC` + `account.key` + mandatory `extract_tap_tokens_and_auths` scan; `run-acme-local-ca.sh a6` scan; helper regressions in `test-acme-local-ca-helpers.sh` | pass (helper regressions); blocked (retained workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
-| 4. Tests explicitly fail against at least one deliberate broken issuance/activation fixture on the real gateway/TLS path | `run-acme-local-ca.sh a5` Phase 0b (`state-broken` + CA proxy `corrupt_cert` mode requiring `wait_tardi_serving_cert` and `verify_sni_chain_and_identity` to exit nonzero and leave `current` absent) | pass (wired); blocked (retained workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
-| 5. Restart/reload, H1/H2/H3 claimed behavior, and listener/profile limits verified; unsupported combinations fail clearly | `tests/integration.zig` (`documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)` wired into both `integration_acme_smoke_filters` and `integration_smoke_filters` in `build.zig`, `native TLS listener check rejects ACME on native builds even without credentials`); `run-acme-local-ca.sh all` with `ACME_REQUIRE_H3=1` | pass (config/profile gate); blocked (retained H3 workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
-| 6. Docs and `docs/SUPPORT_MATRIX.md` claim only validated maturity; no stable promotion solely from unit tests | `docs/SUPPORT_MATRIX.md` (`experimental`), `docs/TLS_DEPENDENCY_POLICY.md`, `docs/CONFIGURATION.md`, `docs/DEPLOYMENT.md`, `docs/RELEASE_CHECKLIST.md`, `CHANGELOG.md` | pass | PR #993 HEAD |
-| 7. Existing manual TLS, reload, and downstream interop suites continue to pass | CI [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) (`Integration tests`, `H1/H2 mTLS interop`, `H3 mTLS interop`, `Test general profile native TLS listener`) | pass (rerun on final PR HEAD required) | `32896c7b3` (re-check on new HEAD) |
+| 1. Native shipping binary obtains, activates, persists, and renews test ACME cert with no foreign shipping TLS/crypto backend | `run-acme-local-ca.sh all`; `src/acme_test_root.zig`; CI `Production dependency audit (Linux)` | pass | `b30da1189` / Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) + v0.10.0 release PR rerun |
+| 2. HTTP-01 and supported TLS-ALPN-01, single-/multi-host, and safe rotation pass independent local-CA and client interop | `ACME_REQUIRE_H3=1 scripts/interop/run-acme-local-ca.sh all` via `.github/workflows/acme-local-ca.yml` | pass | Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (222/222, `h3_evidence=verified`) |
+| 3. Failure scenarios preserve last valid credential; no private material leaks to logs, metrics, crash artifacts, or test outputs | `ulimit -c 0`; `run-acme-local-ca.sh a5`/`a6` secret scans; helper regressions in `test-acme-local-ca-helpers.sh` | pass | Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 4. Tests explicitly fail against at least one deliberate broken issuance/activation fixture on the real gateway/TLS path | `run-acme-local-ca.sh a5` Phase 0b (`state-broken` + CA proxy `corrupt_cert`) | pass | Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) |
+| 5. Restart/reload, H1/H2/H3 claimed behavior, and listener/profile limits verified; unsupported combinations fail clearly | `tests/integration.zig` (`documented automatic-HTTPS config example validates on general builds and fails closed on appliance (#837)`, `native TLS listener check accepts ACME on general builds and rejects appliance even without credentials`); `run-acme-local-ca.sh all` (`ACME_REQUIRE_H3=1`) | pass | Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) + v0.10.0 release PR |
+| 6. Docs and `docs/SUPPORT_MATRIX.md` claim only validated maturity; no stable promotion solely from unit tests | `docs/SUPPORT_MATRIX.md` (`stable` on `general`, opt-in), `docs/TLS_DEPENDENCY_POLICY.md`, `docs/CONFIGURATION.md`, `docs/DEPLOYMENT.md`, `docs/RELEASE_CHECKLIST.md`, `examples/automatic-https/`, `README.md`, `CHANGELOG.md` | pass | v0.10.0 release PR |
+| 7. Existing manual TLS, reload, and downstream interop suites continue to pass | CI [52991706919](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991706919) (`CI result` success) | pass | `b30da1189` (re-verified on v0.10.0 PR HEAD) |
 
-##### #759 (Parent epic — native ACME and automatic HTTPS — **OPEN**)
+##### #759 (Parent epic — native ACME and automatic HTTPS)
 
 | Epic requirement group | Primary evidence | Status |
 | --- | --- | --- |
 | Native Zig implementation, no OpenSSL/libcrypto (PR #18 behavior restored without reverting PR #654) | `src/acme_test_root.zig`; CI `Production dependency audit (Linux)` | pass |
-| Account create/load/persistence, order lifecycle, HTTP-01, TLS-ALPN-01, multi-SNI | #832–#836 tables above; `test-acme -Dacme-experimental` | pass (unit); blocked (retained workflow artifact) |
-| Durable atomic storage, credential-generation activation without dropping healthy traffic, renewal/backoff | `src/acme/activate_tests.zig`, `src/acme_renewal.zig`, `run-acme-local-ca.sh a4`/`a5`/`a6` | pass (unit); blocked (retained H3 workflow artifact) |
-| Secret handling/zeroization, bounded CA response/retry/nonce handling, fuzz/corpus coverage | `src/acme/json_limits.zig`, `src/acme/transport.zig` (`body size caps...`, `header limits...`), `src/acme/client_tests.zig` (`badNonce` + fuzz), `src/acme/orders_tests.zig` (`oversized certificate response`), `ulimit -c 0` | pass (unit/corpus); blocked (retained workflow artifact) |
-| Operator example, staging URL, optional 308 redirect, fail-closed default/appliance builds, support matrix | `docs/CONFIGURATION.md`, `docs/DEPLOYMENT.md`, `docs/SUPPORT_MATRIX.md`, `tests/integration.zig` (`#837` example smoke) | pass |
-| Independent local-CA release gate with retained H3-verified artifacts | `.github/workflows/acme-local-ca.yml` + `scripts/interop/validate-acme-results.py` | **blocked** (pending first `main` dispatch with `ACME_REQUIRE_H3=1`) |
+| Account create/load/persistence, order lifecycle, HTTP-01, TLS-ALPN-01, multi-SNI | #832–#836 tables above; `test-acme`; Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) | pass |
+| Durable atomic storage, credential-generation activation without dropping healthy traffic, renewal/backoff | `src/acme/activate_tests.zig`, `src/acme_renewal.zig`, Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) (`a4`/`a5`/`a6`) | pass |
+| Secret handling/zeroization, bounded CA response/retry/nonce handling, fuzz/corpus coverage | `src/acme/json_limits.zig`, `src/acme/transport.zig`, `src/acme/client_tests.zig`, `src/acme/orders_tests.zig`, `ulimit -c 0`, Pebble [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) | pass |
+| Operator example, staging URL, optional 308 redirect, fail-closed appliance build, support matrix | `examples/automatic-https/`, `docs/CONFIGURATION.md`, `docs/DEPLOYMENT.md`, `docs/SUPPORT_MATRIX.md`, `tests/integration.zig` | pass |
+| Independent local-CA release gate with retained H3-verified artifacts | `.github/workflows/acme-local-ca.yml` + `scripts/interop/validate-acme-results.py` + run [52991751774](https://github.com/Bare-Systems/Tardigrade/actions/runs/52991751774) | pass |
 
 ## 11. Test plan
 
@@ -1279,13 +1285,12 @@ ancestor; **blocked** = awaiting retained exact-HEAD `acme-local-ca.yml`
 - **Secret hygiene.** A test captures all log and metric output of a full
   issuance and asserts no PEM markers, no nonce, no key authorization, no
   `Authorization`-like material.
-- **Gate tests.** Default release builds (`zig build` without
-  `-Dacme-experimental`) and every `appliance`-profile build continue to reject
+- **Gate tests.** Every `appliance`-profile build continues to reject
   `automatic_https` / `TARDIGRADE_TLS_ACME_ENABLED=true` deterministically with
-  exit code 2. Only general-profile builds explicitly compiled with
-  `-Dacme-experimental` accept validated configurations. Future promotion out of
-  `experimental` / default-off requires a separate policy decision backed by
-  retained `ACME_REQUIRE_H3=1` `acme-local-ca.yml` artifacts.
+  exit code 2. Standard `general`-profile builds accept validated
+  configurations out of the box (opt-in; disabled unless configured), and
+  `scripts/verify-release-identity.sh` rejects test/experimental build flags on
+  release binaries.
 
 ## 12. Open questions
 

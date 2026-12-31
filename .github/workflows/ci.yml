@@ -1264,12 +1264,11 @@ jobs:
   # Keep a dedicated required leg that enables the opt-in and executes the
   # real HTTP-01 -> TLS 1.3 listener acceptance test on every PR.
   # #945: smoke mode runs the full `test-acme` unit suite (already fast) plus
-  # only the focused `test-integration-acme-smoke` issuance/activation case,
-  # instead of blindly rerunning the complete `test-integration
-  # -Dacme-experimental` suite on every PR; full mode is unchanged. ACME's
-  # own full matrix stays a full/release/explicit-dispatch gate.
-  acme-experimental-integration:
-    name: ACME experimental integration
+  # only the focused `test-integration-acme-smoke` cases, instead of rerunning
+  # the complete `test-integration` suite twice on every PR; full mode runs
+  # the full suite with `-Dacme-tls-alpn-test-hook` enabled.
+  acme-integration:
+    name: ACME integration
     needs: mode
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1285,17 +1284,17 @@ jobs:
         with:
           mirrors: ${{ vars.ZIG_DOWNLOAD_MIRRORS }}
 
-      - name: Run experimental ACME unit tests
-        run: zig build test-acme -Dacme-experimental --summary all --error-style verbose
+      - name: Run ACME unit tests
+        run: zig build test-acme --summary all --error-style verbose
 
-      - name: "Run experimental ACME integration tests (smoke: focused issuance case; full: complete suite)"
+      - name: "Run ACME integration tests (smoke: focused cases; full: complete suite)"
         env:
           MODE: ${{ needs.mode.outputs.mode }}
         run: |
           if [ "$MODE" = "full" ]; then
-            zig build test-integration -Dacme-experimental -Dacme-tls-alpn-test-hook --summary all --error-style verbose
+            zig build test-integration -Dacme-tls-alpn-test-hook --summary all --error-style verbose
           else
-            zig build test-integration-acme-smoke -Dacme-experimental -Dacme-tls-alpn-test-hook --summary all --error-style verbose
+            zig build test-integration-acme-smoke -Dacme-tls-alpn-test-hook --summary all --error-style verbose
           fi
 
   # ── Required result ───────────────────────────────────────────────────────────
@@ -1328,7 +1327,7 @@ jobs:
       - h3-resumption-interop
       - tls-conformance-matrix
       - integration-test
-      - acme-experimental-integration
+      - acme-integration
       - h3-mtls-interop
       - h1-h2-mtls-interop
       - linux-release-smoke
@@ -1346,7 +1345,7 @@ jobs:
           MODE: ${{ needs.mode.outputs.mode }}
           SMOKE_JOBS: >-
             mode format lint dependency-audit test websocket-reactor test-general-native-tls
-            examples security integration-test acme-experimental-integration h3-mtls-interop h1-h2-mtls-interop
+            examples security integration-test acme-integration h3-mtls-interop h1-h2-mtls-interop
           # Dependency review is required on PRs and skipped by design elsewhere.
           OPTIONAL_JOBS: dependency-review
           PR_JOBS: dependency-review

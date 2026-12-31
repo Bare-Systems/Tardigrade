@@ -48,14 +48,20 @@ jobs:
           python3 -m py_compile scripts/interop/validate-acme-results.py
           bash scripts/interop/test-acme-local-ca-helpers.sh
 
-      - name: Build experimental gateway with renewal test clock
-        run: ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook --summary all --error-style verbose
+      - name: Build standard gateway (A3/A4) and renewal-hook gateway (A5/A6)
+        run: |
+          mkdir -p "$RUNNER_TEMP/acme-bins"
+          ./scripts/zig-build --summary all --error-style verbose
+          cp zig-out/bin/tardi "$RUNNER_TEMP/acme-bins/tardi-standard"
+          ./scripts/zig-build -Dacme-renewal-test-hook --summary all --error-style verbose
+          cp zig-out/bin/tardi "$RUNNER_TEMP/acme-bins/tardi-a5"
 
       - name: Run independent local-CA matrix
         env:
           ACME_INTEROP_RESULTS_DIR: ${{ github.workspace }}/artifacts/acme-local-ca
           ACME_REQUIRE_H3: ${{ github.event_name == 'schedule' && '1' || (inputs.require_h3 && '1' || '0') }}
-          TARDI_BIN: ${{ github.workspace }}/zig-out/bin/tardi
+          TARDI_BIN: ${{ runner.temp }}/acme-bins/tardi-standard
+          TARDI_A5_BIN: ${{ runner.temp }}/acme-bins/tardi-a5
         run: |
           ulimit -c 0
           scripts/interop/run-acme-local-ca.sh all

@@ -341,10 +341,9 @@ pub const EdgeConfig = struct {
     /// still a later child -- publishes exactly one challenge at startup so
     /// an external TCP client can exercise the real shipping listener's
     /// exclusive `acme-tls/1` negotiation and credential selection
-    /// end-to-end. Only ever read when `tls_acme_enabled` is also set, which
-    /// already requires `-Dacme-experimental` on every non-appliance native
-    /// build (see the `tls_acme_enabled` validation below); empty disables
-    /// it. Never documented as a supported operator-facing directive.
+    /// end-to-end. Only ever read when `tls_acme_enabled` is also set and
+    /// `-Dacme-tls-alpn-test-hook` is enabled (never set in release builds);
+    /// empty disables it. Never documented as a supported operator-facing directive.
     tls_acme_test_tls_alpn_challenge: []const u8,
     /// `TARDIGRADE_TLS_HTTPS_REDIRECT` (directive `https_redirect`, #884,
     /// design §8.3): optional `308` HTTP->HTTPS redirect served by the
@@ -3995,16 +3994,11 @@ fn validateNativeTlsBuildConfig(cfg: *const EdgeConfig) !void {
     // identity and is inert without one.
     try validateAcmeConfig(cfg);
     try validateAcmeManualOverlap(cfg);
-    // The profile gate (§4.6) and the experimental gate (§4.5): enabling
-    // ACME is only accepted by general-profile builds compiled with
-    // `-Dacme-experimental`; `tardi run` activates it for real (#884) once
-    // this gate passes -- `rejectAcmeRuntime`'s blanket "not implemented
-    // yet" refusal, which previously stopped every build here regardless of
-    // this gate, is gone (the whole reason A4 existed was to lift it). The
-    // experimental gate and the default-off release-support claim in
-    // `docs/SUPPORT_MATRIX.md` remain in force after A7 (#837).
-    if (cfg.tls_acme_enabled and (!build_options.acme_experimental or is_appliance_tls_profile)) {
-        logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_ENABLED requires a general-profile build compiled with -Dacme-experimental; default release artifacts and the appliance profile keep automatic HTTPS disabled", .{});
+    // The profile gate (§4.6): native automatic HTTPS is supported on the
+    // `general` TLS profile (opt-in via configuration) and rejected
+    // fail-closed on the `appliance` profile.
+    if (cfg.tls_acme_enabled and is_appliance_tls_profile) {
+        logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_ENABLED is unsupported on the appliance TLS profile; automatic HTTPS is supported on the general profile only", .{});
         return error.UnsupportedNativeTlsConfiguration;
     }
 
@@ -5875,9 +5869,8 @@ test "native-TLS builds reject legacy OpenSSL-only TLS settings one at a time" {
         try std.testing.expectError(error.UnsupportedNativeTlsConfiguration, validateNativeTlsBuildConfig(&cfg));
     }
     {
-        // A fully valid automatic-HTTPS grammar passes validation outright
-        // on an experimental general-profile build (#884); every other
-        // build still hits the final "not supported yet" gate.
+        // A fully valid automatic-HTTPS grammar passes validation on the
+        // general TLS profile and fails closed on the appliance profile.
         var cfg = base;
         var domains = [_][]const u8{"example.com"};
         setValidAcmeForTest(&cfg, &domains);
@@ -5897,11 +5890,10 @@ test "native-TLS builds reject legacy OpenSSL-only TLS settings one at a time" {
     }
 }
 
-/// A valid automatic-HTTPS configuration is rejected by the support gate in
-/// ordinary builds, and accepted (#884: including by `tardi run`, not just
-/// validation) only by general-profile `-Dacme-experimental` builds.
+/// A valid automatic-HTTPS configuration is accepted on the general TLS
+/// profile and rejected fail-closed on the appliance profile.
 fn expectAcmeGateForTest(cfg: *const EdgeConfig) !void {
-    if (build_options.acme_experimental and !is_appliance_tls_profile) {
+    if (!is_appliance_tls_profile) {
         try validateNativeTlsBuildConfig(cfg);
     } else {
         try std.testing.expectError(error.UnsupportedNativeTlsConfiguration, validateNativeTlsBuildConfig(cfg));

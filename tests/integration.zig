@@ -8405,7 +8405,7 @@ test "interop.h2.live-process transport validation: long-lived sessions, REST lo
     // built with `-Dh2-test-hook` (kept out of every default/release
     // build otherwise). `test-integration-h2-transport-smoke` (build.zig)
     // fails the build closed when that flag is missing instead of relying
-    // on this skip to surface, matching the `acme_experimental` convention.
+    // on this skip to surface, matching the ACME TLS-ALPN test hook convention.
     if (!integration_options.h2_test_hook_enabled) return error.SkipZigTest;
     try requireNativeTlsProfile();
     const allocator = std.testing.allocator;
@@ -23828,11 +23828,9 @@ test "native TLS listener rejects unsupported ALPN before HTTP dispatch" {
 }
 
 test "native TLS listener negotiates RFC 8737 TLS-ALPN-01 for a seeded challenge and closes without HTTP dispatch (#939)" {
-    // ACME is never valid on the appliance profile, and enabling it here
-    // (even just to populate the test-only registry seam) requires the same
-    // `-Dacme-experimental` gate every other live ACME integration case does.
+    // ACME is never valid on the appliance profile; the test-only activation
+    // hook still requires `-Dacme-tls-alpn-test-hook`.
     try requireGenericNativeTlsProfile();
-    if (!integration_options.acme_experimental) return error.SkipZigTest;
     if (!integration_options.acme_tls_alpn_test_hook_enabled) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
@@ -25839,7 +25837,7 @@ test "native TLS listener appliance check command validates credentials without 
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, unnamed.term);
 }
 
-test "acme-account bootstraps only in experimental builds and fails closed against an unreachable CA (#832)" {
+test "acme-account bootstraps on general builds, rejects appliance, and fails closed against an unreachable CA (#832)" {
     try requireNativeTlsProfile();
     const allocator = std.testing.allocator;
 
@@ -25874,7 +25872,7 @@ test "acme-account bootstraps only in experimental builds and fails closed again
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
-    if (integration_options.acme_experimental and !std.mem.eql(u8, build_options.tls_profile, "appliance")) {
+    if (!std.mem.eql(u8, build_options.tls_profile, "appliance")) {
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
         try assertContains(result.stdout, "class=transport");
         // The account key was created before the CA was contacted, but no
@@ -25882,11 +25880,11 @@ test "acme-account bootstraps only in experimental builds and fails closed again
         try std.testing.expect(std.mem.indexOf(u8, result.stdout, "PRIVATE KEY") == null);
     } else {
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
-        try assertContains(result.stderr, "-Dacme-experimental");
+        try assertContains(result.stderr, "appliance");
     }
 
-    // `check` validates the grammar: experimental general builds accept it,
-    // every other build rejects the opt-in at the support gate.
+    // `check` validates the grammar: general builds accept it, appliance
+    // builds reject the opt-in at the profile gate.
     const run_result = try std.process.run(allocator, compat.io(), .{
         .argv = &.{ integration_options.tardigrade_bin_path, "check", config_rel },
         .environ_map = &env_map,
@@ -25895,21 +25893,18 @@ test "acme-account bootstraps only in experimental builds and fails closed again
     });
     defer allocator.free(run_result.stdout);
     defer allocator.free(run_result.stderr);
-    const expected_exit: u8 = if (integration_options.acme_experimental and !std.mem.eql(u8, build_options.tls_profile, "appliance")) 0 else 2;
+    const expected_exit: u8 = if (!std.mem.eql(u8, build_options.tls_profile, "appliance")) 0 else 2;
     try std.testing.expectEqual(std.process.Child.Term{ .exited = expected_exit }, run_result.term);
 }
 
-test "native TLS listener check rejects ACME on native builds even without credentials" {
+test "native TLS listener check accepts ACME on general builds and rejects appliance even without credentials" {
     try requireNativeTlsProfile();
-    // -Dacme-experimental builds accept the validated grammar (and refuse to
-    // run it); this test pins the default/release behavior.
-    if (integration_options.acme_experimental) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     // #634 (#641 review): enabling ACME is a request to *obtain*
-    // credentials, so the native capability gate must reject it through the
-    // real `tardi check` path even when no cert/key pair is configured —
-    // it must not become silently inert behind the TLS-files gate.
+    // credentials, so the profile gate must evaluate it through the real
+    // `tardi check` path even when no cert/key pair is configured — it must
+    // not become silently inert behind the TLS-files gate.
     const config_rel = try std.fmt.allocPrint(allocator, ".zig-cache/tardigrade-native-acme-check-{d}.conf", .{compat.nanoTimestamp()});
     defer {
         compat.cwd().deleteFile(config_rel) catch {};
@@ -25936,11 +25931,16 @@ test "native TLS listener check rejects ACME on native builds even without crede
     });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
-    try assertContains(result.stderr, "TARDIGRADE_TLS_ACME_ENABLED");
+    if (std.mem.eql(u8, build_options.tls_profile, "appliance")) {
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+        try assertContains(result.stderr, "TARDIGRADE_TLS_ACME_ENABLED");
+        try assertContains(result.stderr, "appliance");
+    } else {
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    }
 }
 
-test "documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)" {
+test "documented automatic-HTTPS config example validates on general builds and fails closed on appliance (#837)" {
     try requireNativeTlsProfile();
     const allocator = std.testing.allocator;
 
@@ -25999,17 +25999,17 @@ test "documented experimental automatic-HTTPS config example validates only on g
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
-    const expect_accept = integration_options.acme_experimental and !std.mem.eql(u8, build_options.tls_profile, "appliance");
+    const expect_accept = !std.mem.eql(u8, build_options.tls_profile, "appliance");
     const expected_exit: u8 = if (expect_accept) 0 else 2;
     try std.testing.expectEqual(std.process.Child.Term{ .exited = expected_exit }, result.term);
     if (!expect_accept) {
         try assertContains(result.stderr, "TARDIGRADE_TLS_ACME_ENABLED");
-        try assertContains(result.stderr, "-Dacme-experimental");
+        try assertContains(result.stderr, "appliance");
     }
 }
 
-test "automatic HTTPS (#884, G11): a real fresh-start experimental tardi run selects native TLS, never plaintext, before any certificate is issued" {
-    if (!integration_options.acme_experimental or std.mem.eql(u8, build_options.tls_profile, "appliance")) {
+test "automatic HTTPS (#884, G11): a real fresh-start tardi run selects native TLS, never plaintext, before any certificate is issued" {
+    if (std.mem.eql(u8, build_options.tls_profile, "appliance")) {
         return error.SkipZigTest;
     }
     const allocator = std.testing.allocator;
@@ -26069,7 +26069,7 @@ test "automatic HTTPS (#884, G11): a real fresh-start experimental tardi run sel
 }
 
 test "automatic HTTPS (#884): a live HTTP-01 issuance activates a CA-verified TLS listener" {
-    if (!integration_options.acme_experimental or std.mem.eql(u8, build_options.tls_profile, "appliance")) {
+    if (std.mem.eql(u8, build_options.tls_profile, "appliance")) {
         return error.SkipZigTest;
     }
     const allocator = std.testing.allocator;
@@ -26348,7 +26348,7 @@ test "automatic HTTPS (#884): a live HTTP-01 issuance activates a CA-verified TL
 }
 
 test "automatic HTTPS validates ACME-only native listener protocol and TLS restrictions (#929 review)" {
-    if (!integration_options.acme_experimental or std.mem.eql(u8, build_options.tls_profile, "appliance")) {
+    if (std.mem.eql(u8, build_options.tls_profile, "appliance")) {
         return error.SkipZigTest;
     }
     const allocator = std.testing.allocator;
@@ -26409,7 +26409,7 @@ test "automatic HTTPS validates ACME-only native listener protocol and TLS restr
 }
 
 test "ACME automatic renewal scheduler (#835 A5): the live scheduler auto-rotates a managed group with no manual trigger, surviving a SIGHUP overlap, with pinned H1/H2 connections kept alive, while a second group is left untouched" {
-    if (!integration_options.acme_experimental or std.mem.eql(u8, build_options.tls_profile, "appliance")) {
+    if (std.mem.eql(u8, build_options.tls_profile, "appliance")) {
         return error.SkipZigTest;
     }
     const allocator = std.testing.allocator;
@@ -26810,7 +26810,7 @@ test "ACME automatic renewal scheduler (#835 A5): the live scheduler auto-rotate
 }
 
 test "ACME automatic renewal scheduler (#835 A5): a CA rate limit on an automatic renewal preserves the old certificate, applies a bounded floor, and the floor survives a restart" {
-    if (!integration_options.acme_experimental or std.mem.eql(u8, build_options.tls_profile, "appliance")) {
+    if (std.mem.eql(u8, build_options.tls_profile, "appliance")) {
         return error.SkipZigTest;
     }
     const allocator = std.testing.allocator;

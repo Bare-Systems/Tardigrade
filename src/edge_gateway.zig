@@ -391,8 +391,8 @@ pub fn run(cfg: *edge_config.EdgeConfig) !void {
     // shipping binary that happens to have this env var set or inherited
     // could still attach. Gating the whole wiring behind `-Dh2-test-hook`
     // (default off) keeps it out of the compiled binary entirely for every
-    // default/release build, the same comptime-flag convention
-    // `build_options.acme_experimental` already uses elsewhere in this file.
+    // default/release build, the same comptime-flag convention used for
+    // other test-only hooks in this file.
     if (build_options.h2_test_hook_enabled and h2TestSessionHookRequested()) {
         const hook_ctx = try state_allocator.create(ChurnSessionHookCtx);
         hook_ctx.* = ChurnSessionHookCtx.init(state_allocator, H2_TEST_ONLY_SESSION_PATH);

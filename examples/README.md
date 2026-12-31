@@ -16,6 +16,7 @@ is not represented here, check the
 | [static-file-server](static-file-server/README.md) | Serve static files over plain HTTP. |
 | [reverse-proxy](reverse-proxy/README.md) | Proxy all requests to a local application. |
 | [tls-termination](tls-termination/README.md) | Terminate HTTPS and forward plain HTTP to an upstream. |
+| [automatic-https](automatic-https/README.md) | Obtain, persist, activate, and renew TLS certificates automatically via ACME (general profile, opt-in). |
 | [virtual-hosts](virtual-hosts/README.md) | Route multiple hostnames to different upstreams using server blocks. |
 | [health-checks](health-checks/README.md) | Active upstream health probing with automatic failover. |
 | [rate-limiting](rate-limiting/README.md) | Per-client request-rate caps with burst allowance. |

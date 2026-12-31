@@ -65,13 +65,13 @@ native H1/H2/TLS boundary case) instead of the full suite, the dedicated
 resource settle, with its evidence JSON uploaded as the
 `h2-transport-validation` artifact; `-Dh2-test-hook` compiles its test-only
 session-attach hook into the binary and is never set for release builds),
-the focused ACME-experimental issuance case
+the focused ACME smoke cases
 (`test-integration-acme-smoke`) instead of its full matrix, example-config
 validation, and Security (gitleaks, Trivy, zizmor) plus Dependency review on
 PRs (#945).
 
 **Full** = smoke, but with `test`/`test-integration`/
-`test-integration -Dacme-experimental` run unfiltered instead of the smoke
+`test-integration -Dacme-tls-alpn-test-hook` run unfiltered instead of the smoke
 subsets above, plus everything else in automatic Linux CI: unit / native-TLS
 tests on `ubuntu-24.04-arm` as well as `ubuntu-latest`, appliance-profile tests
 on both Linux architectures, the six-leg Debug/ReleaseSafe/ReleaseFast build
@@ -305,7 +305,7 @@ matrix, packaging, interop, and performance checks; full includes them on Linux.
 
 The table above measures whole-workflow wall clock; it predates #945's
 changes to what the `test`, `integration-test`, and
-`acme-experimental-integration` jobs run *inside* smoke mode. Local
+`acme-integration` jobs run *inside* smoke mode. Local
 reference-machine measurements (same machine/config as CONTRIBUTING.md's
 "Test performance" baseline: Apple M4, 10 cores, macOS Darwin 25.3.0, Zig
 0.16.0, `-Doptimize=Debug`, warm `.zig-cache`) for the two biggest smoke-mode

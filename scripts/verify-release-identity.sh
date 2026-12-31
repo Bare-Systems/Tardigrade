@@ -16,26 +16,36 @@ if [ "$actual" = "$expected" ]; then
 fi
 
 prefix="${expected%\)}, commit="
-suffix=', acme-experimental=false)'
+legacy_suffix=', acme-experimental=false)'
 case "$actual" in
-    "$prefix"*"$suffix")
+    "$prefix"*"$legacy_suffix")
         commit=${actual#"$prefix"}
-        commit=${commit%"$suffix"}
-        # Current releases report git rev-parse HEAD (SHA-1 or SHA-256),
-        # or "unknown" when the build context has no Git metadata.
-        case "$commit" in
-            unknown) exit 0 ;;
-            ''|*[!0-9a-f]*) ;;
-            *)
-                if [ "${#commit}" -eq 40 ] || [ "${#commit}" -eq 64 ]; then
-                    exit 0
-                fi
-                ;;
-        esac
+        commit=${commit%"$legacy_suffix"}
+        ;;
+    "$prefix"*')')
+        commit=${actual#"$prefix"}
+        commit=${commit%')'}
+        ;;
+    *)
+        echo "unexpected tardi version identity" >&2
+        echo "expected: $expected (legacy or with valid commit; no test/experimental flags)" >&2
+        echo "actual:   $actual" >&2
+        exit 1
+        ;;
+esac
+# Current releases report git rev-parse HEAD (SHA-1 or SHA-256),
+# or "unknown" when the build context has no Git metadata.
+case "$commit" in
+    unknown) exit 0 ;;
+    ''|*[!0-9a-f]*) ;;
+    *)
+        if [ "${#commit}" -eq 40 ] || [ "${#commit}" -eq 64 ]; then
+            exit 0
+        fi
         ;;
 esac
 
 echo "unexpected tardi version identity" >&2
-echo "expected: $expected (legacy or with valid commit and acme-experimental=false)" >&2
+echo "expected: $expected (legacy or with valid commit; no test/experimental flags)" >&2
 echo "actual:   $actual" >&2
 exit 1

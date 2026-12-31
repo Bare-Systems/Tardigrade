@@ -1181,15 +1181,51 @@ run_serial_case "zero_orders" "$stats_dir/zero.json" "1"
 run_serial_case "overlap" "$stats_dir/overlap.json" "1"
 
 # a5_stop_pid_within_deadline regressions (PR #991 review):
-# must enforce monotonic deadline and never hang on SIGTERM-ignoring or slow children.
+# must enforce monotonic deadline, validate child exit status against Tardigrade's
+# SIGTERM contract (exit 0), and never hang on SIGTERM-ignoring or slow children.
 # Invoke directly in the parent shell (not inside $(...)) so wait() reaps the child.
 sleep 10 &
 fast_pid=$!
-a5_stop_pid_within_deadline "$fast_pid" 3 >/dev/null && rc=0 || rc=$?
+a5_stop_pid_within_deadline "$fast_pid" 3 "143" >/dev/null && rc=0 || rc=$?
 fast_out="$a5_shutdown_status"
-assert_eq "a5_stop fast rc" "$rc" "0"
-assert_eq "a5_stop fast within_deadline" "$(printf '%s' "$fast_out" | grep -q 'exited=1 timed_out=0 .*within_deadline=1' && echo yes || echo no)" "yes"
-assert_eq "a5_stop fast dead" "$(kill -0 "$fast_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+assert_eq "a5_stop fast-term-143 rc" "$rc" "0"
+assert_eq "a5_stop fast-term-143 within_deadline" "$(printf '%s' "$fast_out" | grep -q 'exited=1 timed_out=0 wait_rc=143 status_ok=1 .*within_deadline=1' && echo yes || echo no)" "yes"
+assert_eq "a5_stop fast-term-143 dead" "$(kill -0 "$fast_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+sleep 10 &
+raw_term_pid=$!
+a5_stop_pid_within_deadline "$raw_term_pid" 3 >/dev/null && rc=0 || rc=$?
+raw_term_out="$a5_shutdown_status"
+assert_eq "a5_stop default-rejects-143 rc" "$rc" "1"
+assert_eq "a5_stop default-rejects-143 status" "$(printf '%s' "$raw_term_out" | grep -q 'exited=1 timed_out=0 wait_rc=143 status_ok=0 .*within_deadline=0' && echo yes || echo no)" "yes"
+assert_eq "a5_stop default-rejects-143 dead" "$(kill -0 "$raw_term_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+bash -c "trap 'exit 0' TERM; sleep 10 & wait \$!" &
+graceful_pid=$!
+sleep 0.1
+a5_stop_pid_within_deadline "$graceful_pid" 3 >/dev/null && rc=0 || rc=$?
+graceful_out="$a5_shutdown_status"
+assert_eq "a5_stop graceful-0 rc" "$rc" "0"
+assert_eq "a5_stop graceful-0 within_deadline" "$(printf '%s' "$graceful_out" | grep -q 'exited=1 timed_out=0 wait_rc=0 status_ok=1 .*within_deadline=1' && echo yes || echo no)" "yes"
+assert_eq "a5_stop graceful-0 dead" "$(kill -0 "$graceful_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+bash -c "trap 'exit 42' TERM; sleep 10 & wait \$!" &
+badexit_pid=$!
+sleep 0.1
+a5_stop_pid_within_deadline "$badexit_pid" 3 >/dev/null && rc=0 || rc=$?
+badexit_out="$a5_shutdown_status"
+assert_eq "a5_stop exit-42 rc" "$rc" "1"
+assert_eq "a5_stop exit-42 status" "$(printf '%s' "$badexit_out" | grep -q 'exited=1 timed_out=0 wait_rc=42 status_ok=0 .*within_deadline=0' && echo yes || echo no)" "yes"
+assert_eq "a5_stop exit-42 dead" "$(kill -0 "$badexit_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+bash -c "trap 'kill -ABRT \$\$' TERM; sleep 10 & wait \$!" &
+abort_pid=$!
+sleep 0.1
+a5_stop_pid_within_deadline "$abort_pid" 3 >/dev/null && rc=0 || rc=$?
+abort_out="$a5_shutdown_status"
+assert_eq "a5_stop sigabrt rc" "$rc" "1"
+assert_eq "a5_stop sigabrt status" "$(printf '%s' "$abort_out" | grep -q 'exited=1 timed_out=0 wait_rc=134 status_ok=0 .*within_deadline=0' && echo yes || echo no)" "yes"
+assert_eq "a5_stop sigabrt dead" "$(kill -0 "$abort_pid" 2>/dev/null && echo alive || echo dead)" "dead"
 
 bash -c "trap '' TERM; while true; do sleep 1; done" &
 ign_pid=$!

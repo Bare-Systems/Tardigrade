@@ -4221,9 +4221,9 @@ a5_check_serialized_worker() {
 
 a5_shutdown_status=""
 a5_stop_pid_within_deadline() {
-  local pid="$1" max_seconds="${2:-5}"
+  local pid="$1" max_seconds="${2:-5}" allowed_rcs="${3:-0}"
   a5_shutdown_status=""
-  local flag_file="" start_s="" end_s="" wd_pid="" timed_out=0
+  local flag_file="" start_s="" end_s="" wd_pid="" timed_out=0 wait_rc=0
   flag_file="$(mktemp "${TMPDIR:-/tmp}/tardi-a5-shutdown.XXXXXX")"
   rm -f -- "$flag_file"
   start_s="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
@@ -4257,21 +4257,46 @@ except ProcessLookupError:
 PY
   wd_pid=$!
   kill -TERM "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || wait_rc=$?
   end_s="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
   kill -TERM "$wd_pid" 2>/dev/null || true
   wait "$wd_pid" 2>/dev/null || true
   [ -s "$flag_file" ] && timed_out=1
   rm -f -- "$flag_file"
   local eval_out="" eval_rc=0
-  eval_out="$(python3 - "$start_s" "$end_s" "$max_seconds" "$timed_out" <<'PY'
+  eval_out="$(python3 - "$start_s" "$end_s" "$max_seconds" "$timed_out" "$wait_rc" "$allowed_rcs" <<'PY'
 import sys
 start_s, end_s, max_s = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
 timed_out = sys.argv[4] == "1"
+wait_rc = int(sys.argv[5])
+allowed_raw = sys.argv[6]
+allowed = set()
+allowed_valid = True
+for tok in allowed_raw.split(","):
+    tok = tok.strip()
+    if not tok:
+        allowed_valid = False
+        break
+    try:
+        v = int(tok, 10)
+    except ValueError:
+        allowed_valid = False
+        break
+    if v < 0 or v > 255:
+        allowed_valid = False
+        break
+    allowed.add(v)
+if not allowed:
+    allowed_valid = False
 elapsed = end_s - start_s
-within = (not timed_out) and (elapsed < max_s)
 exited = not timed_out
-print(f"exited={1 if exited else 0} timed_out={1 if timed_out else 0} elapsed={elapsed:.3f} within_deadline={1 if within else 0}")
+status_ok = allowed_valid and (not timed_out) and (wait_rc in allowed)
+within = status_ok and (elapsed < max_s)
+print(
+    f"exited={1 if exited else 0} timed_out={1 if timed_out else 0} "
+    f"wait_rc={wait_rc} status_ok={1 if status_ok else 0} "
+    f"elapsed={elapsed:.3f} within_deadline={1 if within else 0}"
+)
 sys.exit(0 if within else 1)
 PY
 )" || eval_rc=$?
@@ -5792,7 +5817,7 @@ CONF
     c_live_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${c_host}" "http://127.0.0.1:${http01_tardi_port}${c_path}" 2>/dev/null || echo "")"
   fi
   local cancel_pid="$a3_tardi_pid" shutdown_status="" shutdown_rc=0
-  a5_stop_pid_within_deadline "$cancel_pid" 5 >/dev/null || shutdown_rc=$?
+  a5_stop_pid_within_deadline "$cancel_pid" 5 "0" >/dev/null || shutdown_rc=$?
   shutdown_status="$a5_shutdown_status"
   a3_tardi_pid=""
   printf 'go\n' >"$work/tap-cancel-release"

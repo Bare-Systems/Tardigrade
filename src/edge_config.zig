@@ -323,7 +323,9 @@ pub const EdgeConfig = struct {
     /// `TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH`: trust anchors for the ACME
     /// directory server only; empty selects the system bundle.
     tls_acme_ca_bundle_path: []const u8,
-    /// `TARDIGRADE_TLS_ACME_CHALLENGES` (CSV); only `http-01` is accepted.
+    /// `TARDIGRADE_TLS_ACME_CHALLENGES` (CSV): `http-01`, `tls-alpn-01`, or
+    /// both in preference order (`http-01,tls-alpn-01` or
+    /// `tls-alpn-01,http-01`).
     tls_acme_challenges: []const u8,
     /// `TARDIGRADE_TLS_ACME_EAB_KID` or `_EAB_HMAC_KEY_PATH` was set. External
     /// account binding is reserved and rejected until implemented.
@@ -3874,6 +3876,7 @@ const max_client_verify_depth = 8;
 fn validateAcmeConfig(cfg: *const EdgeConfig) !void {
     const acme_url = @import("acme/url.zig");
     const acme_contact = @import("acme/contact.zig");
+    const acme_groups = @import("acme/groups.zig");
     const acme_names = @import("acme/names.zig");
     if (cfg.tls_acme_eab_requested) {
         logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_EAB_KID/_EAB_HMAC_KEY_PATH (external account binding) is reserved and not implemented", .{});
@@ -3915,37 +3918,39 @@ fn validateAcmeConfig(cfg: *const EdgeConfig) !void {
         logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY must be in 1..=60", .{});
         return error.InvalidConfigValue;
     }
-    if (!std.mem.eql(u8, cfg.tls_acme_challenges, "http-01")) {
-        logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_CHALLENGES only supports \"http-01\" (tls-alpn-01 arrives with a later phase)", .{});
+    const challenge_policy = acme_groups.parseChallengePolicy(cfg.tls_acme_challenges) catch |err| {
+        logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_CHALLENGES is invalid ({s}); accepted values are \"http-01\", \"tls-alpn-01\", or both comma-separated without duplicates", .{@errorName(err)});
         return error.InvalidConfigValue;
-    }
+    };
     // A pre-provisioned account key must exist; it is read, never created.
     try validateOptionalFile(cfg.tls_acme_account_key_path, "tls_acme_account_key_path");
     try validateOptionalFile(cfg.tls_acme_ca_bundle_path, "tls_acme_ca_bundle_path");
-    // §8.0: the dedicated HTTP-01 challenge listener address. Required (a
-    // default is always present) and startup-fixed; it must not collide
-    // with the main listener, since a CA validating on this address could
-    // otherwise reach ordinary application routing instead of the bounded
-    // challenge-only listener (#881).
+    // §8.0: the dedicated HTTP-01 challenge listener address. Required when
+    // `http-01` or `https_redirect` is enabled; startup-fixed and must not
+    // collide with the main listener when bound (#881). In `tls-alpn-01`-only
+    // mode without `https_redirect`, the listener is not bound, so only
+    // address syntax is checked here.
     const http01_listen = parseAcmeHttp01Listen(cfg.tls_acme_http01_listen) catch {
         logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_HTTP01_LISTEN must be host:port with a literal, bindable IP address", .{});
         return error.InvalidConfigValue;
     };
-    // #897 review: compare normalized endpoints (catching wildcard overlap,
-    // e.g. main `127.0.0.1:80` vs ACME `0.0.0.0:80`), not raw host strings.
-    // `parseAcmeHttp01Listen` above already proved `http01_listen.host`
-    // parses; `cfg.listen_host` is validated the same way at bind time
-    // (`edge_gateway.run`), so a parse failure here just means that bind
-    // will fail on its own and the raw-string fallback below still catches
-    // the exact-match case.
-    const http01_addr = std.Io.net.IpAddress.parse(http01_listen.host, http01_listen.port) catch unreachable;
-    const overlaps = if (std.Io.net.IpAddress.parse(cfg.listen_host, cfg.listen_port)) |main_addr|
-        listenAddressesOverlap(main_addr, http01_addr)
-    else |_|
-        std.mem.eql(u8, http01_listen.host, cfg.listen_host) and http01_listen.port == cfg.listen_port;
-    if (overlaps) {
-        logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_HTTP01_LISTEN must not overlap the main listener ({s}:{d})", .{ cfg.listen_host, cfg.listen_port });
-        return error.InvalidConfigValue;
+    if (challenge_policy.http01 or cfg.tls_https_redirect) {
+        // #897 review: compare normalized endpoints (catching wildcard overlap,
+        // e.g. main `127.0.0.1:80` vs ACME `0.0.0.0:80`), not raw host strings.
+        // `parseAcmeHttp01Listen` above already proved `http01_listen.host`
+        // parses; `cfg.listen_host` is validated the same way at bind time
+        // (`edge_gateway.run`), so a parse failure here just means that bind
+        // will fail on its own and the raw-string fallback below still catches
+        // the exact-match case.
+        const http01_addr = std.Io.net.IpAddress.parse(http01_listen.host, http01_listen.port) catch unreachable;
+        const overlaps = if (std.Io.net.IpAddress.parse(cfg.listen_host, cfg.listen_port)) |main_addr|
+            listenAddressesOverlap(main_addr, http01_addr)
+        else |_|
+            std.mem.eql(u8, http01_listen.host, cfg.listen_host) and http01_listen.port == cfg.listen_port;
+        if (overlaps) {
+            logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_HTTP01_LISTEN must not overlap the main listener ({s}:{d})", .{ cfg.listen_host, cfg.listen_port });
+            return error.InvalidConfigValue;
+        }
     }
 }
 
@@ -5961,7 +5966,22 @@ test "automatic HTTPS grammar is validated before the support gate (#832)" {
         }.f },
         .{ .mutate = struct {
             fn f(c: *EdgeConfig) void {
-                c.tls_acme_challenges = "tls-alpn-01";
+                c.tls_acme_challenges = "";
+            }
+        }.f },
+        .{ .mutate = struct {
+            fn f(c: *EdgeConfig) void {
+                c.tls_acme_challenges = "tls-alpn-01,tls-alpn-01";
+            }
+        }.f },
+        .{ .mutate = struct {
+            fn f(c: *EdgeConfig) void {
+                c.tls_acme_challenges = "TLS-ALPN-01";
+            }
+        }.f },
+        .{ .mutate = struct {
+            fn f(c: *EdgeConfig) void {
+                c.tls_acme_challenges = "http-01,";
             }
         }.f },
         .{ .mutate = struct {
@@ -6052,6 +6072,25 @@ test "automatic HTTPS grammar is validated before the support gate (#832)" {
         setValidAcmeForTest(&cfg, &domains);
         try validateAcmeConfig(&cfg);
         case.mutate(&cfg);
+        try std.testing.expectError(error.InvalidConfigValue, validateNativeTlsBuildConfig(&cfg));
+    }
+    // Valid challenge policies include `tls-alpn-01` and either preference
+    // order with `http-01`; `tls-alpn-01`-only without `https_redirect` does
+    // not bind the HTTP-01 listener and therefore does not conflict with the
+    // main listener port.
+    for ([_][]const u8{ "http-01", "tls-alpn-01", "http-01,tls-alpn-01", "tls-alpn-01,http-01" }) |policy_str| {
+        var cfg = base;
+        setValidAcmeForTest(&cfg, &domains);
+        cfg.tls_acme_challenges = policy_str;
+        try validateAcmeConfig(&cfg);
+    }
+    {
+        var cfg = base;
+        setValidAcmeForTest(&cfg, &domains);
+        cfg.tls_acme_challenges = "tls-alpn-01";
+        cfg.tls_acme_http01_listen = "127.0.0.1:8069";
+        try validateAcmeConfig(&cfg);
+        cfg.tls_https_redirect = true;
         try std.testing.expectError(error.InvalidConfigValue, validateNativeTlsBuildConfig(&cfg));
     }
     // Test names are accepted against a private CA (non-default directory

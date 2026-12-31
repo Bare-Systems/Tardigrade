@@ -422,12 +422,13 @@ validation request reaches the real shipping `acme_http01_listener.Listener`
 over the Docker bridge (`--add-host NAME:host-gateway`); there is no shared
 code between the CA and the system under test.
 
-Modes: `a3 | a4 | a5 | a6 | all`. `a3` (#833), `a4` (#834), and `a5` (#835) are implemented today:
+Modes: `a3 | a4 | a5 | a6 | all`. All four modes are implemented:
 
 ```sh
 ./scripts/zig-build -Dacme-experimental
 scripts/interop/run-acme-local-ca.sh a3
 scripts/interop/run-acme-local-ca.sh a4
+scripts/interop/run-acme-local-ca.sh a6
 
 ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook
 scripts/interop/run-acme-local-ca.sh a5
@@ -509,16 +510,27 @@ HTTP-01 challenge, expired certificate + unreachable CA fail-closed behavior
 without hot retries, and secret-redaction scans across all gateway outputs and
 metrics snapshots.
 
-`a6` is an explicit "not yet available" gate -- running it reports `FAIL` and
-a nonzero exit, never a silent skip or a false pass. It is deferred follow-up
-work (TLS-ALPN-01 once #940 lands), along with CI wiring.
+`a6` (#836 / #940) drives `tardi run` (`-Dacme-experimental`, general profile)
+with `TARDIGRADE_TLS_ACME_CHALLENGES=tls-alpn-01` against Pebble configured with
+`tlsPort` forwarded by a raw TCP bridge (zero TLS mutation) straight to the
+shipping native TLS 1.3 listener. It verifies invalid challenge-policy and
+manual-SNI-overlap rejections via `tardi check`, accepts `tls-alpn-01`-only
+without binding port 80, issues two distinct managed SNI groups
+(`alpha.a6.test;beta.a6.test`) with separate group IDs and certificates,
+verifies exact SANs/chains, H1/H2 (and H3 when HTTP/3-capable `curl` is
+installed), confirms unknown SNI, absent SNI, and post-issuance exclusive
+`acme-tls/1` handshakes fail closed while mixed ALPN negotiates ordinary `h2`,
+verifies strict `0700`/`0600` state-dir permissions and P-256 keys, verifies
+offline restart recovery with Pebble stopped, validates HTTP-01 coexistence
+with `TARDIGRADE_TLS_HTTPS_REDIRECT=true` on a separate group, and scans all
+gateway logs for private-key leakage.
 
 ```sh
 KEEP_LOGS=1 ACME_INTEROP_RESULTS_DIR=/tmp/acme-evidence scripts/interop/run-acme-local-ca.sh a3
 ```
 
 `KEEP_LOGS=1` retains only explicitly allowlisted safe generated metadata
-(`build.log`, `a3.conf`, `a4.conf`, `a5.conf`); raw HTTP/TLS/CA outputs, credential-bearing
+(`build.log`, `a3.conf`, `a4.conf`, `a5.conf`, `a6.conf`); raw HTTP/TLS/CA outputs, credential-bearing
 state, tap captures, private keys, and process logs are always deleted on exit.
 JSON and JUnit evidence (source SHA, Pebble image digest, Zig version, OS,
 per-case pass/fail) is always written to `ACME_INTEROP_RESULTS_DIR` (default

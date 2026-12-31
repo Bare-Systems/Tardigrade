@@ -111,6 +111,7 @@ a3_tardi_pid=""
 a3_tap_pid=""
 a4_issuer_pid=""
 a5_proxy_pid=""
+a6_tls_bridge_pid=""
 h3_evidence_status="not_applicable"
 h3_evidence_detail=""
 h3_evidence_a4_status="not_applicable"
@@ -125,6 +126,7 @@ reset_cleanup_globals() {
   a3_tap_pid=""
   a4_issuer_pid=""
   a5_proxy_pid=""
+  a6_tls_bridge_pid=""
   h3_evidence_status="not_applicable"
   h3_evidence_detail=""
   h3_evidence_a4_status="not_applicable"
@@ -152,6 +154,7 @@ cleanup() {
   [ -n "${a3_tardi_pid:-}" ] && kill "$a3_tardi_pid" 2>/dev/null
   [ -n "${a3_tap_pid:-}" ] && kill "$a3_tap_pid" 2>/dev/null
   [ -n "${a5_proxy_pid:-}" ] && kill "$a5_proxy_pid" 2>/dev/null
+  [ -n "${a6_tls_bridge_pid:-}" ] && kill "$a6_tls_bridge_pid" 2>/dev/null
   [ -n "${a3_extract_name:-}" ] && docker rm -f "$a3_extract_name" >/dev/null 2>&1
   [ -n "${a3_pebble_name:-}" ] && docker rm -f "$a3_pebble_name" >/dev/null 2>&1
   wait 2>/dev/null
@@ -165,7 +168,7 @@ cleanup() {
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         base="${entry##*/}"
         case "$base" in
-          build.log | a3.conf | a4.conf | a5.conf) ;;
+          build.log | a3.conf | a4.conf | a5.conf | a6.conf) ;;
           *) rm -rf -- "$entry" ;;
         esac
       done
@@ -5897,7 +5900,516 @@ CONF
     "${a5_secrets[@]}" \
     -- "${all_a5_logs[@]}"
 }
-run_a6() { skip_mode "a6: TLS-ALPN-01 interoperability" "not available: #938/#939/#940 (RFC 8737 challenge certs and ClientHello selector) have not landed yet"; }
+# Raw TCP forwarder in front of the real shipping TLS listener so Pebble inside
+# Docker can negotiate TLS 1.3 + SNI + exclusive acme-tls/1 directly against
+# `tardi run` on Linux Docker bridges without mutating any TLS bytes.
+start_a6_tcp_bridge() {
+  local listen_host="$1" listen_port="$2" backend_port_file="$3" log_out="$4" log_err="$5"
+  python3 - "$listen_host" "$listen_port" "$backend_port_file" >"$log_out" 2>"$log_err" <<'PY' &
+import os, socket, sys, threading
+
+listen_host, listen_port, backend_port_file = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+
+def pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def handle(client):
+    backend = None
+    try:
+        with open(backend_port_file, "r") as f:
+            bport = int(f.read().strip())
+        backend = socket.create_connection(("127.0.0.1", bport), timeout=5)
+        t1 = threading.Thread(target=pipe, args=(client, backend), daemon=True)
+        t2 = threading.Thread(target=pipe, args=(backend, client), daemon=True)
+        t1.start(); t2.start()
+        t1.join(timeout=20); t2.join(timeout=20)
+    except OSError:
+        pass
+    finally:
+        for s in (client, backend):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((listen_host, listen_port))
+srv.listen(64)
+srv.settimeout(0.5)
+while True:
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+PY
+  a6_tls_bridge_pid=$!
+}
+
+a6_group_id() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+names = sorted(n.strip() for n in sys.argv[1].split(",") if n.strip())
+print(hashlib.sha256(",".join(names).encode("utf-8")).hexdigest()[:32])
+PY
+}
+
+a6_wait_for_cert() {
+  local state_dir="$1" gid="$2" timeout_s="${3:-45}"
+  local cur_file="$state_dir/groups/$gid/current"
+  local deadline=$((SECONDS + timeout_s))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -s "$cur_file" ]; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+# A6 (#940 / parent #836): multi-SNI managed identities + real independent-CA
+# TLS-ALPN-01 (`acme-tls/1`) validation against the shipping `tardi run` binary.
+run_a6() {
+  local cmd
+  for cmd in docker openssl curl python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      bad "a6: prerequisites" "$cmd not found"
+      return
+    fi
+  done
+
+  local work
+  work="$(mktemp -d "${TMPDIR:-/tmp}/tardi-acme-a6.XXXXXX")"
+  a3_work="$work"
+  ensure_tardi_bin "a6" "$work" || return
+
+  local h1="alpha.a6.test" h2="beta.a6.test" h_http="gamma.a6.test" h_unknown="unknown.a6.test"
+  local gid1 gid2 gid_http
+  gid1="$(a6_group_id "$h1")"
+  gid2="$(a6_group_id "$h2")"
+  gid_http="$(a6_group_id "$h_http")"
+  if [ "$gid1" = "$gid2" ]; then
+    bad "a6: distinct group ids" "alpha and beta hashed to the same group id"
+    return
+  fi
+  ok "a6: managed groups compute distinct SHA-256 group ids"
+
+  local pebble_name="tardi-acme-pebble-a6-$$"
+  a3_pebble_name="$pebble_name"
+
+  local bridge_host="127.0.0.1"
+  local -a pebble_add_host_args=(
+    "--add-host" "${h1}:host-gateway"
+    "--add-host" "${h2}:host-gateway"
+    "--add-host" "${h_http}:host-gateway"
+  )
+  if [ "$(uname -s)" = "Linux" ]; then
+    local docker_gw=""
+    docker_gw="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || echo "")"
+    if [ -z "$docker_gw" ]; then
+      bad "a6: prerequisites" "could not determine Docker bridge gateway IP on Linux"
+      return
+    fi
+    bridge_host="$docker_gw"
+    pebble_add_host_args=(
+      "--add-host" "${h1}:${docker_gw}"
+      "--add-host" "${h2}:${docker_gw}"
+      "--add-host" "${h_http}:${docker_gw}"
+    )
+  fi
+
+  local extract_cid
+  a3_extract_name="tardi-acme-extract-a6-$$"
+  extract_cid="$(docker create --name "$a3_extract_name" "$pebble_image" 2>"$work/pebble-pull.log")"
+  if [ -z "$extract_cid" ]; then
+    bad "a6: pebble image" "docker create failed: $(cat "$work/pebble-pull.log")"
+    return
+  fi
+  docker cp "$extract_cid:/test" "$work/pebble-root" >/dev/null 2>&1
+  docker rm -f "$a3_extract_name" >/dev/null 2>&1
+  a3_extract_name=""
+  if [ ! -f "$work/pebble-root/config/pebble-config.json" ]; then
+    bad "a6: pebble image" "could not extract test/config/pebble-config.json from $pebble_image"
+    return
+  fi
+
+  local tls_tap_port http01_port http01_tardi_port pebble_dir_port pebble_mgmt_port main_port quic_port
+  tls_tap_port="$(free_port)"
+  http01_port="$(free_port)"
+  http01_tardi_port="$(free_port)"
+  pebble_dir_port="$(free_port)"
+  pebble_mgmt_port="$(free_port)"
+  main_port="$(free_port)"
+  quic_port="$(free_udp_port)"
+
+  python3 - "$work/pebble-root/config/pebble-config.json" "$http01_port" "$tls_tap_port" <<'PY'
+import json, sys
+path, http_port, tls_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+with open(path) as f:
+    cfg = json.load(f)
+cfg["pebble"]["httpPort"] = http_port
+cfg["pebble"]["tlsPort"] = tls_port
+with open(path, "w") as f:
+    json.dump(cfg, f)
+PY
+
+  local minica="$work/pebble-root/certs/pebble.minica.pem"
+
+  # --- Config validation checks via `tardi check` -------------------------
+  mkdir -p "$work/state-check"
+  chmod 0700 "$work/state-check"
+  local conf="$work/a6.conf"
+  cat >"$conf" <<CONF
+pid $work/a6.pid;
+location = /healthz {
+    return 200 "acme-a6-ok";
+}
+CONF
+  local check_out="$work/check.out" check_rc=0
+  local bad_policy
+  for bad_policy in "dns-01" "tls-alpn-01,tls-alpn-01" "TLS-ALPN-01" "http-01," ""; do
+    check_rc=0
+    TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+    TARDIGRADE_LISTEN_PORT="$main_port" \
+    TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+    TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$work/state-check" \
+    TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+    TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+    TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+    TARDIGRADE_TLS_ACME_CHALLENGES="$bad_policy" \
+      with_timeout 10 "$tardi" check -c "$conf" >"$check_out" 2>&1 || check_rc=$?
+    check_config_rejected "a6: tardi check rejects invalid challenge policy '${bad_policy:-empty}'" "$check_rc" "$check_out" "TARDIGRADE_TLS_ACME_CHALLENGES" 2 || true
+  done
+
+  # tls-alpn-01-only accepts matching HTTP-01 listen port when redirect is off.
+  check_rc=0
+  TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+  TARDIGRADE_LISTEN_PORT="$main_port" \
+  TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+  TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+  TARDIGRADE_TLS_ACME_STATE_DIR="$work/state-check" \
+  TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+  TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+  TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+  TARDIGRADE_TLS_ACME_CHALLENGES="tls-alpn-01" \
+  TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${main_port}" \
+    with_timeout 10 "$tardi" check -c "$conf" >"$check_out" 2>&1 || check_rc=$?
+  if [ "$check_rc" -eq 0 ]; then
+    ok "a6: tardi check accepts multi-SNI tls-alpn-01 without binding port 80"
+  else
+    bad "a6: tardi check accepts multi-SNI tls-alpn-01 without binding port 80" "rc=$check_rc $(log_summary check_out "$check_out")"
+  fi
+
+  # Manual SNI overlap must still be rejected.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$work/manual.key" -out "$work/manual.crt" -days 1 -subj "/CN=${h1}" >/dev/null 2>&1
+  check_rc=0
+  TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+  TARDIGRADE_LISTEN_PORT="$main_port" \
+  TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+  TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+  TARDIGRADE_TLS_ACME_STATE_DIR="$work/state-check" \
+  TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+  TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+  TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+  TARDIGRADE_TLS_ACME_CHALLENGES="tls-alpn-01" \
+  TARDIGRADE_TLS_SNI_CERTS="${h1}:$work/manual.crt:$work/manual.key" \
+    with_timeout 10 "$tardi" check -c "$conf" >"$check_out" 2>&1 || check_rc=$?
+  check_config_rejected "a6: tardi check rejects manual SNI overlap with ACME group" "$check_rc" "$check_out" "TARDIGRADE_TLS_SNI_CERTS" 2 || true
+
+  # --- Start raw TLS bridge + HTTP-01 tap + Pebble CA ---------------------
+  local backend_port_file="$work/tls-backend-port"
+  printf '%s\n' "$main_port" >"$backend_port_file"
+  start_a6_tcp_bridge "$bridge_host" "$tls_tap_port" "$backend_port_file" "$work/tls-bridge.out" "$work/tls-bridge.err"
+  local bw=0 bridge_up=0
+  while [ "$bw" -lt 40 ]; do
+    if python3 -c "import socket; socket.create_connection(('${bridge_host}', ${tls_tap_port}), timeout=0.2).close()" 2>/dev/null; then
+      bridge_up=1; break
+    fi
+    kill -0 "$a6_tls_bridge_pid" 2>/dev/null || break
+    bw=$((bw + 1)); sleep 0.25
+  done
+  if [ "$bridge_up" -ne 1 ]; then
+    bad "a6: prerequisites" "TLS-ALPN-01 TCP bridge failed to start on ${bridge_host}:${tls_tap_port}"
+    return
+  fi
+
+  local tap_log="$work/http01-tap.log" tap_ready="$work/http01-tap-ready" tap_release="$work/http01-tap-release"
+  local tap_timeout="$work/http01-tap-timeout"
+  local tap_reject_mode="$work/http01-tap-reject-mode" tap_reject_log="$work/http01-tap-reject.log"
+  local tap_reject_ready="$work/http01-tap-reject-ready" tap_reject_release="$work/http01-tap-reject-release"
+  local tap_reject_timeout="$work/http01-tap-reject-timeout"
+  : >"$tap_log"; : >"$tap_reject_log"
+  touch "$tap_release"
+  start_http01_tap \
+    "$bridge_host" "$http01_port" "$http01_tardi_port" \
+    "$tap_log" "no-hold.invalid" "$tap_ready" "$tap_release" "$tap_timeout" \
+    "$tap_reject_mode" "$tap_reject_log" "$tap_reject_ready" "$tap_reject_release" "$tap_reject_timeout" \
+    10 "$work/tap.out" "$work/tap.err"
+
+  if ! docker run -d --name "$pebble_name" \
+    -p "127.0.0.1:${pebble_dir_port}:14000" \
+    -p "127.0.0.1:${pebble_mgmt_port}:15000" \
+    "${pebble_add_host_args[@]}" \
+    -v "$work/pebble-root:/test:ro" \
+    -e PEBBLE_VA_NOSLEEP=1 \
+    -e PEBBLE_AUTHZREUSE=0 \
+    "$pebble_image" -config /test/config/pebble-config.json \
+    >"$work/pebble-run.log" 2>&1; then
+    bad "a6: pebble startup" "docker run failed: $(cat "$work/pebble-run.log")"
+    return
+  fi
+
+  local i=0 pebble_ready=0
+  while [ "$i" -lt 60 ]; do
+    if curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_dir_port}/dir" >"$work/pebble-dir.json" 2>/dev/null \
+      && grep -q '"newOrder"' "$work/pebble-dir.json"; then
+      pebble_ready=1; break
+    fi
+    docker inspect -f '{{.State.Running}}' "$pebble_name" 2>/dev/null | grep -q true || break
+    i=$((i + 1)); sleep 0.25
+  done
+  if [ "$pebble_ready" -ne 1 ]; then
+    docker logs "$pebble_name" >"$work/pebble-startup.log" 2>&1 || true
+    bad "a6: independent CA ready" "Pebble never served ACME directory; $(log_summary pebble_startup "$work/pebble-startup.log")"
+    return
+  fi
+  ok "a6: independent Pebble CA process is up with TLS-ALPN-01 tlsPort configured"
+
+  curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_mgmt_port}/roots/0" -o "$work/pebble-issuing-root.pem" 2>/dev/null
+  if ! openssl x509 -in "$work/pebble-issuing-root.pem" -noout 2>/dev/null; then
+    bad "a6: fetched Pebble issuing root" "GET /roots/0 did not return a parseable certificate"
+    return
+  fi
+  local issuing_root="$work/pebble-issuing-root.pem"
+
+  # --- Phase 1: Multi-SNI TLS-ALPN-01 issuance on shipping tardi run ------
+  local state_dir="$work/state"
+  mkdir -p "$state_dir"
+  chmod 0700 "$state_dir"
+  local tardi_log1="$work/tardi-alpn-1.log" tardi_err1="$work/tardi-alpn-1.err"
+  local h3_curl="" h3_enabled_env="false"
+  if h3_curl="$(find_h3_curl 2>/dev/null)"; then
+    h3_enabled_env="true"
+  fi
+  TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+  TARDIGRADE_LISTEN_PORT="$main_port" \
+  TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+  TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+  TARDIGRADE_TLS_ACME_STATE_DIR="$state_dir" \
+  TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+  TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+  TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+  TARDIGRADE_TLS_ACME_CHALLENGES="tls-alpn-01" \
+  TARDIGRADE_HTTP2_ENABLED=true \
+  TARDIGRADE_HTTP3_ENABLED="$h3_enabled_env" \
+  TARDIGRADE_QUIC_PORT="$quic_port" \
+    "$tardi" run -c "$conf" >"$tardi_log1" 2>"$tardi_err1" &
+  a3_tardi_pid=$!
+
+  if a6_wait_for_cert "$state_dir" "$gid1" 45 && a6_wait_for_cert "$state_dir" "$gid2" 45; then
+    ok "a6: Pebble validated and issued both independent SNI groups via TLS-ALPN-01"
+  else
+    bad "a6: Pebble validated and issued both independent SNI groups via TLS-ALPN-01" "timed out waiting for committed generations; $(log_summary tardi_err "$tardi_err1")"
+    return
+  fi
+
+  local gen1_a gen1_b fp1_a fp1_b
+  gen1_a="$(read_current_generation_id "$state_dir/groups/$gid1/current")"
+  gen1_b="$(read_current_generation_id "$state_dir/groups/$gid2/current")"
+  fp1_a="$(cert_fingerprint_sha256 "$state_dir/groups/$gid1/generations/$gen1_a/chain.pem")"
+  fp1_b="$(cert_fingerprint_sha256 "$state_dir/groups/$gid2/generations/$gen1_b/chain.pem")"
+  if [ -n "$fp1_a" ] && [ -n "$fp1_b" ] && [ "$fp1_a" != "$fp1_b" ]; then
+    ok "a6: both managed groups have distinct committed TLS certificates"
+  else
+    bad "a6: both managed groups have distinct committed TLS certificates" "fingerprints missing or identical"
+  fi
+
+  verify_sni_chain_and_identity "a6: alpha.a6.test serves its exact TLS 1.3 leaf and chain" "$main_port" "$h1" "$issuing_root" "$fp1_a" "$state_dir/groups/$gid1/generations/$gen1_a/chain.pem" "$work/alpha-v1" "$h1" || true
+  verify_sni_chain_and_identity "a6: beta.a6.test serves its exact TLS 1.3 leaf and chain" "$main_port" "$h2" "$issuing_root" "$fp1_b" "$state_dir/groups/$gid2/generations/$gen1_b/chain.pem" "$work/beta-v1" "$h2" || true
+  check_tls13_alpn_healthz "a6: alpha.a6.test H1 live healthz" "$main_port" "$h1" "http/1.1" "$issuing_root" "acme-a6-ok" "$work/alpha-h1" || true
+  check_tls13_alpn_healthz "a6: alpha.a6.test H2 live healthz" "$main_port" "$h1" "h2" "$issuing_root" "acme-a6-ok" "$work/alpha-h2" || true
+  check_tls13_alpn_healthz "a6: beta.a6.test H1 live healthz" "$main_port" "$h2" "http/1.1" "$issuing_root" "acme-a6-ok" "$work/beta-h1" || true
+  check_tls13_alpn_healthz "a6: beta.a6.test H2 live healthz" "$main_port" "$h2" "h2" "$issuing_root" "acme-a6-ok" "$work/beta-h2" || true
+
+  # Optional H3 regression check (records explicit h3_evidence).
+  if [ -n "$h3_curl" ]; then
+    if check_h3_identity_healthz "a6: alpha.a6.test live HTTP/3 normal handshake regression" "$h3_curl" "$quic_port" "$h1" "$issuing_root" "acme-a6-ok" "$fp1_a" "$work/alpha-h3"; then
+      set_mode_h3_evidence "a6" "verified" "live HTTP/3 handshake verified against alpha.a6.test"
+    else
+      set_mode_h3_evidence "a6" "failed" "live HTTP/3 handshake failed against alpha.a6.test"
+    fi
+  else
+    if [ "${ACME_REQUIRE_H3:-0}" = "1" ]; then
+      set_mode_h3_evidence "a6" "missing_required" "ACME_REQUIRE_H3=1 but no HTTP/3-capable curl installed"
+      bad "a6: live HTTP/3 normal handshake regression" "ACME_REQUIRE_H3=1 but no HTTP/3-capable curl found"
+    else
+      set_mode_h3_evidence "a6" "unavailable_no_h3_curl" "no HTTP/3-capable curl installed"
+    fi
+  fi
+
+  # Unknown SNI and post-issuance exclusive acme-tls/1 probes must fail closed.
+  check_no_cert_presented "a6: unknown SNI fails closed with no fallback cert" "$main_port" "$h_unknown" "$work/unknown-sni.out" "$work/unknown-sni.err" || true
+  local alpn_probe_host
+  for alpn_probe_host in "$h1" "$h2" "$h_unknown"; do
+    if with_timeout 5 openssl s_client -tls1_3 -connect "127.0.0.1:${main_port}" \
+      -servername "$alpn_probe_host" -alpn acme-tls/1 \
+      </dev/null >"$work/post-alpn.raw" 2>"$work/post-alpn.err"; then
+      bad "a6: post-issuance exclusive acme-tls/1 rejected for ${alpn_probe_host}" "handshake unexpectedly succeeded"
+    else
+      ok "a6: post-issuance exclusive acme-tls/1 rejected for ${alpn_probe_host}"
+    fi
+  done
+  if with_timeout 5 openssl s_client -tls1_3 -connect "127.0.0.1:${main_port}" \
+    -noservername -alpn acme-tls/1 \
+    </dev/null >"$work/post-alpn-nosni.raw" 2>"$work/post-alpn-nosni.err"; then
+    bad "a6: post-issuance exclusive acme-tls/1 rejected with absent SNI" "handshake unexpectedly succeeded"
+  else
+    ok "a6: post-issuance exclusive acme-tls/1 rejected with absent SNI"
+  fi
+
+  # Mixed ALPN must negotiate ordinary h2 and serve the committed production cert.
+  if with_timeout 5 openssl s_client -tls1_3 -connect "127.0.0.1:${main_port}" \
+    -servername "$h1" -alpn "h2,acme-tls/1" -CAfile "$issuing_root" -verify_hostname "$h1" -verify_return_error \
+    </dev/null >"$work/mixed-alpn.raw" 2>"$work/mixed-alpn.err" \
+    && grep -q "ALPN protocol: h2" "$work/mixed-alpn.raw"; then
+    ok "a6: mixed ALPN (h2,acme-tls/1) negotiates ordinary h2 with committed cert"
+  else
+    bad "a6: mixed ALPN (h2,acme-tls/1) negotiates ordinary h2 with committed cert" "unexpected negotiation result"
+  fi
+
+  check_state_dir_permissions "a6: alpha state directory permissions are strict 0700/0600" "$state_dir" "$state_dir/groups/$gid1/current" || true
+  check_state_dir_permissions "a6: beta state directory permissions are strict 0700/0600" "$state_dir" "$state_dir/groups/$gid2/current" || true
+  verify_leaf_and_account_keys "a6: alpha leaf and account keys are valid distinct P-256 keys" "$work/alpha-v1-0.pem" "$state_dir/groups/$gid1/current" "$state_dir/account.key" || true
+  verify_leaf_and_account_keys "a6: beta leaf and account keys are valid distinct P-256 keys" "$work/beta-v1-0.pem" "$state_dir/groups/$gid2/current" "$state_dir/account.key" || true
+
+  # --- Phase 2: Offline restart recovery (Pebble stopped) -----------------
+  kill "$a3_tardi_pid" 2>/dev/null || true
+  wait "$a3_tardi_pid" 2>/dev/null || true
+  a3_tardi_pid=""
+  if ! docker stop "$pebble_name" >/dev/null 2>&1; then
+    bad "a6: offline restart recovery" "could not stop Pebble container"
+    return
+  fi
+  if docker inspect -f '{{.State.Running}}' "$pebble_name" 2>/dev/null | grep -q true; then
+    bad "a6: offline restart recovery" "Pebble container still running after docker stop"
+    return
+  fi
+
+  local tardi_log2="$work/tardi-alpn-2.log" tardi_err2="$work/tardi-alpn-2.err"
+  TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+  TARDIGRADE_LISTEN_PORT="$main_port" \
+  TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+  TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+  TARDIGRADE_TLS_ACME_STATE_DIR="$state_dir" \
+  TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+  TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+  TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+  TARDIGRADE_TLS_ACME_CHALLENGES="tls-alpn-01" \
+  TARDIGRADE_HTTP2_ENABLED=true \
+    "$tardi" run -c "$conf" >"$tardi_log2" 2>"$tardi_err2" &
+  a3_tardi_pid=$!
+
+  local rw=0 restart_up=0
+  while [ "$rw" -lt 40 ]; do
+    if python3 -c "import socket; socket.create_connection(('127.0.0.1', ${main_port}), timeout=0.2).close()" 2>/dev/null; then
+      restart_up=1; break
+    fi
+    kill -0 "$a3_tardi_pid" 2>/dev/null || break
+    rw=$((rw + 1)); sleep 0.25
+  done
+  if [ "$restart_up" -eq 1 ]; then
+    verify_sni_chain_and_identity "a6: offline restart serves alpha.a6.test gen1 unchanged" "$main_port" "$h1" "$issuing_root" "$fp1_a" "$state_dir/groups/$gid1/generations/$gen1_a/chain.pem" "$work/alpha-restart" "$h1" || true
+    verify_sni_chain_and_identity "a6: offline restart serves beta.a6.test gen1 unchanged" "$main_port" "$h2" "$issuing_root" "$fp1_b" "$state_dir/groups/$gid2/generations/$gen1_b/chain.pem" "$work/beta-restart" "$h2" || true
+  else
+    bad "a6: offline restart serves both groups unchanged" "restarted gateway never accepted TCP connections"
+  fi
+  kill "$a3_tardi_pid" 2>/dev/null || true
+  wait "$a3_tardi_pid" 2>/dev/null || true
+  a3_tardi_pid=""
+
+  # --- Phase 3: HTTP-01 coexistence + optional HTTPS redirect exemption ---
+  if ! docker start "$pebble_name" >/dev/null 2>&1; then
+    bad "a6: HTTP-01 coexistence" "could not restart Pebble container"
+    return
+  fi
+  i=0; pebble_ready=0
+  while [ "$i" -lt 60 ]; do
+    if curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_dir_port}/dir" >/dev/null 2>&1; then
+      pebble_ready=1; break
+    fi
+    i=$((i + 1)); sleep 0.25
+  done
+  if [ "$pebble_ready" -ne 1 ]; then
+    bad "a6: HTTP-01 coexistence" "Pebble did not come back up"
+    return
+  fi
+
+  local state_http01="$work/state-http01"
+  mkdir -p "$state_http01"
+  chmod 0700 "$state_http01"
+  local tardi_log3="$work/tardi-http01.log" tardi_err3="$work/tardi-http01.err"
+  TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+  TARDIGRADE_LISTEN_PORT="$main_port" \
+  TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+  TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+  TARDIGRADE_TLS_ACME_STATE_DIR="$state_http01" \
+  TARDIGRADE_TLS_ACME_DOMAINS="${h_http}" \
+  TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+  TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+  TARDIGRADE_TLS_ACME_CHALLENGES="http-01" \
+  TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
+  TARDIGRADE_TLS_HTTPS_REDIRECT=true \
+    "$tardi" run -c "$conf" >"$tardi_log3" 2>"$tardi_err3" &
+  a3_tardi_pid=$!
+
+  if a6_wait_for_cert "$state_http01" "$gid_http" 45; then
+    ok "a6: HTTP-01 remains functional with HTTPS redirect enabled"
+  else
+    bad "a6: HTTP-01 remains functional with HTTPS redirect enabled" "timed out waiting for gamma.a6.test certificate"
+  fi
+  local redir_code redir_loc
+  redir_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${h_http}" "http://127.0.0.1:${http01_tardi_port}/some/page" || echo "")"
+  redir_loc="$(curl -s -D - -o /dev/null -H "Host: ${h_http}" "http://127.0.0.1:${http01_tardi_port}/some/page" | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r\n')"
+  check_https_redirect "a6: ordinary HTTP request redirects to HTTPS" "$redir_code" "$redir_loc" "https://${h_http}:${main_port}/some/page" || true
+
+  kill "$a3_tardi_pid" 2>/dev/null || true
+  wait "$a3_tardi_pid" 2>/dev/null || true
+  a3_tardi_pid=""
+
+  # --- Secret-redaction scan across all gateway outputs -------------------
+  local -a a6_secrets=()
+  local s=""
+  s="$(private_key_secret_sample "$state_dir/account.key" 2>/dev/null || echo "")"
+  [ -n "$s" ] && a6_secrets+=("alpn account key=$s")
+  s="$(private_key_secret_sample "$state_dir/groups/$gid1/generations/$gen1_a/leaf.key" 2>/dev/null || echo "")"
+  [ -n "$s" ] && a6_secrets+=("alpha leaf key=$s")
+  s="$(private_key_secret_sample "$state_dir/groups/$gid2/generations/$gen1_b/leaf.key" 2>/dev/null || echo "")"
+  [ -n "$s" ] && a6_secrets+=("beta leaf key=$s")
+  s="$(private_key_secret_sample "$state_http01/account.key" 2>/dev/null || echo "")"
+  [ -n "$s" ] && a6_secrets+=("http01 account key=$s")
+  check_logs_for_secrets \
+    "a6: gateway logs leak no account or leaf private keys" \
+    "${a6_secrets[@]}" \
+    -- "$tardi_log1" "$tardi_err1" "$tardi_log2" "$tardi_err2" "$tardi_log3" "$tardi_err3"
+}
 
 # Isolated subshell entrypoint for run_mode_subprocess so parent-shell
 # variables (mode, pass, fail, result_rows) stay untouched across submodes.

@@ -141,6 +141,15 @@ pub const AuthzBehavior = struct {
     /// still fail closed with `BadAuthorizationResponse`, unlike an
     /// unselected challenge type omitting it.
     http01_missing_token: bool = false,
+    /// Include a `tls-alpn-01` challenge entry alongside `http-01` (or alone
+    /// when `no_http01` is also set).
+    include_tls_alpn01: bool = false,
+    /// `challenges[]` contains two distinct `tls-alpn-01` entries.
+    duplicate_tls_alpn01: bool = false,
+    /// The `tls-alpn-01` challenge's `url` points at a different origin.
+    cross_host_tls_alpn01: bool = false,
+    /// The `tls-alpn-01` challenge omits `token`.
+    tls_alpn01_missing_token: bool = false,
     /// Every authorization reports the identifier of the very first
     /// authorization ever created, simulating two distinct authorization
     /// URLs that both claim to cover the same requested name.
@@ -189,6 +198,7 @@ pub const ChallengeBehavior = struct {
     mismatched_ack_url: bool = false,
     mismatched_ack_token: bool = false,
     invalid_ack_status: bool = false,
+    ack_type_override: ?[]const u8 = null,
 };
 
 /// Scripted hostile behavior for `POST /order/{id}/finalize`.
@@ -517,7 +527,7 @@ pub const FakeCa = struct {
             try self.accountGet(allocator, path, body, log_index, &resp);
         } else if (method == .POST and std.mem.eql(u8, path, "/new-order")) {
             try self.newOrder(allocator, body, log_index, &resp);
-        } else if (method == .POST and std.mem.endsWith(u8, path, "/http-01")) {
+        } else if (method == .POST and (std.mem.endsWith(u8, path, "/http-01") or std.mem.endsWith(u8, path, "/tls-alpn-01"))) {
             try self.challengeTrigger(allocator, path, body, log_index, &resp);
         } else if (method == .POST and std.mem.startsWith(u8, path, "/authz/")) {
             try self.authzGet(allocator, path, body, log_index, &resp);
@@ -1131,6 +1141,20 @@ pub const FakeCa = struct {
                 try buf.print(allocator, ",{{\"type\":\"http-01\",\"url\":\"{s}/authz/{d}/http-01-dup\",\"token\":\"{s}-dup\"}}", .{ self.base, id, authz.token });
             }
         }
+        if (b.include_tls_alpn01) {
+            const sep: []const u8 = if (wrote_first) "," else "";
+            if (b.cross_host_tls_alpn01) {
+                try buf.print(allocator, "{s}{{\"type\":\"tls-alpn-01\",\"url\":\"https://evil.test/authz/{d}/tls-alpn-01\",\"token\":\"{s}\"}}", .{ sep, id, authz.token });
+            } else if (b.tls_alpn01_missing_token) {
+                try buf.print(allocator, "{s}{{\"type\":\"tls-alpn-01\",\"url\":\"{s}/authz/{d}/tls-alpn-01\"}}", .{ sep, self.base, id });
+            } else {
+                try buf.print(allocator, "{s}{{\"type\":\"tls-alpn-01\",\"url\":\"{s}/authz/{d}/tls-alpn-01\",\"token\":\"{s}\"}}", .{ sep, self.base, id, authz.token });
+            }
+            wrote_first = true;
+            if (b.duplicate_tls_alpn01) {
+                try buf.print(allocator, ",{{\"type\":\"tls-alpn-01\",\"url\":\"{s}/authz/{d}/tls-alpn-01-dup\",\"token\":\"{s}-dup\"}}", .{ self.base, id, authz.token });
+            }
+        }
         if (b.extra_tokenless_challenge) {
             try buf.print(allocator, "{s}{{\"type\":\"dns-persist-01\",\"url\":\"{s}/authz/{d}/dns-persist-01\",\"accounturi\":\"{s}/account/1\"}}", .{ if (wrote_first) "," else "", self.base, id, self.base });
         }
@@ -1148,7 +1172,10 @@ pub const FakeCa = struct {
         self.log.items[log_index].used_kid = v.used_kid;
         if (!v.ok) return self.failPost(allocator, v, resp);
 
-        const id = parseTrailingId(trimSuffix(path, "/http-01"), "/authz/") orelse return self.notFound(allocator, resp);
+        const is_tls_alpn = std.mem.endsWith(u8, path, "/tls-alpn-01");
+        const suffix = if (is_tls_alpn) "/tls-alpn-01" else "/http-01";
+        const default_type = if (is_tls_alpn) "tls-alpn-01" else "http-01";
+        const id = parseTrailingId(trimSuffix(path, suffix), "/authz/") orelse return self.notFound(allocator, resp);
         if (id == 0 or id > self.authorizations.items.len) return self.notFound(allocator, resp);
         if (self.script.challenge.rejected) {
             resp.status = 403;
@@ -1163,11 +1190,12 @@ pub const FakeCa = struct {
         if (self.script.challenge.malformed_ack) {
             resp.body = "{\"status\":";
         } else {
+            const ack_type = self.script.challenge.ack_type_override orelse default_type;
             const ack_url = if (self.script.challenge.mismatched_ack_url) "https://ca.test/other" else try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.base, path });
             const ack_token = if (self.script.challenge.mismatched_ack_token) "other-token" else authz.token;
             const ack_status = if (self.script.challenge.invalid_ack_status) "pending" else "processing";
             defer if (!self.script.challenge.mismatched_ack_url) allocator.free(ack_url);
-            resp.body_owned = try std.fmt.allocPrint(allocator, "{{\"type\":\"http-01\",\"url\":\"{s}\",\"token\":\"{s}\",\"status\":\"{s}\"}}", .{ ack_url, ack_token, ack_status });
+            resp.body_owned = try std.fmt.allocPrint(allocator, "{{\"type\":\"{s}\",\"url\":\"{s}\",\"token\":\"{s}\",\"status\":\"{s}\"}}", .{ ack_type, ack_url, ack_token, ack_status });
             resp.body = resp.body_owned.?;
         }
         resp.nonce = try self.freshNonce(allocator);

@@ -110,7 +110,7 @@ does not), **Missing** (nothing in tree).
 | Certificate/key/domain verification before activation | `pki.x509`, `pki.identity`, appliance key-binding precedent | A4 |
 | Atomic activation with uninterrupted connections | `ReloadableProvider` | A4 (G2) |
 | Renewal with backoff and restart recovery | none | A5 |
-| TLS-ALPN-01 and multi-SNI | SNI provider; `acme-tls/1` is only an ALPN no-overlap interop probe today | A6 |
+| TLS-ALPN-01 and multi-SNI | Native RFC 8737 `acme-tls/1` challenge certs, ClientHello selector, per-group order wiring, and Pebble `a6` harness (experimental behind `-Dacme-experimental`, TCP TLS only) | A6 (#836 / #940) |
 | No foreign TLS/crypto in production | `docs/TLS_DEPENDENCY_POLICY.md` mechanical gate | all; A7 re-verifies |
 | Deterministic CI without a real CA | none | §11, A7 |
 | Observability without secret leakage | metrics/log infrastructure | §9, A2–A5 |
@@ -161,9 +161,9 @@ muscle memory keep working.
 | `TARDIGRADE_TLS_ACME_ACCOUNT_KEY_PATH` | `acme_account_key_path` | path | `<state_dir>/account.key` | Override only for operators who pre-provision a key. |
 | `TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH` | `acme_ca_bundle_path` | path | `""` | Trust anchors used to verify the **ACME directory server**. Empty uses the system bundle. Required for private/test CAs. Loaded before privilege drop (§9.3). Never affects downstream client verification. |
 | `TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY` | `acme_renew_days_before_expiry` | u32 | `30` | Renewal window; `1..=60`, and must be less than the certificate lifetime (§5.5). |
-| `TARDIGRADE_TLS_ACME_CHALLENGES` | `acme_challenges` | enum CSV | `http-01` | `http-01`; `tls-alpn-01` is accepted only after A6. |
+| `TARDIGRADE_TLS_ACME_CHALLENGES` | `acme_challenges` | enum CSV | `http-01` | `http-01`, `tls-alpn-01`, or both comma-separated in preference order (`http-01,tls-alpn-01`, `tls-alpn-01,http-01`). Experimental (`-Dacme-experimental`, general profile only); `tls-alpn-01` is native TCP TLS only, never UDP/H3. No fallback to unconfigured challenge types. |
 | `TARDIGRADE_TLS_ACME_EAB_KID` / `_EAB_HMAC_KEY_PATH` | `acme_eab_*` | | unset | External account binding. **Out of scope for A2–A7**; reserved so the grammar does not change later. Set → config error until implemented. |
-| `TARDIGRADE_TLS_ACME_HTTP01_LISTEN` | `acme_http01_listen` | `host:port` | `0.0.0.0:80` | Dedicated challenge listener (§8.0). Required when `http-01` is configured; cannot equal the main listener. Startup-fixed. |
+| `TARDIGRADE_TLS_ACME_HTTP01_LISTEN` | `acme_http01_listen` | `host:port` | `0.0.0.0:80` | Dedicated challenge listener (§8.0). Required (and cannot overlap the main listener) when `http-01` or `https_redirect` is enabled; not bound in `tls-alpn-01`-only mode with redirect off. Startup-fixed. |
 | `TARDIGRADE_TLS_HTTPS_REDIRECT` | `https_redirect` | bool | `false` | Optional HTTP→HTTPS redirect (§8.3). Only valid with `automatic_https`. |
 
 The default directory URL is production on purpose: it matches the existing
@@ -794,7 +794,7 @@ changes no operator-visible support claim until A7.
 | **A3 Orders / HTTP-01** (#833) | `src/acme/orders.zig`: `Order`, `Authorization`, challenge, finalize, download using A2's transport; CSR writer (G4); `ChallengeStore` hardening (G5); dedicated challenge listener `acme_http01_listen` (G9, §8.0). Produces `IssuedChain{ key, chain_pem }`. Replaces the `acme_client.zig` stub surface. | protocol, CSR, challenge listener | token charset, host-bound store, listener limits §8.0, bind-before-drop, serialized CA traffic. |
 | **A4 Activation** (#834) | startup TLS-topology change so `automatic_https` yields an initially-empty TLS provider (G11, §7.4.1); `src/acme/activate.zig`: `verifyIssued()` (§6.4), `persist()` generation model (§9.2), bytes-based `prepareReloadFromBundles` (G2) on `NativeCredentialStore`; automatic-HTTPS wiring and HTTP→HTTPS redirect (G8, §8.3). Publishes through the existing provider. | verification, persistence, publish, redirect | persist-before-publish; `current` is the only commit point; no independent store; constant-time key binding. |
 | **A5 Renewal** (#835) | `src/acme/renewal_policy.zig`: pure due-date/backoff decision. `src/acme/renewal_state.zig`: durable per-group retry record. `src/acme_renewal.zig`: `Worker`, the single lifetime-managed scheduler (replaces A4's one-shot bootstrap thread), cancel/restart/reload (§5.4–5.5, G7); bounded status snapshot (§9.4). | worker lifecycle | failure floor across restarts; interruptible waits; no CA hammering. |
-| **A6 TLS-ALPN-01 / multi-SNI** | Validation-cert bundle selectable only under ALPN `acme-tls/1` (§8.4); per-group order wiring for multiple SNI names. | selector extension | validation cert never selectable for normal ALPN. |
+| **A6 TLS-ALPN-01 / multi-SNI** (#836 / #932 / #938 / #939 / #940) | Validation-cert bundle selectable only under exclusive `acme-tls/1` ALPN (§8.4); `ChallengePolicy` (`http-01`, `tls-alpn-01`, or both in preference order), per-group order wiring for multiple SNI names, binding-scoped cleanup, and Pebble `a6` harness. | `src/acme/groups.zig`, `tls_alpn_challenges.zig`, `tls_alpn_identity.zig`, `tls_alpn_credential.zig`, `orders.zig`, `acme_renewal.zig` | native TCP TLS only (never UDP/H3); no fallback outside configured policy; validation cert never selectable for normal ALPN. |
 | **A7 Interop / release gating** | Local-CA interop in CI, TLS client matrix, fuzz targets, docs/support-matrix/CHANGELOG, flip the gate and update `TLS_DEPENDENCY_POLICY.md` and `SUPPORT_MATRIX.md`. | release | no support claim before all of §11 passes; production CA never contacted by CI. |
 
 This split matches the existing child issues (#832 accounts/JWS/transport,

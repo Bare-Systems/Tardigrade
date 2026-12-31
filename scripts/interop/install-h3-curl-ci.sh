@@ -64,7 +64,7 @@ verify_binary() {
   }
 }
 
-main() {
+main() (
   local install_dir="${H3_CURL_INSTALL_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/tardigrade-h3-curl-${CURL_VERSION}}"
   local bin_path="$install_dir/curl"
 
@@ -126,7 +126,7 @@ main() {
   fi
   "$bin_path" --version >&2
   printf '%s\n' "$bin_path"
-}
+)
 
 if [ "${H3_CURL_INSTALL_SOURCE_ONLY:-0}" != "1" ]; then
   main "$@"

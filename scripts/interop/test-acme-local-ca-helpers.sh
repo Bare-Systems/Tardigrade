@@ -2263,5 +2263,85 @@ assert_eq "h3 curl wrong-hash binary was never executed" "$([ -e "$sentinel_exec
 assert_eq "h3 curl verify rejects symlink" "$rc" "1"
 assert_eq "h3 curl symlink binary was never executed" "$([ -e "$sentinel_exec" ] && echo ran || echo safe)" "safe"
 
+# Fresh install must exit 0 under set -u, export an executable CURL path,
+# remove the temporary staging/archive directory, and leave no staging file behind.
+h3_fresh_root="$tmp/h3-fresh"
+h3_fresh_bin="$h3_fresh_root/mock-bin"
+h3_fresh_install="$h3_fresh_root/install"
+h3_fresh_tmpdir="$h3_fresh_root/tmpdir"
+h3_fresh_env="$h3_fresh_root/github_env"
+mkdir -p "$h3_fresh_bin" "$h3_fresh_tmpdir"
+: >"$h3_fresh_env"
+pinned_shas="$(
+  # shellcheck source=scripts/interop/install-h3-curl-ci.sh
+  H3_CURL_INSTALL_SOURCE_ONLY=1 source "$here/install-h3-curl-ci.sh"
+  printf '%s %s\n' "$CURL_ARCHIVE_SHA256" "$CURL_BINARY_SHA256"
+)"
+pinned_archive_sha="${pinned_shas%% *}"
+pinned_binary_sha="${pinned_shas#* }"
+cat >"$h3_fresh_bin/uname" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -s) echo "Linux" ;;
+  -m) echo "x86_64" ;;
+  *) echo "unexpected uname arg: ${1:-}" >&2; exit 1 ;;
+esac
+EOF
+cat >"$h3_fresh_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+out_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    out_file="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$out_file" ] || exit 1
+printf 'mock-archive\n' >"$out_file"
+EOF
+cat >"$h3_fresh_bin/tar" <<'EOF'
+#!/usr/bin/env bash
+out_dir=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-C" ]; then
+    out_dir="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$out_dir" ] || exit 1
+cat >"$out_dir/curl" <<'MOCK'
+#!/usr/bin/env bash
+echo "curl 8.24.0 HTTP3 OpenSSL"
+MOCK
+chmod 0755 "$out_dir/curl"
+EOF
+cat >"$h3_fresh_bin/sha256sum" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+  *.tar.xz) echo "$pinned_archive_sha  \$1" ;;
+  *) echo "$pinned_binary_sha  \$1" ;;
+esac
+EOF
+chmod 0755 "$h3_fresh_bin/uname" "$h3_fresh_bin/curl" "$h3_fresh_bin/tar" "$h3_fresh_bin/sha256sum"
+h3_fresh_out=""
+h3_fresh_err="$h3_fresh_root/stderr"
+h3_fresh_out="$(
+  PATH="$h3_fresh_bin:$PATH" \
+  TMPDIR="$h3_fresh_tmpdir" \
+  H3_CURL_INSTALL_DIR="$h3_fresh_install" \
+  GITHUB_ENV="$h3_fresh_env" \
+  bash "$here/install-h3-curl-ci.sh" 2>"$h3_fresh_err"
+)" && rc=0 || rc=$?
+assert_eq "h3 curl fresh install exits 0" "$rc" "0"
+assert_eq "h3 curl fresh install stdout path" "$h3_fresh_out" "$h3_fresh_install/curl"
+assert_eq "h3 curl fresh install exports CURL" "$(cat "$h3_fresh_env")" "CURL=$h3_fresh_install/curl"
+assert_eq "h3 curl fresh install binary exists and is executable" "$([ ! -L "$h3_fresh_install/curl" ] && [ -f "$h3_fresh_install/curl" ] && [ -x "$h3_fresh_install/curl" ] && echo ok || echo bad)" "ok"
+assert_eq "h3 curl fresh install removes temp dir" "$(ls -A "$h3_fresh_tmpdir")" ""
+assert_eq "h3 curl fresh install leaves no staging files" "$(ls -A "$h3_fresh_install")" "curl"
+
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

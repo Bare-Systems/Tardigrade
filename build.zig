@@ -531,6 +531,7 @@ pub fn build(b: *std.Build) void {
         "generic proxy response cache collapses concurrent misses to one origin fill (#934)",
         "h3interop.cache_fill_reset releases waiter and unrelated QUIC request progresses before owner (#934)",
         "h3interop.rfc9220.gateway",
+        "documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)",
     };
     const integration_smoke_step = b.step("test-integration-smoke", "Run the curated PR-smoke live-process integration subset (#945), including deterministic H1/H3 cache-collapse acceptance; fails closed if any named case matches nothing");
     for (integration_smoke_filters) |filter_name| {
@@ -597,6 +598,7 @@ pub fn build(b: *std.Build) void {
     const integration_acme_smoke_filters = &[_][]const u8{
         "automatic HTTPS (#884): a live HTTP-01 issuance activates a CA-verified TLS listener",
         "native TLS listener negotiates RFC 8737 TLS-ALPN-01 for a seeded challenge and closes without HTTP dispatch (#939)",
+        "documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)",
     };
     const integration_acme_smoke_step = b.step("test-integration-acme-smoke", "Run the focused ACME-experimental PR-smoke case (#945): a live HTTP-01 issuance activating a CA-verified native TLS listener; requires -Dacme-experimental and fails closed without it or if the filter matches nothing");
     if (!acme_experimental or !acme_tls_alpn_test_hook) {
@@ -611,7 +613,7 @@ pub fn build(b: *std.Build) void {
         integration_acme_smoke_step.dependOn(&missing_acme_experimental.step);
     } else {
         // Guard every curated case independently.  An aggregate probe could
-        // still pass when one of the two filters was renamed or removed.
+        // still pass when one of the filters was renamed or removed.
         for (integration_acme_smoke_filters) |filter_name| {
             const probe = b.addTest(.{
                 .root_module = integration_mod,

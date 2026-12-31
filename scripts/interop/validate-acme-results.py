@@ -8,8 +8,10 @@ by `scripts/interop/test-acme-local-ca-helpers.sh`.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
+import re
 import sys
 import xml.etree.ElementTree as ET
 
@@ -18,6 +20,7 @@ DEFAULT_PEBBLE_IMAGE = (
     "0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef"
 )
 MODES = ("a3", "a4", "a5", "a6", "all")
+SUBMODES = ("a3", "a4", "a5", "a6")
 H3_MODES = ("a4", "a5", "a6")
 ALLOWED_CASE_STATUSES = {"pass", "fail"}
 ALLOWED_H3_STATUSES = {
@@ -28,6 +31,7 @@ ALLOWED_H3_STATUSES = {
     "verified",
     "failed",
 }
+UTC_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
 def fail(msg: str) -> None:
@@ -35,7 +39,34 @@ def fail(msg: str) -> None:
     raise SystemExit(1)
 
 
-def validate_junit(junit_path: str, mode: str, expected_pass: int, expected_fail: int) -> None:
+def is_valid_utc_timestamp(value: object) -> bool:
+    if not isinstance(value, str) or not UTC_TIMESTAMP_RE.match(value):
+        return False
+    try:
+        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+
+
+def is_nonempty_provenance(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.strip() != "unknown"
+
+
+def normalize_case_tuple(entry: dict) -> tuple[str, str, str]:
+    name = entry["name"].replace("\t", " ").replace("\n", " ")
+    status = entry["status"]
+    detail = entry["detail"].replace("\t", " ").replace("\n", " ")
+    return (name, status, detail)
+
+
+def validate_junit(
+    junit_path: str,
+    mode: str,
+    expected_cases: list[dict],
+    expected_pass: int,
+    expected_fail: int,
+) -> None:
     if not os.path.isfile(junit_path) or os.path.islink(junit_path):
         fail(f"{junit_path}: missing or non-regular JUnit file")
     try:
@@ -58,6 +89,20 @@ def validate_junit(junit_path: str, mode: str, expected_pass: int, expected_fail
     failure_elems = sum(1 for tc in cases if tc.find("failure") is not None)
     if failure_elems != expected_fail:
         fail(f"{junit_path}: found {failure_elems} failure elements, expected {expected_fail}")
+    for idx, (tc, entry) in enumerate(zip(cases, expected_cases)):
+        tc_name = tc.attrib.get("name")
+        want_name = entry["name"]
+        if tc_name != want_name:
+            fail(
+                f"{junit_path}: testcase[{idx}] name {tc_name!r} != JSON case name {want_name!r}"
+            )
+        tc_failed = tc.find("failure") is not None
+        want_failed = entry["status"] == "fail"
+        if tc_failed != want_failed:
+            fail(
+                f"{junit_path}: testcase[{idx}] ({want_name!r}) failure presence "
+                f"{tc_failed} != JSON status {entry['status']!r}"
+            )
 
 
 def validate_mode_json(
@@ -87,6 +132,13 @@ def validate_mode_json(
     if data.get("pebble_image") != expected_pebble_image:
         fail(f"{json_path}: pebble_image mismatch ({data.get('pebble_image')!r})")
 
+    if not is_valid_utc_timestamp(data.get("started_at")):
+        fail(f"{json_path}: missing or invalid UTC started_at ({data.get('started_at')!r})")
+    if not is_nonempty_provenance(data.get("zig_version")):
+        fail(f"{json_path}: missing or unknown zig_version ({data.get('zig_version')!r})")
+    if not is_nonempty_provenance(data.get("os")):
+        fail(f"{json_path}: missing or unknown os ({data.get('os')!r})")
+
     if data.get("profile") != "general":
         fail(f"{json_path}: profile {data.get('profile')!r} != 'general'")
     if data.get("acme_experimental") is not True:
@@ -104,10 +156,13 @@ def validate_mode_json(
             fail(f"{json_path}: case[{idx}] is not an object")
         name = entry.get("name")
         status = entry.get("status")
+        detail = entry.get("detail")
         if not isinstance(name, str) or not name.strip():
             fail(f"{json_path}: case[{idx}] has empty name")
         if status not in ALLOWED_CASE_STATUSES:
             fail(f"{json_path}: case[{idx}] has invalid status {status!r}")
+        if not isinstance(detail, str):
+            fail(f"{json_path}: case[{idx}] detail must be a string")
         if status == "pass":
             pass_count += 1
         else:
@@ -153,7 +208,7 @@ def validate_mode_json(
                     "expected 'verified'"
                 )
 
-    validate_junit(junit_path, mode, pass_count, fail_count)
+    validate_junit(junit_path, mode, cases, pass_count, fail_count)
     return data
 
 
@@ -177,17 +232,36 @@ def main() -> int:
     }
 
     all_data = loaded["all"]
-    expected_total_pass = sum(loaded[m]["pass"] for m in ("a3", "a4", "a5", "a6"))
+    expected_total_pass = sum(loaded[m]["pass"] for m in SUBMODES)
     if all_data["pass"] != expected_total_pass:
         fail(
             f"all-results.json pass total ({all_data['pass']}) != sum of "
             f"a3-a6 pass totals ({expected_total_pass})"
         )
-    all_started = all_data.get("started_at")
-    for m in ("a3", "a4", "a5", "a6"):
-        if loaded[m].get("started_at") != all_started:
+
+    expected_cases = [
+        normalize_case_tuple(c)
+        for m in SUBMODES
+        for c in loaded[m]["cases"]
+    ]
+    actual_cases = [normalize_case_tuple(c) for c in all_data["cases"]]
+    if actual_cases != expected_cases:
+        mismatch_idx = next(
+            (i for i, (a, b) in enumerate(zip(actual_cases, expected_cases)) if a != b),
+            min(len(actual_cases), len(expected_cases)),
+        )
+        got = actual_cases[mismatch_idx] if mismatch_idx < len(actual_cases) else "<missing>"
+        want = expected_cases[mismatch_idx] if mismatch_idx < len(expected_cases) else "<extra>"
+        fail(
+            f"all-results.json cases mismatch concatenated a3-a6 cases at index {mismatch_idx} "
+            f"(got {got!r}, want {want!r})"
+        )
+
+    all_started = all_data["started_at"]
+    for m in SUBMODES:
+        if loaded[m]["started_at"] != all_started:
             fail(
-                f"{m}-results.json started_at ({loaded[m].get('started_at')!r}) != "
+                f"{m}-results.json started_at ({loaded[m]['started_at']!r}) != "
                 f"all-results.json started_at ({all_started!r})"
             )
     for m in H3_MODES:

@@ -1157,9 +1157,12 @@ scripts/interop/run-acme-local-ca.sh all
 - **Workflow-dispatch status:** `.github/workflows/acme-local-ca.yml` requires
   `ACME_REQUIRE_H3=1` by default (and unconditionally on schedule), provisions
   a SHA-256-pinned HTTP/3-capable `curl` with OpenSSL `%{certs}` support
-  (`scripts/interop/install-h3-curl-ci.sh`), disables core dumps
-  (`ulimit -c 0`), and validates `{a3,a4,a5,a6,all}-results.{json,junit.xml}`
-  via `scripts/interop/validate-acme-results.py`. Because this new workflow is
+  (`scripts/interop/install-h3-curl-ci.sh`, verifying the binary SHA-256 before
+  executing it and rejecting symlinks), disables core dumps (`ulimit -c 0`), and
+  validates `{a3,a4,a5,a6,all}-results.{json,junit.xml}` (including UTC
+  `started_at`, `zig_version`/`os` provenance, aggregate `(name, status, detail)`
+  equality, and JUnit case parity) via `scripts/interop/validate-acme-results.py`.
+  PR #993 is implementation-only (`Refs #837`); because this new workflow is
   not yet on `main`, an exact-HEAD `workflow_dispatch` artifact link is
   **blocked / pending post-merge dispatch**; do **not** close #837 (or #836 /
   #759) until that workflow run publishes a verified H3 artifact.
@@ -1222,7 +1225,7 @@ ancestor; **blocked** = awaiting retained exact-HEAD `acme-local-ca.yml`
 | 2. HTTP-01 and supported TLS-ALPN-01, single-/multi-host, and safe rotation pass independent local-CA and client interop | `ACME_REQUIRE_H3=1 scripts/interop/run-acme-local-ca.sh all` via `.github/workflows/acme-local-ca.yml` | blocked (workflow not yet dispatched on `main`) | PR #993 HEAD; `acme-local-ca.yml` |
 | 3. Failure scenarios preserve last valid credential; no private material leaks to logs, metrics, crash artifacts, or test outputs | `ulimit -c 0`; `run-acme-local-ca.sh a5` immediate `genA`/`genB`/`genC` + `account.key` + mandatory `extract_tap_tokens_and_auths` scan; `run-acme-local-ca.sh a6` scan; helper regressions in `test-acme-local-ca-helpers.sh` | pass (helper regressions); blocked (retained workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
 | 4. Tests explicitly fail against at least one deliberate broken issuance/activation fixture on the real gateway/TLS path | `run-acme-local-ca.sh a5` Phase 0b (`state-broken` + CA proxy `corrupt_cert` mode requiring `wait_tardi_serving_cert` and `verify_sni_chain_and_identity` to exit nonzero and leave `current` absent) | pass (wired); blocked (retained workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
-| 5. Restart/reload, H1/H2/H3 claimed behavior, and listener/profile limits verified; unsupported combinations fail clearly | `tests/integration.zig` (`documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)`, `native TLS listener check rejects ACME on native builds even without credentials`); `run-acme-local-ca.sh all` with `ACME_REQUIRE_H3=1` | pass (config/profile gate); blocked (retained H3 workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
+| 5. Restart/reload, H1/H2/H3 claimed behavior, and listener/profile limits verified; unsupported combinations fail clearly | `tests/integration.zig` (`documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)` wired into both `integration_acme_smoke_filters` and `integration_smoke_filters` in `build.zig`, `native TLS listener check rejects ACME on native builds even without credentials`); `run-acme-local-ca.sh all` with `ACME_REQUIRE_H3=1` | pass (config/profile gate); blocked (retained H3 workflow artifact) | PR #993 HEAD; `acme-local-ca.yml` |
 | 6. Docs and `docs/SUPPORT_MATRIX.md` claim only validated maturity; no stable promotion solely from unit tests | `docs/SUPPORT_MATRIX.md` (`experimental`), `docs/TLS_DEPENDENCY_POLICY.md`, `docs/CONFIGURATION.md`, `docs/DEPLOYMENT.md`, `docs/RELEASE_CHECKLIST.md`, `CHANGELOG.md` | pass | PR #993 HEAD |
 | 7. Existing manual TLS, reload, and downstream interop suites continue to pass | CI [52895525070](https://github.com/Bare-Systems/Tardigrade/actions/runs/52895525070) (`Integration tests`, `H1/H2 mTLS interop`, `H3 mTLS interop`, `Test general profile native TLS listener`) | pass (rerun on final PR HEAD required) | `32896c7b3` (re-check on new HEAD) |
 

@@ -2156,6 +2156,112 @@ json.dump(d, open(p, "w"))
 PY
 python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
 assert_eq "validator rejects non-experimental metadata" "$rc" "1"
+python3 - "$val_dir/all-results.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["acme_experimental"] = True
+json.dump(d, open(p, "w"))
+PY
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator accepts restored clean fixture" "$rc" "0"
+
+# Isolated fixture mutations: equal-count case rename, detail mismatch, missing
+# timestamps across all files, invalid timestamp, missing zig_version/os, and
+# JUnit name/status mismatches must all exit 1 for the expected reason.
+run_validator_mutation() {
+  local label="$1" expected_err="$2" py_mutate="$3"
+  local mdir="$tmp/val-mut"
+  local err_out=""
+  rm -rf "$mdir"
+  cp -R "$val_dir" "$mdir"
+  python3 - "$mdir" "$py_mutate" <<'PY'
+import json, os, sys
+d, expr = sys.argv[1], sys.argv[2]
+exec(expr, {"d": d, "json": json, "os": os})
+PY
+  err_out="$(python3 "$here/validate-acme-results.py" "$mdir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 2>&1)" && rc=0 || rc=$?
+  assert_eq "$label rc" "$rc" "1"
+  tests_run=$((tests_run + 1))
+  if ! printf '%s' "$err_out" | grep -Fq -- "$expected_err"; then
+    echo "FAIL: $label unexpected stderr: $err_out (want '$expected_err')" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+}
+
+run_validator_mutation "validator rejects renamed case in all with equal counts" "cases mismatch concatenated a3-a6 cases" '
+p = os.path.join(d, "all-results.json")
+obj = json.load(open(p))
+obj["cases"][0]["name"] = "unrelated case"
+json.dump(obj, open(p, "w"))
+jp = os.path.join(d, "all-results.junit.xml")
+txt = open(jp).read().replace("a3 case", "unrelated case", 1)
+open(jp, "w").write(txt)
+'
+run_validator_mutation "validator rejects mismatched case detail in all" "cases mismatch concatenated a3-a6 cases" '
+p = os.path.join(d, "all-results.json")
+obj = json.load(open(p))
+obj["cases"][1]["detail"] = "different detail"
+json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects omitted started_at across all files" "missing or invalid UTC started_at" '
+for m in ("a3", "a4", "a5", "a6", "all"):
+    p = os.path.join(d, f"{m}-results.json")
+    obj = json.load(open(p))
+    del obj["started_at"]
+    json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects invalid started_at format" "missing or invalid UTC started_at" '
+for m in ("a3", "a4", "a5", "a6", "all"):
+    p = os.path.join(d, f"{m}-results.json")
+    obj = json.load(open(p))
+    obj["started_at"] = "2026-1-1T00:00:00Z"
+    json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects missing zig_version" "missing or unknown zig_version" '
+p = os.path.join(d, "a3-results.json")
+obj = json.load(open(p))
+del obj["zig_version"]
+json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects unknown os" "missing or unknown os" '
+p = os.path.join(d, "a4-results.json")
+obj = json.load(open(p))
+obj["os"] = "unknown"
+json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects JUnit testcase name mismatch" "JSON case name" '
+jp = os.path.join(d, "a3-results.junit.xml")
+txt = open(jp).read().replace("a3 case", "wrong junit name", 1)
+open(jp, "w").write(txt)
+'
+
+# install-h3-curl-ci.sh must verify SHA-256 before executing any binary and
+# must reject symlinks. A wrong-hash executable that writes a sentinel MUST NOT run.
+h3_inst_dir="$tmp/h3-install"
+mkdir -p "$h3_inst_dir"
+sentinel_exec="$h3_inst_dir/exec-sentinel"
+cat >"$h3_inst_dir/evil-curl" <<EOF
+#!/usr/bin/env bash
+touch "$sentinel_exec"
+echo "curl 8.24.0 HTTP3 OpenSSL"
+EOF
+chmod 0755 "$h3_inst_dir/evil-curl"
+ln -s "$h3_inst_dir/evil-curl" "$h3_inst_dir/link-curl"
+(
+  # shellcheck source=scripts/interop/install-h3-curl-ci.sh
+  H3_CURL_INSTALL_SOURCE_ONLY=1 source "$here/install-h3-curl-ci.sh"
+  verify_binary "$h3_inst_dir/evil-curl"
+) >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "h3 curl verify rejects wrong-hash binary" "$rc" "1"
+assert_eq "h3 curl wrong-hash binary was never executed" "$([ -e "$sentinel_exec" ] && echo ran || echo safe)" "safe"
+(
+  # shellcheck source=scripts/interop/install-h3-curl-ci.sh
+  H3_CURL_INSTALL_SOURCE_ONLY=1 source "$here/install-h3-curl-ci.sh"
+  verify_binary "$h3_inst_dir/link-curl"
+) >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "h3 curl verify rejects symlink" "$rc" "1"
+assert_eq "h3 curl symlink binary was never executed" "$([ -e "$sentinel_exec" ] && echo ran || echo safe)" "safe"
 
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

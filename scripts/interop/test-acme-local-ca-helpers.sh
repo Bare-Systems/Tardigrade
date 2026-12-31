@@ -2343,5 +2343,218 @@ assert_eq "h3 curl fresh install binary exists and is executable" "$([ ! -L "$h3
 assert_eq "h3 curl fresh install removes temp dir" "$(ls -A "$h3_fresh_tmpdir")" ""
 assert_eq "h3 curl fresh install leaves no staging files" "$(ls -A "$h3_fresh_install")" "curl"
 
+# --- #837 regression: a6_wait_tardi_serving_sni live publication sync ---
+# Build an ephemeral CA -> intermediate -> {alpha_gen1, alpha_gen2, beta_gen2}
+# hierarchy so verify_sni_chain_and_identity checks full chains, CA trust,
+# hostname, and exact DNS SAN sets identically to run_a6.
+a6_sync_dir="$tmp/a6-sync"
+mkdir -p "$a6_sync_dir"
+openssl ecparam -name prime256v1 -genkey -noout -out "$a6_sync_dir/root.key" 2>/dev/null
+openssl req -x509 -new -key "$a6_sync_dir/root.key" -subj "/CN=A6 Sync Test Root" -days 2 \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -out "$a6_sync_dir/root.pem" >/dev/null 2>&1
+openssl ecparam -name prime256v1 -genkey -noout -out "$a6_sync_dir/int.key" 2>/dev/null
+openssl req -new -key "$a6_sync_dir/int.key" -subj "/CN=A6 Sync Test Intermediate" \
+  -out "$a6_sync_dir/int.csr" >/dev/null 2>&1
+cat >"$a6_sync_dir/int.ext" <<'EOF'
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+EOF
+openssl x509 -req -in "$a6_sync_dir/int.csr" -CA "$a6_sync_dir/root.pem" -CAkey "$a6_sync_dir/root.key" \
+  -CAcreateserial -days 2 -extfile "$a6_sync_dir/int.ext" -out "$a6_sync_dir/int.pem" >/dev/null 2>&1
+
+make_a6_sync_leaf() {
+  local name="$1" san="$2"
+  openssl ecparam -name prime256v1 -genkey -noout -out "$a6_sync_dir/${name}.key" 2>/dev/null
+  openssl req -new -key "$a6_sync_dir/${name}.key" -subj "/CN=${san}" \
+    -out "$a6_sync_dir/${name}.csr" >/dev/null 2>&1
+  cat >"$a6_sync_dir/${name}.ext" <<EOF
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:${san}
+EOF
+  openssl x509 -req -in "$a6_sync_dir/${name}.csr" -CA "$a6_sync_dir/int.pem" -CAkey "$a6_sync_dir/int.key" \
+    -CAcreateserial -days 1 -extfile "$a6_sync_dir/${name}.ext" -out "$a6_sync_dir/${name}.leaf.pem" >/dev/null 2>&1
+  cat "$a6_sync_dir/${name}.leaf.pem" "$a6_sync_dir/int.pem" >"$a6_sync_dir/${name}.chain.pem"
+}
+make_a6_sync_leaf "alpha-gen1" "alpha.a6.test"
+make_a6_sync_leaf "alpha-gen2" "alpha.a6.test"
+make_a6_sync_leaf "beta-gen2" "beta.a6.test"
+a6_fp_a1="$(cert_fingerprint_sha256 "$a6_sync_dir/alpha-gen1.chain.pem")"
+a6_fp_a2="$(cert_fingerprint_sha256 "$a6_sync_dir/alpha-gen2.chain.pem")"
+a6_fp_b2="$(cert_fingerprint_sha256 "$a6_sync_dir/beta-gen2.chain.pem")"
+reset_counts
+check_cert_fingerprint_differs "a6 sync fixture gen1 vs gen2 differ" "$a6_fp_a1" "$a6_fp_a2" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 sync fixture gen1 vs gen2 differ rc" "$rc" "0"
+reset_counts
+check_cert_fingerprint_differs "a6 sync fixture alpha gen2 vs beta gen2 differ" "$a6_fp_a2" "$a6_fp_b2" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 sync fixture alpha gen2 vs beta gen2 differ rc" "$rc" "0"
+
+start_a6_sync_server() {
+  local port="$1" mode="$2" ready="$3" switch_after="$4"
+  python3 - "$port" "$mode" "$ready" "$switch_after" "$a6_sync_dir" <<'PY' &
+import http.server, os, socket, ssl, sys, threading, time
+port, mode, ready, switch_after, d = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+
+def make_ctx(name):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(os.path.join(d, f"{name}.chain.pem"), os.path.join(d, f"{name}.key"))
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
+
+ctx_a1 = make_ctx("alpha-gen1")
+ctx_a2 = make_ctx("alpha-gen2")
+ctx_b2 = make_ctx("beta-gen2")
+lock = threading.Lock()
+state = {"handshakes": 0, "conns": 0}
+
+if mode == "stall_second":
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(8)
+    open(ready, "w").write("ok\n")
+    while True:
+        conn, _ = srv.accept()
+        state["conns"] += 1
+        if state["conns"] == 1:
+            def serve_once(c):
+                try:
+                    sc = ctx_a1.wrap_socket(c, server_side=True)
+                    sc.settimeout(2.0)
+                    sc.recv(4096)
+                    sc.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    sc.close()
+                except Exception:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+            threading.Thread(target=serve_once, args=(conn,), daemon=True).start()
+        else:
+            def stall_conn(c):
+                try:
+                    time.sleep(10)
+                finally:
+                    c.close()
+            threading.Thread(target=stall_conn, args=(conn,), daemon=True).start()
+
+def sni_cb(ssl_sock, _sni, _initial_ctx):
+    with lock:
+        state["handshakes"] += 1
+        n = state["handshakes"]
+    if mode == "delayed" and n > switch_after:
+        ssl_sock.context = ctx_a2
+    elif mode == "cross_sni":
+        ssl_sock.context = ctx_b2
+    else:
+        ssl_sock.context = ctx_a1
+
+ctx_a1.sni_callback = sni_cb
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *a):
+        pass
+
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+srv.socket = ctx_a1.wrap_socket(srv.socket, server_side=True)
+open(ready, "w").write("ok\n")
+srv.serve_forever()
+PY
+  a6_sync_srv_pid=$!
+}
+
+# 8a. Delayed publication: initial probes see valid stale alpha-gen1 (reproducing
+#     the exact CI failure), then a6_wait_tardi_serving_sni waits across the
+#     delay until alpha-gen2 becomes active, and strict verification passes.
+a6_sync_port="$(free_port)"
+start_a6_sync_server "$a6_sync_port" "delayed" "$a6_sync_dir/delayed.ready" 4
+a3_tardi_pid="$a6_sync_srv_pid"
+wait_file "$a6_sync_dir/delayed.ready"
+
+reset_counts
+stale_out="$(verify_sni_chain_and_identity "a6 stale gen1" "$a6_sync_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_a2" "$a6_sync_dir/alpha-gen2.chain.pem" "$a6_sync_dir/stale-v2" "alpha.a6.test" 2>&1)" && rc=0 || rc=$?
+assert_eq "a6 stale valid gen1 fails strict gen2 check" "$rc" "1"
+tests_run=$((tests_run + 1))
+if ! printf '%s' "$stale_out" | grep -Fq -- "served leaf fingerprint did not match expected generation"; then
+  echo "FAIL: a6 stale gen1 unexpected failure detail: $stale_out" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+
+a6_wait_tardi_serving_sni "$a6_sync_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_a2" 10 0.02 && rc=0 || rc=$?
+assert_eq "a6 wait converges across delayed publication" "$rc" "0"
+
+reset_counts
+verify_sni_chain_and_identity "a6 delayed gen2 ok" "$a6_sync_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_a2" "$a6_sync_dir/alpha-gen2.chain.pem" "$a6_sync_dir/delayed-v2" "alpha.a6.test" >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "a6 strict gen2 verification passes after convergence" "$rc" "0"
+
+# Malformed fingerprint fails closed immediately.
+a6_wait_tardi_serving_sni "$a6_sync_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "not-a-sha256" 2 0.02 && rc=0 || rc=$?
+assert_eq "a6 wait rejects malformed fingerprint" "$rc" "1"
+
+stop_pid "$a6_sync_srv_pid"; a6_sync_srv_pid=""
+# Exited gateway PID fails closed immediately.
+a6_wait_tardi_serving_sni "$a6_sync_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_a2" 3 0.02 && rc=0 || rc=$?
+assert_eq "a6 wait fails immediately when gateway PID exited" "$rc" "1"
+a3_tardi_pid=""
+
+# 8b. Generation never becomes active (keeps serving valid alpha-gen1): fails closed.
+a6_never_port="$(free_port)"
+start_a6_sync_server "$a6_never_port" "stuck" "$a6_sync_dir/stuck.ready" 0
+a3_tardi_pid="$a6_sync_srv_pid"
+wait_file "$a6_sync_dir/stuck.ready"
+a6_wait_tardi_serving_sni "$a6_never_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_a2" 3 0.02 && rc=0 || rc=$?
+assert_eq "a6 wait fails boundedly when gen2 never becomes active" "$rc" "1"
+reset_counts
+verify_sni_chain_and_identity "a6 stuck gen1" "$a6_never_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_a2" "$a6_sync_dir/alpha-gen2.chain.pem" "$a6_sync_dir/stuck-v2" "alpha.a6.test" >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "a6 strict gen2 verification fails when stuck on gen1" "$rc" "1"
+stop_pid "$a6_sync_srv_pid"; a6_sync_srv_pid=""; a3_tardi_pid=""
+
+# 8c. Cross-SNI certificate (valid CA-signed beta-gen2 served for alpha.a6.test)
+#     fails both wait (even if expected fingerprint matches beta) and strict
+#     verification with a hostname/chain error distinct from stale-gen mismatch.
+a6_cross_port="$(free_port)"
+start_a6_sync_server "$a6_cross_port" "cross_sni" "$a6_sync_dir/cross.ready" 0
+a3_tardi_pid="$a6_sync_srv_pid"
+wait_file "$a6_sync_dir/cross.ready"
+a6_wait_tardi_serving_sni "$a6_cross_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_a2" 2 0.02 && rc=0 || rc=$?
+assert_eq "a6 wait rejects cross-SNI cert for alpha fp" "$rc" "1"
+a6_wait_tardi_serving_sni "$a6_cross_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_b2" 2 0.02 && rc=0 || rc=$?
+assert_eq "a6 wait rejects cross-SNI cert even for matching beta fp" "$rc" "1"
+reset_counts
+cross_out="$(verify_sni_chain_and_identity "a6 cross-sni" "$a6_cross_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_b2" "$a6_sync_dir/beta-gen2.chain.pem" "$a6_sync_dir/cross-v2" "alpha.a6.test" 2>&1)" && rc=0 || rc=$?
+assert_eq "a6 strict verification rejects cross-SNI cert" "$rc" "1"
+tests_run=$((tests_run + 1))
+if ! printf '%s' "$cross_out" | grep -Fq -- "openssl s_client TLS 1.3 verify failed"; then
+  echo "FAIL: a6 cross-SNI unexpected failure detail: $cross_out" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+stop_pid "$a6_sync_srv_pid"; a6_sync_srv_pid=""; a3_tardi_pid=""
+
+# 8d. Stalled TLS handshake on the openssl s_client probe times out boundedly.
+a6_stall_port="$(free_port)"
+start_a6_sync_server "$a6_stall_port" "stall_second" "$a6_sync_dir/stall.ready" 0
+a3_tardi_pid="$a6_sync_srv_pid"
+wait_file "$a6_sync_dir/stall.ready"
+stall_t0="$(date +%s)"
+a6_wait_tardi_serving_sni "$a6_stall_port" "alpha.a6.test" "$a6_sync_dir/root.pem" "$a6_fp_a2" 1 0.02 && rc=0 || rc=$?
+stall_elapsed="$(( $(date +%s) - stall_t0 ))"
+assert_eq "a6 wait times out on stalled openssl probe" "$rc" "1"
+tests_run=$((tests_run + 1))
+if [ "$stall_elapsed" -gt 9 ]; then
+  echo "FAIL: a6 wait stalled probe exceeded bounded timeout (${stall_elapsed}s)" >&2
+  tests_failed=$((tests_failed + 1))
+fi
+stop_pid "$a6_sync_srv_pid"; a6_sync_srv_pid=""; a3_tardi_pid=""
+
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

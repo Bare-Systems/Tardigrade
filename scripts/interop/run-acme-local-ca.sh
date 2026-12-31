@@ -6629,11 +6629,17 @@ a6_fd_thread_counts() {
   printf '%s\t%s\n' "$fds" "$threads"
 }
 
+# Wait until the live gateway serves /healthz=200 over CA-verified TLS 1.3 for
+# `host` and (when `want_fp` is non-empty) presents a hostname-verified leaf
+# matching the exact SHA-256 fingerprint. Both probes carry explicit timeouts.
 a6_wait_tardi_serving_sni() {
-  local port="$1" host="$2" ca_pem="$3" want_fp="$4" max_tries="${5:-100}"
+  local port="$1" host="$2" ca_pem="$3" want_fp="$4" max_tries="${5:-100}" poll_s="${6:-0.25}"
   local want_hex=""
-  want_hex="$(printf '%s' "$want_fp" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
-  local k=0 code=""
+  if [ -n "$want_fp" ]; then
+    want_hex="$(printf '%s' "$want_fp" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+    [[ "$want_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
+  fi
+  local probe_timeout_s=5 k=0 code=""
   while [ "$k" -lt "$max_tries" ]; do
     code="$(curl -s --cacert "$ca_pem" --resolve "${host}:${port}:127.0.0.1" \
       --max-time 2 -o /dev/null -w '%{http_code}' "https://${host}:${port}/healthz" 2>/dev/null || echo "")"
@@ -6641,15 +6647,22 @@ a6_wait_tardi_serving_sni() {
       if [ -z "$want_hex" ]; then
         return 0
       fi
-      local got_hex=""
-      got_hex="$(openssl s_client -tls1_3 -alpn http/1.1 -connect "127.0.0.1:${port}" -servername "$host" -CAfile "$ca_pem" </dev/null 2>/dev/null \
-        | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
-      if [ "$got_hex" = "$want_hex" ]; then
-        return 0
+      local s_rc=0 probe_out="" got_hex=""
+      probe_out="$(with_timeout "$probe_timeout_s" openssl s_client -tls1_3 -alpn http/1.1 \
+        -connect "127.0.0.1:${port}" -servername "$host" -CAfile "$ca_pem" \
+        -verify_hostname "$host" -verify_return_error \
+        </dev/null 2>/dev/null)" || s_rc=$?
+      if [ "$s_rc" -eq 0 ] && [ -n "$probe_out" ]; then
+        got_hex="$(printf '%s\n' "$probe_out" | openssl x509 -noout -fingerprint -sha256 2>/dev/null \
+          | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]' || true)"
+        if [ "$got_hex" = "$want_hex" ]; then
+          return 0
+        fi
       fi
     fi
-    kill -0 "$a3_tardi_pid" 2>/dev/null || return 1
-    k=$((k + 1)); sleep 0.25
+    kill -0 "${a3_tardi_pid:-}" 2>/dev/null || return 1
+    k=$((k + 1))
+    [ "$k" -lt "$max_tries" ] && sleep "$poll_s"
   done
   return 1
 }
@@ -7119,6 +7132,22 @@ CONF
     bad "a6: alpha gen1 committed leaf differs from temporary challenge certificate" "temporary cert fingerprint matched or missing"
   fi
 
+  # The worker persists each group's `current` pointer before atomically
+  # publishing the complete managed credential set (`republishManagedSet`).
+  # Wait boundedly for the live TLS provider to serve both gen1 fingerprints
+  # before running strict identity and chain assertions.
+  local gen1_pub_err=""
+  if ! a6_wait_tardi_serving_sni "$main_port" "$h1" "$issuing_root" "$fp1_a" 80; then
+    gen1_pub_err="alpha timed out waiting for live gen1 TLS publication"
+  elif ! a6_wait_tardi_serving_sni "$main_port" "$h2" "$issuing_root" "$fp1_b" 20; then
+    gen1_pub_err="beta timed out waiting for live gen1 TLS publication"
+  fi
+  if [ -z "$gen1_pub_err" ]; then
+    ok "a6: both managed groups published and serve their committed gen1 fingerprints"
+  else
+    bad "a6: both managed groups published and serve their committed gen1 fingerprints" "${gen1_pub_err}; $(log_summary tardi_log "$work/tardi-alpn-1.log")"
+  fi
+
   verify_sni_chain_and_identity "a6: alpha.a6.test serves its exact gen1 TLS 1.3 leaf and chain" "$main_port" "$h1" "$issuing_root" "$fp1_a" "$state_dir/groups/$gid1/generations/$gen1_a/chain.pem" "$work/alpha-v1" "$h1" || true
   verify_sni_chain_and_identity "a6: beta.a6.test serves its exact gen1 TLS 1.3 leaf and chain" "$main_port" "$h2" "$issuing_root" "$fp1_b" "$state_dir/groups/$gid2/generations/$gen1_b/chain.pem" "$work/beta-v1" "$h2" || true
   check_tls13_alpn_healthz "a6: alpha.a6.test gen1 H1 live healthz" "$main_port" "$h1" "http/1.1" "$issuing_root" "acme-a6-ok" "$work/alpha-h1" || true
@@ -7233,6 +7262,20 @@ CONF
   check_cert_fingerprint_differs "a6: alpha gen2 fingerprint differs from gen1" "$fp1_a" "$fp2_a"
   check_cert_fingerprint_differs "a6: beta gen2 fingerprint differs from gen1" "$fp1_b" "$fp2_b"
   check_cert_fingerprint_differs "a6: alpha gen2 and beta gen2 fingerprints differ" "$fp2_a" "$fp2_b"
+
+  # Wait boundedly for the worker's atomic `republishManagedSet` snapshot swap
+  # to expose both committed gen2 fingerprints on the live TLS listener.
+  local gen2_pub_err=""
+  if ! a6_wait_tardi_serving_sni "$main_port" "$h1" "$issuing_root" "$fp2_a" 80; then
+    gen2_pub_err="alpha timed out waiting for live gen2 TLS publication"
+  elif ! a6_wait_tardi_serving_sni "$main_port" "$h2" "$issuing_root" "$fp2_b" 20; then
+    gen2_pub_err="beta timed out waiting for live gen2 TLS publication"
+  fi
+  if [ -z "$gen2_pub_err" ]; then
+    ok "a6: both managed groups published and serve their committed gen2 fingerprints"
+  else
+    bad "a6: both managed groups published and serve their committed gen2 fingerprints" "${gen2_pub_err}; $(log_summary tardi_log "$work/tardi-alpn-1.log")"
+  fi
 
   verify_sni_chain_and_identity "a6: alpha.a6.test serves its exact gen2 TLS 1.3 leaf and chain" "$main_port" "$h1" "$issuing_root" "$fp2_a" "$state_dir/groups/$gid1/generations/$gen2_a/chain.pem" "$work/alpha-v2" "$h1" || true
   verify_sni_chain_and_identity "a6: beta.a6.test serves its exact gen2 TLS 1.3 leaf and chain" "$main_port" "$h2" "$issuing_root" "$fp2_b" "$state_dir/groups/$gid2/generations/$gen2_b/chain.pem" "$work/beta-v2" "$h2" || true

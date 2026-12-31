@@ -1012,7 +1012,11 @@ run_all_h3_case() {
       ok "a4: ok"
     }
     # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
-    run_a5() { ok "a5: ok"; }
+    run_a5() {
+      h3_evidence_status="$want_status"
+      h3_evidence_detail="$want_detail"
+      ok "a5: ok"
+    }
     # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
     run_a6() { ok "a6: ok"; }
     reset_counts
@@ -1062,6 +1066,190 @@ run_a4_h3_reject_case() {
 run_a4_h3_reject_case "missing-field" "{\"schema_version\":1,\"mode\":\"a4\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T03:00:00Z\",\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
 run_a4_h3_reject_case "invalid-status" "{\"schema_version\":1,\"mode\":\"a4\",\"outcome\":\"pass\",\"source_sha\":\"${head_sha}\",\"started_at\":\"2026-12-30T03:00:00Z\",\"h3_evidence\":{\"status\":\"bogus\",\"detail\":\"\"},\"pass\":1,\"fail\":0,\"cases\":[{\"name\":\"x\",\"status\":\"pass\",\"detail\":\"\"}]}"
 run_a4_h3_reject_case "crashed-no-json" ""
+
+# `all` mode aggregation must preserve separate A4 and A5 H3 statuses (PR #991 review).
+run_all_a4_a5_h3_case() {
+  local label="$1" a4_st="$2" a5_st="$3" want_top="$4" a5_mode="${5:-normal}"
+  local case_dir="$tmp/all-a4-a5-h3-$label"
+  mkdir -p "$case_dir/results"
+  (
+    results_dir="$case_dir/results"
+    mode="all"
+    h3_evidence_status="not_applicable"
+    h3_evidence_detail=""
+    h3_evidence_a4_status="not_applicable"
+    h3_evidence_a4_detail=""
+    h3_evidence_a5_status="not_applicable"
+    h3_evidence_a5_detail=""
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a3() { ok "a3: ok"; }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a4() {
+      h3_evidence_status="$a4_st"
+      h3_evidence_detail="a4-$a4_st"
+      ok "a4: ok"
+    }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a5() {
+      case "$a5_mode" in
+        crash) exit 9 ;;
+        missing_h3)
+          printf '{"schema_version":1,"mode":"a5","outcome":"pass","source_sha":"%s","started_at":"2026-12-30T03:00:00Z","pass":1,"fail":0,"cases":[{"name":"x","status":"pass","detail":""}]}\n' "$head_sha" >"$results_dir/a5-results.json"
+          write_results() { :; }
+          ;;
+        invalid_h3)
+          printf '{"schema_version":1,"mode":"a5","outcome":"pass","source_sha":"%s","started_at":"2026-12-30T03:00:00Z","h3_evidence":{"status":"bogus","detail":""},"pass":1,"fail":0,"cases":[{"name":"x","status":"pass","detail":""}]}\n' "$head_sha" >"$results_dir/a5-results.json"
+          write_results() { :; }
+          ;;
+        *)
+          h3_evidence_status="$a5_st"
+          h3_evidence_detail="a5-$a5_st"
+          ok "a5: ok"
+          ;;
+      esac
+    }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a6() { ok "a6: ok"; }
+    reset_counts
+    run_all_modes "2026-12-30T03:00:00Z" >/dev/null
+    write_results "2026-12-30T03:00:00Z" >/dev/null
+  )
+  local got_top="" got_a4="" got_a5="" got_fail=""
+  IFS=$'\t' read -r got_top got_a4 got_a5 got_fail < <(python3 - "$case_dir/results/all-results.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = d["h3_evidence_by_mode"]
+print(f"{d['h3_evidence']['status']}\t{by['a4']['status']}\t{by['a5']['status']}\t{d['fail']}")
+PY
+)
+  assert_eq "all a4+a5 h3 $label top" "$got_top" "$want_top"
+  assert_eq "all a4+a5 h3 $label a4" "$got_a4" "$a4_st"
+  assert_eq "all a4+a5 h3 $label a5" "$got_a5" "$a5_st"
+  if [ "$a5_mode" != "normal" ]; then
+    assert_eq "all a4+a5 h3 $label fail>0" "$([ "$got_fail" -gt 0 ] && echo yes || echo no)" "yes"
+  fi
+}
+run_all_a4_a5_h3_case "both-verified" "verified" "verified" "verified" "normal"
+run_all_a4_a5_h3_case "a4-ver-a5-unavail" "verified" "unavailable_no_h3_curl" "unavailable_no_h3_curl" "normal"
+run_all_a4_a5_h3_case "a4-ver-a5-failed" "verified" "failed" "failed" "normal"
+run_all_a4_a5_h3_case "a4-ver-a5-crashed" "verified" "failed" "failed" "crash"
+run_all_a4_a5_h3_case "a4-ver-a5-missing" "verified" "failed" "failed" "missing_h3"
+run_all_a4_a5_h3_case "a4-ver-a5-invalid" "verified" "failed" "failed" "invalid_h3"
+
+# a5_proxy_stat & a5_check_serialized_worker regressions (PR #991 review):
+# missing/truncated/invalid stats MUST fail nonzero and never silently return 0.
+stats_dir="$tmp/a5-stats"
+mkdir -p "$stats_dir"
+printf '%s' '{"new_order_posts": 3, "max_concurrent_new_orders": 1, "outage_attempts": 0, "bool_field": true, "neg_field": -1, "str_field": "2"}' >"$stats_dir/valid.json"
+printf '%s' '{"new_order_posts": 3' >"$stats_dir/truncated.json"
+printf '%s' '[]' >"$stats_dir/array.json"
+printf '%s' '{"new_order_posts": 0, "max_concurrent_new_orders": 0}' >"$stats_dir/zero.json"
+printf '%s' '{"new_order_posts": 3, "max_concurrent_new_orders": 2}' >"$stats_dir/overlap.json"
+
+stat_out="$(a5_proxy_stat "$stats_dir/valid.json" new_order_posts 2>/dev/null)" && rc=0 || rc=$?
+assert_eq "a5_proxy_stat valid pos rc" "$rc" "0"
+assert_eq "a5_proxy_stat valid pos val" "$stat_out" "3"
+stat_out="$(a5_proxy_stat "$stats_dir/valid.json" outage_attempts 2>/dev/null)" && rc=0 || rc=$?
+assert_eq "a5_proxy_stat valid zero rc" "$rc" "0"
+assert_eq "a5_proxy_stat valid zero val" "$stat_out" "0"
+
+for bad_spec in \
+  "missing:$stats_dir/does-not-exist.json:new_order_posts" \
+  "truncated:$stats_dir/truncated.json:new_order_posts" \
+  "array:$stats_dir/array.json:new_order_posts" \
+  "missing_field:$stats_dir/valid.json:nonexistent" \
+  "bool:$stats_dir/valid.json:bool_field" \
+  "negative:$stats_dir/valid.json:neg_field" \
+  "string:$stats_dir/valid.json:str_field"; do
+  IFS=: read -r b_label b_path b_field <<<"$bad_spec"
+  a5_proxy_stat "$b_path" "$b_field" >/dev/null 2>&1 && rc=0 || rc=$?
+  assert_eq "a5_proxy_stat rejects $b_label" "$([ "$rc" -ne 0 ] && echo yes || echo no)" "yes"
+done
+
+run_serial_case() {
+  local label="$1" path="$2" want_rc="$3"
+  (
+    reset_counts
+    a5_check_serialized_worker "serial:$label" "$path" >/dev/null
+  ) && rc=0 || rc=$?
+  assert_eq "a5_check_serialized_worker $label rc" "$rc" "$want_rc"
+}
+run_serial_case "valid" "$stats_dir/valid.json" "0"
+run_serial_case "missing" "$stats_dir/does-not-exist.json" "1"
+run_serial_case "truncated" "$stats_dir/truncated.json" "1"
+run_serial_case "zero_orders" "$stats_dir/zero.json" "1"
+run_serial_case "overlap" "$stats_dir/overlap.json" "1"
+
+# a5_stop_pid_within_deadline regressions (PR #991 review):
+# must enforce monotonic deadline, validate child exit status against Tardigrade's
+# SIGTERM contract (exit 0), and never hang on SIGTERM-ignoring or slow children.
+# Invoke directly in the parent shell (not inside $(...)) so wait() reaps the child.
+sleep 10 &
+fast_pid=$!
+a5_stop_pid_within_deadline "$fast_pid" 3 "143" >/dev/null && rc=0 || rc=$?
+fast_out="$a5_shutdown_status"
+assert_eq "a5_stop fast-term-143 rc" "$rc" "0"
+assert_eq "a5_stop fast-term-143 within_deadline" "$(printf '%s' "$fast_out" | grep -q 'exited=1 timed_out=0 wait_rc=143 status_ok=1 .*within_deadline=1' && echo yes || echo no)" "yes"
+assert_eq "a5_stop fast-term-143 dead" "$(kill -0 "$fast_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+sleep 10 &
+raw_term_pid=$!
+a5_stop_pid_within_deadline "$raw_term_pid" 3 >/dev/null && rc=0 || rc=$?
+raw_term_out="$a5_shutdown_status"
+assert_eq "a5_stop default-rejects-143 rc" "$rc" "1"
+assert_eq "a5_stop default-rejects-143 status" "$(printf '%s' "$raw_term_out" | grep -q 'exited=1 timed_out=0 wait_rc=143 status_ok=0 .*within_deadline=0' && echo yes || echo no)" "yes"
+assert_eq "a5_stop default-rejects-143 dead" "$(kill -0 "$raw_term_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+bash -c "trap 'exit 0' TERM; sleep 10 & wait \$!" &
+graceful_pid=$!
+sleep 0.1
+a5_stop_pid_within_deadline "$graceful_pid" 3 >/dev/null && rc=0 || rc=$?
+graceful_out="$a5_shutdown_status"
+assert_eq "a5_stop graceful-0 rc" "$rc" "0"
+assert_eq "a5_stop graceful-0 within_deadline" "$(printf '%s' "$graceful_out" | grep -q 'exited=1 timed_out=0 wait_rc=0 status_ok=1 .*within_deadline=1' && echo yes || echo no)" "yes"
+assert_eq "a5_stop graceful-0 dead" "$(kill -0 "$graceful_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+bash -c "trap 'exit 42' TERM; sleep 10 & wait \$!" &
+badexit_pid=$!
+sleep 0.1
+a5_stop_pid_within_deadline "$badexit_pid" 3 >/dev/null && rc=0 || rc=$?
+badexit_out="$a5_shutdown_status"
+assert_eq "a5_stop exit-42 rc" "$rc" "1"
+assert_eq "a5_stop exit-42 status" "$(printf '%s' "$badexit_out" | grep -q 'exited=1 timed_out=0 wait_rc=42 status_ok=0 .*within_deadline=0' && echo yes || echo no)" "yes"
+assert_eq "a5_stop exit-42 dead" "$(kill -0 "$badexit_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+bash -c "trap 'kill -ABRT \$\$' TERM; sleep 10 & wait \$!" &
+abort_pid=$!
+sleep 0.1
+a5_stop_pid_within_deadline "$abort_pid" 3 >/dev/null && rc=0 || rc=$?
+abort_out="$a5_shutdown_status"
+assert_eq "a5_stop sigabrt rc" "$rc" "1"
+assert_eq "a5_stop sigabrt status" "$(printf '%s' "$abort_out" | grep -q 'exited=1 timed_out=0 wait_rc=134 status_ok=0 .*within_deadline=0' && echo yes || echo no)" "yes"
+assert_eq "a5_stop sigabrt dead" "$(kill -0 "$abort_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+bash -c "trap '' TERM; while true; do sleep 1; done" &
+ign_pid=$!
+sleep 0.1
+t0="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
+a5_stop_pid_within_deadline "$ign_pid" 0.6 >/dev/null && rc=0 || rc=$?
+ign_out="$a5_shutdown_status"
+ign_bounded="$(python3 -c 'import sys,time; print("yes" if (time.monotonic()-float(sys.argv[1]))<2.5 else "no")' "$t0")"
+assert_eq "a5_stop ignore-term rc" "$rc" "1"
+assert_eq "a5_stop ignore-term timed_out" "$(printf '%s' "$ign_out" | grep -q 'exited=0 timed_out=1 .*within_deadline=0' && echo yes || echo no)" "yes"
+assert_eq "a5_stop ignore-term bounded" "$ign_bounded" "yes"
+assert_eq "a5_stop ignore-term dead" "$(kill -0 "$ign_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+
+bash -c "trap 'sleep 5; exit 0' TERM; while true; do sleep 1; done" &
+slow_pid=$!
+sleep 0.1
+t0="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
+a5_stop_pid_within_deadline "$slow_pid" 0.6 >/dev/null && rc=0 || rc=$?
+slow_out="$a5_shutdown_status"
+slow_bounded="$(python3 -c 'import sys,time; print("yes" if (time.monotonic()-float(sys.argv[1]))<2.5 else "no")' "$t0")"
+assert_eq "a5_stop slow-term rc" "$rc" "1"
+assert_eq "a5_stop slow-term timed_out" "$(printf '%s' "$slow_out" | grep -q 'exited=0 timed_out=1 .*within_deadline=0' && echo yes || echo no)" "yes"
+assert_eq "a5_stop slow-term bounded" "$slow_bounded" "yes"
+assert_eq "a5_stop slow-term dead" "$(kill -0 "$slow_pid" 2>/dev/null && echo alive || echo dead)" "dead"
 
 # Delayed rejected-reload regression (PR #990 review):
 # hold_rejected_reload MUST wait for the NEW rejection log event while keeping
@@ -1254,6 +1442,177 @@ rej_res="$(run_a4_live_rotation_python \
 kill "$rej_pid" 2>/dev/null || true; wait "$rej_pid" 2>/dev/null || true
 assert_eq "wrong reject rc" "$rc" "1"
 assert_eq "wrong reject timeout" "$(printf '%s' "$rej_res" | grep -q 'rejected_seen=0 first=rejection_event_timeout' && echo yes || echo no)" "yes"
+
+# run_a5_pinned_renewal_python H2 post-rotation regressions (PR #991 review):
+# PING-only survival must NOT pass if post-rotation H2 requests fail or fresh H2 serves old cert.
+a5_h2_dir="$tmp/a5-h2-mock"
+mkdir -p "$a5_h2_dir"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$a5_h2_dir/c1.key" -out "$a5_h2_dir/c1.pem" -days 2 \
+  -subj "/CN=a5.test" -addext "subjectAltName=DNS:a5.test" >/dev/null 2>&1
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$a5_h2_dir/c2.key" -out "$a5_h2_dir/c2.pem" -days 2 \
+  -subj "/CN=a5.test" -addext "subjectAltName=DNS:a5.test" >/dev/null 2>&1
+cat "$a5_h2_dir/c1.pem" "$a5_h2_dir/c2.pem" >"$a5_h2_dir/trust.pem"
+a5_fp1="$(openssl x509 -in "$a5_h2_dir/c1.pem" -noout -fingerprint -sha256 | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+
+run_a5_h2_mock_case() {
+  local mode_arg="$1" want_rc="$2" want_pat="$3"
+  local cdir="$a5_h2_dir/$mode_arg"
+  mkdir -p "$cdir"
+  local mport=""
+  mport="$(free_port)"
+  printf '0\n' >"$cdir/clock"
+  printf '{"new_order_posts": 1}\n' >"$cdir/stats.json"
+  : >"$cdir/tardi.log"
+  python3 - "$mport" "$a5_h2_dir/c1.pem" "$a5_h2_dir/c1.key" "$a5_h2_dir/c2.pem" "$a5_h2_dir/c2.key" \
+    "$cdir/clock" "$cdir/ready" "$cdir/release" "$cdir/srv_ready" "$mode_arg" <<'PY' >/dev/null 2>&1 &
+import os, socket, ssl, struct, sys, threading, time
+
+port = int(sys.argv[1])
+c1_p, c1_k, c2_p, c2_k = sys.argv[2:6]
+clock_p, ready_p, rel_p, srv_ready_p, behavior = sys.argv[6:11]
+stop = threading.Event()
+rotated = threading.Event()
+h2_preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+def make_ctx(cert_p, key_p):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(cert_p, key_p)
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+    return ctx
+
+ctx1 = make_ctx(c1_p, c1_k)
+ctx2 = make_ctx(c2_p, c2_k)
+
+def h2_frame(ftype, flags, sid, payload):
+    return struct.pack("!I", len(payload))[1:] + bytes([ftype, flags]) + struct.pack("!I", sid & 0x7FFFFFFF) + payload
+
+def recv_exact(conn, n):
+    out = bytearray()
+    while len(out) < n:
+        ch = conn.recv(n - len(out))
+        if not ch:
+            return None
+        out.extend(ch)
+    return bytes(out)
+
+def watch_files():
+    while not stop.is_set():
+        try:
+            if not os.path.exists(ready_p) and os.path.exists(clock_p):
+                if open(clock_p).read().strip() == "123":
+                    open(ready_p, "w").write("a5.test\t/.well-known/acme-challenge/tok\n")
+            if not rotated.is_set() and os.path.exists(rel_p):
+                rotated.set()
+        except Exception:
+            pass
+        time.sleep(0.02)
+
+def handle_h1(tls):
+    body = b"acme-a5-ok"
+    resp = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode() + body
+    buf = bytearray()
+    while not stop.is_set():
+        ch = tls.recv(4096)
+        if not ch:
+            return
+        buf.extend(ch)
+        while b"\r\n\r\n" in buf:
+            idx = buf.index(b"\r\n\r\n")
+            del buf[:idx + 4]
+            tls.sendall(resp)
+
+def handle_h2(tls, is_held):
+    if recv_exact(tls, len(h2_preface)) != h2_preface:
+        return
+    tls.sendall(h2_frame(4, 0, 0, b""))
+    body = b"acme-a5-ok"
+    while not stop.is_set():
+        hdr = recv_exact(tls, 9)
+        if hdr is None:
+            return
+        length = int.from_bytes(hdr[0:3], "big")
+        ftype, flags = hdr[3], hdr[4]
+        sid = int.from_bytes(hdr[5:9], "big") & 0x7FFFFFFF
+        payload = recv_exact(tls, length) if length else b""
+        if ftype == 4 and not (flags & 1):
+            tls.sendall(h2_frame(4, 1, 0, b""))
+        elif ftype == 6 and not (flags & 1):
+            tls.sendall(h2_frame(6, 1, 0, payload))
+        elif ftype == 1 and (flags & 1):
+            if is_held and rotated.is_set():
+                if behavior == "ping_only_rst":
+                    tls.sendall(h2_frame(3, 0, sid, struct.pack("!I", 2)))
+                    continue
+                if behavior == "ping_only_goaway":
+                    tls.sendall(h2_frame(7, 0, 0, struct.pack("!II", sid, 0)))
+                    return
+                if behavior == "ping_only_500":
+                    tls.sendall(h2_frame(1, 0x04, sid, b"\x8e"))
+                    tls.sendall(h2_frame(0, 0x01, sid, b"err"))
+                    continue
+            tls.sendall(h2_frame(1, 0x04, sid, b"\x88"))
+            tls.sendall(h2_frame(0, 0x01, sid, body))
+
+def handle_conn(raw):
+    try:
+        # Wrap with ctx1, pick ctx2 for new post-rotation conns (except fresh_h2_old_cert h2).
+        is_rot_conn = rotated.is_set()
+        use_ctx = ctx2 if is_rot_conn else ctx1
+        if is_rot_conn and behavior == "fresh_h2_old_cert":
+            # Peek ClientHello ALPN to serve ctx2 to H1 and ctx1 to H2.
+            peek = raw.recv(1024, socket.MSG_PEEK)
+            if b"\x02h2" in peek:
+                use_ctx = ctx1
+        with use_ctx.wrap_socket(raw, server_side=True) as tls:
+            tls.settimeout(8)
+            is_held = not is_rot_conn
+            if tls.selected_alpn_protocol() == "h2":
+                handle_h2(tls, is_held)
+            else:
+                handle_h1(tls)
+    except OSError:
+        pass
+
+threading.Thread(target=watch_files, daemon=True).start()
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+srv.settimeout(0.2)
+open(srv_ready_p, "w").write("ready\n")
+try:
+    while not stop.is_set():
+        try:
+            c, _ = srv.accept()
+        except socket.timeout:
+            continue
+        threading.Thread(target=handle_conn, args=(c,), daemon=True).start()
+finally:
+    stop.set()
+    srv.close()
+PY
+  local mpid=$!
+  wait_file "$cdir/srv_ready"
+  local mres="" mrc=0
+  mres="$(run_a5_pinned_renewal_python \
+    "$mport" "a5.test" "$a5_h2_dir/trust.pem" "$mpid" \
+    "$a5_fp1" "$cdir/clock" "123" \
+    "$cdir/ready" "$cdir/release" "$cdir/timeout" \
+    "$cdir/tardi.log" "$cdir/stats.json" "0")" || mrc=$?
+  kill "$mpid" 2>/dev/null || true
+  wait "$mpid" 2>/dev/null || true
+  assert_eq "a5 h2 mock $mode_arg rc" "$mrc" "$want_rc"
+  assert_eq "a5 h2 mock $mode_arg match" "$(printf '%s' "$mres" | grep -q "$want_pat" && echo yes || echo no)" "yes"
+}
+run_a5_h2_mock_case "ok" "0" "^ok=1 "
+run_a5_h2_mock_case "ping_only_rst" "1" "h2_held_post_rst_stream"
+run_a5_h2_mock_case "ping_only_500" "1" "h2_held_post_bad_status:500"
+run_a5_h2_mock_case "ping_only_goaway" "1" "h2_held_post_goaway"
+run_a5_h2_mock_case "fresh_h2_old_cert" "1" "fresh_h2_fp_mismatch"
 
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

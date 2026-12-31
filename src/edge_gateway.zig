@@ -149,6 +149,62 @@ fn seedAcmeTlsAlpnTestChallenge(
     try registry.put(now, host, std.mem.zeroes(http.acme.tls_alpn_challenges.Binding), key_authorization, std.math.maxInt(i64));
 }
 
+const max_acme_test_clock_offset_seconds: i64 = 3650 * 24 * 60 * 60;
+const default_acme_renewal_max_wake_seconds: i64 = 12 * 60 * 60;
+
+fn parseAcmeTestClockOffset(raw: []const u8) i64 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+    const parsed = std.fmt.parseInt(i64, trimmed, 10) catch return 0;
+    if (parsed < -max_acme_test_clock_offset_seconds or parsed > max_acme_test_clock_offset_seconds) return 0;
+    return parsed;
+}
+
+fn parseAcmeTestMaxWakeSeconds(raw: []const u8) i64 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return default_acme_renewal_max_wake_seconds;
+    const parsed = std.fmt.parseInt(i64, trimmed, 10) catch return default_acme_renewal_max_wake_seconds;
+    if (parsed < 1 or parsed > default_acme_renewal_max_wake_seconds) return default_acme_renewal_max_wake_seconds;
+    return parsed;
+}
+
+const AcmeTestClock = struct {
+    path: []const u8 = "",
+};
+
+fn readAcmeTestClockOffset(path: []const u8) i64 {
+    if (path.len == 0) return 0;
+    var file = compat.cwd().openFile(path, .{}) catch return 0;
+    defer file.close();
+    var io_buf: [128]u8 = undefined;
+    var reader = file.file.reader(compat.io(), &io_buf);
+    var buf: [64]u8 = undefined;
+    const n = reader.interface.readSliceShort(&buf) catch return 0;
+    return parseAcmeTestClockOffset(buf[0..n]);
+}
+
+fn acmeTestClockNow(ctx: ?*anyopaque) i64 {
+    const clock: *const AcmeTestClock = @ptrCast(@alignCast(ctx.?));
+    return compat.unixTimestamp() +| readAcmeTestClockOffset(clock.path);
+}
+
+test "parseAcmeTestClockOffset bounds signed offsets and rejects garbage (#835)" {
+    try std.testing.expectEqual(@as(i64, 0), parseAcmeTestClockOffset(""));
+    try std.testing.expectEqual(@as(i64, 5_270_400), parseAcmeTestClockOffset("5270400\n"));
+    try std.testing.expectEqual(@as(i64, -3600), parseAcmeTestClockOffset("  -3600 \r\n"));
+    try std.testing.expectEqual(@as(i64, 0), parseAcmeTestClockOffset("not-a-number"));
+    try std.testing.expectEqual(@as(i64, 0), parseAcmeTestClockOffset("999999999999999"));
+}
+
+test "parseAcmeTestMaxWakeSeconds clamps accepted interval to 1..43200s (#835)" {
+    try std.testing.expectEqual(default_acme_renewal_max_wake_seconds, parseAcmeTestMaxWakeSeconds(""));
+    try std.testing.expectEqual(@as(i64, 1), parseAcmeTestMaxWakeSeconds("1\n"));
+    try std.testing.expectEqual(@as(i64, 60), parseAcmeTestMaxWakeSeconds("60"));
+    try std.testing.expectEqual(default_acme_renewal_max_wake_seconds, parseAcmeTestMaxWakeSeconds("0"));
+    try std.testing.expectEqual(default_acme_renewal_max_wake_seconds, parseAcmeTestMaxWakeSeconds("43201"));
+    try std.testing.expectEqual(default_acme_renewal_max_wake_seconds, parseAcmeTestMaxWakeSeconds("bad"));
+}
+
 /// Takes a mutable config because the startup generation publishes its parsed
 /// ACL back onto it (`EdgeConfig.parsed_access_control`), which is what pairs
 /// authorization state with the configuration generation a request leases.
@@ -701,8 +757,22 @@ pub fn run(cfg: *edge_config.EdgeConfig) !void {
     // recomputes which groups still need a certificate from the same
     // on-disk state `recoverFromDisk` just read.
     var acme_renewal_worker: ?acme_renewal.Worker = null;
+    var acme_test_clock: AcmeTestClock = .{};
+    var acme_test_max_wake_seconds: i64 = default_acme_renewal_max_wake_seconds;
+    if (build_options.acme_renewal_test_hook_enabled) {
+        if (std.c.getenv("TARDIGRADE_ACME_TEST_CLOCK_OFFSET_FILE")) |v| {
+            acme_test_clock.path = std.mem.span(v);
+        }
+        if (std.c.getenv("TARDIGRADE_ACME_TEST_MAX_WAKE_SECONDS")) |v| {
+            acme_test_max_wake_seconds = parseAcmeTestMaxWakeSeconds(std.mem.span(v));
+        }
+    }
     defer if (acme_renewal_worker) |*worker| worker.stopAndJoin();
     if (cfg.tls_acme_enabled) {
+        const acme_startup_now = if (build_options.acme_renewal_test_hook_enabled)
+            compat.unixTimestamp() +| readAcmeTestClockOffset(acme_test_clock.path)
+        else
+            compat.unixTimestamp();
         const recovered = acme_activation.recoverFromDisk(
             state_allocator,
             cfg.tls_acme_domains_spec,
@@ -712,7 +782,7 @@ pub fn run(cfg: *edge_config.EdgeConfig) !void {
             native_sni_specs,
             &native_credentials.?,
             &published_hosts.?,
-            compat.unixTimestamp(),
+            acme_startup_now,
         ) catch |err| {
             state.logger.err(null, "ACME state directory rejected at startup ({s}); refusing to start", .{@errorName(err)});
             return err;
@@ -737,6 +807,11 @@ pub fn run(cfg: *edge_config.EdgeConfig) !void {
             .credential_config_ctx = &config_store,
             .group_list = recovered.group_list,
             .renew_days_before_expiry = cfg.tls_acme_renew_days_before_expiry,
+            .max_wake_interval_seconds = acme_test_max_wake_seconds,
+            .unix_clock = if (build_options.acme_renewal_test_hook_enabled)
+                .{ .ctx = &acme_test_clock, .nowFn = acmeTestClockNow }
+            else
+                .{},
             .logger = state.logger,
         };
         // Read-only: the metrics scrape path pulls a bounded status

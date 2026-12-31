@@ -422,12 +422,15 @@ validation request reaches the real shipping `acme_http01_listener.Listener`
 over the Docker bridge (`--add-host NAME:host-gateway`); there is no shared
 code between the CA and the system under test.
 
-Modes: `a3 | a4 | a5 | a6 | all`. `a3` (#833) and `a4` (#834) are implemented today:
+Modes: `a3 | a4 | a5 | a6 | all`. `a3` (#833), `a4` (#834), and `a5` (#835) are implemented today:
 
 ```sh
 ./scripts/zig-build -Dacme-experimental
 scripts/interop/run-acme-local-ca.sh a3
 scripts/interop/run-acme-local-ca.sh a4
+
+./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook
+scripts/interop/run-acme-local-ca.sh a5
 ```
 
 `a3` stands up Pebble, issues a real multi-SAN certificate for two test
@@ -484,17 +487,37 @@ consistency (`source_sha`, `mode`, `started_at`, non-empty `cases`, totals, and
 `outcome`), and aggregates the per-mode JSON results so resources or stale
 passes never leak across modes.
 
-`a5`/`a6` are explicit "not yet available" gates -- running them reports
-`FAIL` and a nonzero exit, never a silent skip or a false pass. They are
-deferred follow-up work (successive natural timer-driven renewal/restart/fault
-evidence, and TLS-ALPN-01 once #940 lands), along with CI wiring.
+`a5` (#835) runs `tardi` built with `-Dacme-experimental -Dacme-renewal-test-hook`
+(a compile-time-gated, test-only injectable clock offset and bounded wake
+interval; off by default and never set for release builds) against Pebble behind
+a local TLS fault-injection proxy (`PEBBLE_AUTHZREUSE=0`,
+`PEBBLE_WFE_NONCEREJECT=0`, pinned to Pebble's 90-day `default` profile for
+deterministic renewal/expiry offsets). It verifies initial issuance (`genA`),
+low-cardinality `/status/metrics` (`tardigrade_acme_renewal_*`, hex group digest
+only), zero spurious orders while outside the renewal window, two sequential
+automatic renewals (`A -> B -> C`) with pinned HTTP/1.1 and HTTP/2 connections
+remaining alive and overlapping `SIGHUP` producing no duplicate order, live
+HTTP/3 probes across `genA`/`genB`/`genC` when HTTP/3-capable `curl` is
+installed, single serialized worker enforcement (`max concurrent newOrder <= 1`),
+offline restart and `SIGHUP` between renewals with zero CA calls, CA `429` +
+`Retry-After` honoring and cross-restart persistence, real Pebble authorization
+failure cleanup, corrupt `renewal.json` conservative 5-minute cooldown, failed
+persistence (`chmod 500 generations/`) preserving the committed generation with
+`persistence` failure classification, `SIGTERM` shutdown during an active
+HTTP-01 challenge, expired certificate + unreachable CA fail-closed behavior
+without hot retries, and secret-redaction scans across all gateway outputs and
+metrics snapshots.
+
+`a6` is an explicit "not yet available" gate -- running it reports `FAIL` and
+a nonzero exit, never a silent skip or a false pass. It is deferred follow-up
+work (TLS-ALPN-01 once #940 lands), along with CI wiring.
 
 ```sh
 KEEP_LOGS=1 ACME_INTEROP_RESULTS_DIR=/tmp/acme-evidence scripts/interop/run-acme-local-ca.sh a3
 ```
 
 `KEEP_LOGS=1` retains only explicitly allowlisted safe generated metadata
-(`build.log`, `a3.conf`, `a4.conf`); raw HTTP/TLS/CA outputs, credential-bearing
+(`build.log`, `a3.conf`, `a4.conf`, `a5.conf`); raw HTTP/TLS/CA outputs, credential-bearing
 state, tap captures, private keys, and process logs are always deleted on exit.
 JSON and JUnit evidence (source SHA, Pebble image digest, Zig version, OS,
 per-case pass/fail) is always written to `ACME_INTEROP_RESULTS_DIR` (default

@@ -130,6 +130,16 @@ pub fn build(b: *std.Build) void {
         "Compile the #939 TLS-ALPN-01 synthetic activation hook; test-only, never for release builds",
     ) orelse false;
     build_options.addOption(bool, "acme_tls_alpn_test_hook_enabled", acme_tls_alpn_test_hook);
+    // #835: compile-time-gated injectable clock offset and bounded wake
+    // interval for the independent local-CA A5 renewal acceptance harness
+    // (`scripts/interop/run-acme-local-ca.sh a5`). Off by default and never
+    // set for release builds or ordinary `-Dacme-experimental` artifacts.
+    const acme_renewal_test_hook = b.option(
+        bool,
+        "acme-renewal-test-hook",
+        "Compile the #835 ACME renewal test clock/wake hook; test-only, never for release builds",
+    ) orelse false;
+    build_options.addOption(bool, "acme_renewal_test_hook_enabled", acme_renewal_test_hook);
     const compat_mod = b.createModule(.{
         .root_source_file = b.path("src/zig_compat.zig"),
         .target = target,

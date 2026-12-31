@@ -25,21 +25,23 @@
 # is used as before. No DNS server, no `pebble-challtestsrv`, and no code
 # sharing with the system under test.
 #
-# Modes: a3, a4, a5, a6, all. `a3` (#833) and `a4` (#834) are implemented;
-# `a5`/`a6` are explicit, non-silent "not yet available" gates -- running them
-# (directly or via `all`) reports FAIL and exits nonzero rather than reporting
-# a false pass or being silently skipped. See `docs/ACME_AUTOMATIC_HTTPS.md` and
-# the tracking issues (#833 a3, #834 a4, #835 a5, #940 a6, #837 release gate)
-# for what each mode is meant to cover.
+# Modes: a3, a4, a5, a6, all. `a3` (#833), `a4` (#834), and `a5` (#835) are
+# implemented; `a6` is an explicit, non-silent "not yet available" gate --
+# running it (directly or via `all`) reports FAIL and exits nonzero rather
+# than reporting a false pass or being silently skipped. See
+# `docs/ACME_AUTOMATIC_HTTPS.md` and the tracking issues (#833 a3, #834 a4,
+# #835 a5, #940 a6, #837 release gate) for what each mode is meant to cover.
 #
 # usage: scripts/interop/run-acme-local-ca.sh <a3|a4|a5|a6|all>
 #   TARDI_BIN                 gateway binary (default zig-out/bin/tardi;
 #                              must be built with -Dacme-experimental)
+#   TARDI_A5_BIN              optional override for a5 (must be built with
+#                              -Dacme-experimental -Dacme-renewal-test-hook)
 #   PEBBLE_IMAGE               pinned Pebble image reference (default below)
 #   ACME_INTEROP_RESULTS_DIR   where JSON/JUnit evidence is written
 #                              (default <repo>/.zig-cache/acme-interop)
 #   KEEP_LOGS=1                keep only explicitly safe generated metadata
-#                              (a3.conf, a4.conf, and build.log); raw
+#                              (a3.conf, a4.conf, a5.conf, and build.log); raw
 #                              HTTP/TLS/CA outputs, credential-bearing state,
 #                              tap logs, private keys, and process logs are
 #                              always deleted on exit
@@ -108,6 +110,7 @@ a3_extract_name=""
 a3_tardi_pid=""
 a3_tap_pid=""
 a4_issuer_pid=""
+a5_proxy_pid=""
 h3_evidence_status="not_applicable"
 h3_evidence_detail=""
 reset_cleanup_globals() {
@@ -117,6 +120,7 @@ reset_cleanup_globals() {
   a3_tardi_pid=""
   a3_tap_pid=""
   a4_issuer_pid=""
+  a5_proxy_pid=""
   h3_evidence_status="not_applicable"
   h3_evidence_detail=""
 }
@@ -124,6 +128,7 @@ cleanup() {
   [ -n "${a4_issuer_pid:-}" ] && kill "$a4_issuer_pid" 2>/dev/null
   [ -n "${a3_tardi_pid:-}" ] && kill "$a3_tardi_pid" 2>/dev/null
   [ -n "${a3_tap_pid:-}" ] && kill "$a3_tap_pid" 2>/dev/null
+  [ -n "${a5_proxy_pid:-}" ] && kill "$a5_proxy_pid" 2>/dev/null
   [ -n "${a3_extract_name:-}" ] && docker rm -f "$a3_extract_name" >/dev/null 2>&1
   [ -n "${a3_pebble_name:-}" ] && docker rm -f "$a3_pebble_name" >/dev/null 2>&1
   wait 2>/dev/null
@@ -137,7 +142,7 @@ cleanup() {
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         base="${entry##*/}"
         case "$base" in
-          build.log | a3.conf | a4.conf) ;;
+          build.log | a3.conf | a4.conf | a5.conf) ;;
           *) rm -rf -- "$entry" ;;
         esac
       done
@@ -4090,7 +4095,1453 @@ CONF
     -- "${all_a4_logs[@]}"
 }
 
-run_a5() { skip_mode "a5: successive live renewal, restart and fault evidence" "not yet implemented by this harness (#941 first increment is a3-only; see the PR body for the deferred scope)"; }
+# ---------------------------------------------------------------- a5 mode --
+
+a5_write_json() {
+  local path="$1" json_body="$2"
+  local tmp="${path}.tmp"
+  printf '%s\n' "$json_body" >"$tmp"
+  mv -f "$tmp" "$path"
+}
+
+a5_set_clock_offset() {
+  local path="$1" offset_s="$2"
+  local tmp="${path}.tmp"
+  printf '%s\n' "$offset_s" >"$tmp"
+  mv -f "$tmp" "$path"
+}
+
+a5_proxy_stat() {
+  local stats_path="$1" field="$2"
+  python3 - "$stats_path" "$field" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        d = json.load(f)
+    print(d.get(sys.argv[2], 0))
+except Exception:
+    print(0)
+PY
+}
+
+a5_renewal_json_field() {
+  local path="$1" field="$2"
+  python3 - "$path" "$field" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        d = json.load(f)
+    v = d.get(sys.argv[2], "")
+    print("" if v is None else v)
+except Exception:
+    print("")
+PY
+}
+
+ensure_tardi_a5_bin() {
+  local work="$1"
+  local bin="${TARDI_A5_BIN:-$tardi}"
+  local need_build=0
+  if [ -n "${TARDI_A5_BIN:-}" ]; then
+    need_build=0
+  elif [ -n "${TARDI_BIN:-}" ]; then
+    need_build=0
+  else
+    need_build=1
+  fi
+  if [ "$need_build" -eq 1 ]; then
+    local build_cmd=("zig" "build")
+    if [ -x "$root/scripts/zig-build" ]; then
+      build_cmd=("$root/scripts/zig-build")
+    fi
+    if ! (cd "$root" && with_timeout 180 "${build_cmd[@]}" -Dacme-experimental -Dacme-renewal-test-hook) >"$work/build.log" 2>&1; then
+      bad "a5: prerequisites" "bounded experimental+renewal-hook build failed or timed out; $(log_summary build_log "$work/build.log")"
+      return 1
+    fi
+  fi
+  if [ ! -x "$bin" ]; then
+    bad "a5: prerequisites" "gateway binary not found/executable at $bin -- build with: ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook"
+    return 1
+  fi
+  local head_sha version_out
+  head_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
+  version_out="$("$bin" version 2>/dev/null)"
+  case "$version_out" in
+    *"commit=${head_sha}"*"acme-experimental=true"*"acme-renewal-test-hook=true"*) ;;
+    *)
+      bad "a5: prerequisites" "gateway binary does not prove it was built from commit=${head_sha} with -Dacme-experimental -Dacme-renewal-test-hook (version output length=${#version_out})"
+      return 1
+      ;;
+  esac
+  ok "a5: the gateway binary under test is independently confirmed built from this commit with -Dacme-experimental -Dacme-renewal-test-hook"
+  return 0
+}
+
+generate_a5_proxy_certs() {
+  local out_dir="$1"
+  mkdir -p "$out_dir"
+  cat >"$out_dir/ext.cnf" <<'CNF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1
+CNF
+  openssl ecparam -name prime256v1 -genkey -noout -out "$out_dir/ca.key" 2>/dev/null &&
+  openssl req -x509 -new -key "$out_dir/ca.key" -sha256 -days 2 -subj "/CN=Tardigrade A5 Proxy CA" -out "$out_dir/ca.pem" 2>/dev/null &&
+  openssl ecparam -name prime256v1 -genkey -noout -out "$out_dir/server.key" 2>/dev/null &&
+  openssl req -new -key "$out_dir/server.key" -subj "/CN=127.0.0.1" -out "$out_dir/server.csr" 2>/dev/null &&
+  openssl x509 -req -in "$out_dir/server.csr" -CA "$out_dir/ca.pem" -CAkey "$out_dir/ca.key" -CAcreateserial \
+    -days 2 -sha256 -extfile "$out_dir/ext.cnf" -out "$out_dir/server.pem" 2>/dev/null
+}
+
+start_a5_ca_proxy() {
+  local listen_port="$1" upstream_port="$2" upstream_ca="$3"
+  local server_cert="$4" server_key="$5"
+  local ctrl_path="$6" stats_path="$7" log_path="$8" out_path="$9" err_path="${10}"
+  python3 - "$listen_port" "$upstream_port" "$upstream_ca" \
+    "$server_cert" "$server_key" "$ctrl_path" "$stats_path" "$log_path" \
+    >"$out_path" 2>"$err_path" <<'PY' &
+import base64, http.client, json, os, socket, ssl, sys, threading, urllib.parse
+
+(
+    listen_port,
+    upstream_port,
+    upstream_ca,
+    server_cert,
+    server_key,
+    ctrl_path,
+    stats_path,
+    log_path,
+) = sys.argv[1:9]
+listen_port = int(listen_port)
+upstream_port = int(upstream_port)
+
+lock = threading.Lock()
+stats = {
+    "total_requests": 0,
+    "new_order_posts": 0,
+    "rate_limited_posts": 0,
+    "outage_attempts": 0,
+    "active_new_orders": 0,
+    "max_concurrent_new_orders": 0,
+    "new_order_path": "",
+}
+nonce_seq = {"n": 0}
+
+
+def write_stats():
+    tmp = stats_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(stats, f)
+    os.replace(tmp, stats_path)
+
+
+def read_ctrl():
+    try:
+        with open(ctrl_path) as f:
+            return json.load(f)
+    except Exception:
+        return {"mode": "passthrough", "retry_after": 900}
+
+
+def log_line(msg):
+    with open(log_path, "a") as f:
+        f.write(msg + "\n")
+
+
+def next_nonce():
+    with lock:
+        nonce_seq["n"] += 1
+        raw = f"a5-rl-nonce-{nonce_seq['n']:08d}".encode()
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def read_http_request(conn):
+    conn.settimeout(10.0)
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        buf += chunk
+        if len(buf) > 65536:
+            return None
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    parts = lines[0].decode("latin-1").split(" ")
+    if len(parts) < 2:
+        return None
+    method, path = parts[0], parts[1]
+    headers = []
+    content_length = 0
+    for line in lines[1:]:
+        if b":" not in line:
+            continue
+        k, v = line.split(b":", 1)
+        ks = k.decode("latin-1").strip()
+        vs = v.decode("latin-1").strip()
+        headers.append((ks, vs))
+        if ks.lower() == "content-length":
+            try:
+                content_length = int(vs)
+            except ValueError:
+                return None
+    body = rest
+    while len(body) < content_length:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        body += chunk
+    return method, path, headers, body[:content_length]
+
+
+def send_http_response(conn, status, reason, headers, body):
+    out = [f"HTTP/1.1 {status} {reason}\r\n".encode("latin-1")]
+    for k, v in headers:
+        kl = k.lower()
+        if kl in ("transfer-encoding", "connection", "content-length"):
+            continue
+        out.append(f"{k}: {v}\r\n".encode("latin-1"))
+    out.append(f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("latin-1"))
+    out.append(body)
+    conn.sendall(b"".join(out))
+
+
+server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+server_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+server_ctx.set_alpn_protocols(["http/1.1"])
+server_ctx.load_cert_chain(certfile=server_cert, keyfile=server_key)
+
+upstream_ctx = ssl.create_default_context(cafile=upstream_ca)
+upstream_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+
+old_prefix = f"https://127.0.0.1:{upstream_port}".encode("ascii")
+new_prefix = f"https://127.0.0.1:{listen_port}".encode("ascii")
+
+
+def handle_client(raw_sock):
+    ctrl = read_ctrl()
+    if ctrl.get("mode") == "outage":
+        with lock:
+            stats["outage_attempts"] += 1
+            write_stats()
+            log_line("OUTAGE drop")
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+        return
+    tls_conn = None
+    is_new_order = False
+    try:
+        tls_conn = server_ctx.wrap_socket(raw_sock, server_side=True)
+        req = read_http_request(tls_conn)
+        if req is None:
+            return
+        method, path, headers, body = req
+        ctrl = read_ctrl()
+        mode = ctrl.get("mode", "passthrough")
+        if mode == "outage":
+            with lock:
+                stats["outage_attempts"] += 1
+                write_stats()
+                log_line(f"OUTAGE {method} {path}")
+            return
+        with lock:
+            stats["total_requests"] += 1
+            known_new_order = stats["new_order_path"]
+            is_new_order = (method == "POST" and known_new_order and path == known_new_order)
+            if is_new_order:
+                stats["new_order_posts"] += 1
+                stats["active_new_orders"] += 1
+                if stats["active_new_orders"] > stats["max_concurrent_new_orders"]:
+                    stats["max_concurrent_new_orders"] = stats["active_new_orders"]
+            write_stats()
+
+        if is_new_order and mode == "rate_limit":
+            retry_after = int(ctrl.get("retry_after", 900))
+            rl_body = json.dumps({
+                "type": "urn:ietf:params:acme:error:rateLimited",
+                "detail": "harness-injected 429",
+            }).encode("utf-8")
+            with lock:
+                stats["rate_limited_posts"] += 1
+                write_stats()
+                log_line(f"{method} {path} 429 rate_limit retry_after={retry_after}")
+            send_http_response(
+                tls_conn,
+                429,
+                "Too Many Requests",
+                [
+                    ("Content-Type", "application/problem+json"),
+                    ("Replay-Nonce", next_nonce()),
+                    ("Retry-After", str(retry_after)),
+                ],
+                rl_body,
+            )
+            return
+
+        fwd_headers = {}
+        for k, v in headers:
+            if k.lower() in ("connection", "content-length"):
+                continue
+            fwd_headers[k] = v
+        up = http.client.HTTPSConnection("127.0.0.1", upstream_port, timeout=15, context=upstream_ctx)
+        try:
+            up.request(method, path, body=body if body else None, headers=fwd_headers)
+            resp = up.getresponse()
+            resp_body = resp.read()
+            resp_headers = []
+            for k, v in resp.getheaders():
+                if k.lower() in ("location", "link"):
+                    v = v.replace(old_prefix.decode("ascii"), new_prefix.decode("ascii"))
+                resp_headers.append((k, v))
+            if method == "GET" and resp.status == 200 and b'"newOrder"' in resp_body:
+                try:
+                    d = json.loads(resp_body.decode("utf-8"))
+                    nu = d.get("newOrder", "")
+                    if isinstance(nu, str) and nu:
+                        parsed = urllib.parse.urlparse(nu)
+                        if parsed.path:
+                            with lock:
+                                stats["new_order_path"] = parsed.path
+                                write_stats()
+                except Exception:
+                    pass
+            resp_body = resp_body.replace(old_prefix, new_prefix)
+            with lock:
+                log_line(f"{method} {path} {resp.status}")
+            send_http_response(tls_conn, resp.status, resp.reason or "OK", resp_headers, resp_body)
+        finally:
+            up.close()
+    except Exception as exc:
+        with lock:
+            log_line(f"ERR {type(exc).__name__}")
+    finally:
+        if is_new_order:
+            with lock:
+                stats["active_new_orders"] = max(0, stats["active_new_orders"] - 1)
+                write_stats()
+        try:
+            if tls_conn is not None:
+                tls_conn.close()
+            else:
+                raw_sock.close()
+        except Exception:
+            pass
+
+
+write_stats()
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", listen_port))
+srv.listen(32)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+PY
+  a5_proxy_pid=$!
+}
+
+start_a5_http01_tap() {
+  local listen_host="$1" listen_port="$2" backend_port="$3"
+  local ctrl_path="$4" log_path="$5" hold_host="$6"
+  local out_path="$7" err_path="$8"
+  python3 - "$listen_host" "$listen_port" "$backend_port" \
+    "$ctrl_path" "$log_path" "$hold_host" \
+    >"$out_path" 2>"$err_path" <<'PY' &
+import http.client, http.server, json, os, sys, threading, time
+
+listen_host, listen_port, backend_port, ctrl_path, log_path, hold_host = sys.argv[1:7]
+listen_port = int(listen_port)
+backend_port = int(backend_port)
+
+lock = threading.Lock()
+cond = threading.Condition(lock)
+round_states = {}
+
+
+def atomic_write(path, content):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+def read_ctrl():
+    try:
+        with open(ctrl_path) as f:
+            return json.load(f)
+    except Exception:
+        return {"mode": "pass", "round": 0}
+
+
+def log_hit(host_only, path, status):
+    with lock:
+        with open(log_path, "a") as f:
+            f.write(f"{host_only}\t{path}\t{status}\n")
+
+
+def wait_round(ctrl, host_only, path):
+    rnd = ctrl.get("round", 0)
+    ready_p = ctrl.get("ready_path", "")
+    release_p = ctrl.get("release_path", "")
+    timeout_p = ctrl.get("timeout_path", "")
+    timeout_s = float(ctrl.get("hold_timeout_s", 15.0))
+    with cond:
+        st = round_states.get(rnd)
+        if st is None:
+            st = {"phase": "holding", "deadline": time.monotonic() + timeout_s}
+            round_states[rnd] = st
+            if ready_p:
+                atomic_write(ready_p, f"{host_only}\t{path}\n")
+            cond.notify_all()
+        if st["phase"] == "released":
+            return True
+        if st["phase"] == "timed_out":
+            return False
+        while st["phase"] == "holding":
+            remaining = st["deadline"] - time.monotonic()
+            if remaining <= 0:
+                st["phase"] = "timed_out"
+                if timeout_p:
+                    atomic_write(timeout_p, "hold_timeout\n")
+                cond.notify_all()
+                return False
+            if release_p and os.path.exists(release_p):
+                st["phase"] = "released"
+                cond.notify_all()
+                return True
+            cond.wait(timeout=min(0.02, remaining))
+        return st["phase"] == "released"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        host_hdr = self.headers.get("Host", "")
+        host_only = host_hdr.split(":", 1)[0]
+        ctrl = read_ctrl()
+        mode = ctrl.get("mode", "pass")
+        if self.path.startswith("/.well-known/acme-challenge/"):
+            if mode == "hold" and host_only == hold_host:
+                if not wait_round(ctrl, host_only, self.path):
+                    log_hit(host_only, self.path, 504)
+                    self.send_response(504)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+            elif mode == "reject":
+                if not wait_round(ctrl, host_only, self.path):
+                    log_hit(host_only, self.path, 504)
+                    self.send_response(504)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                log_hit(host_only, self.path, 404)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+        conn = http.client.HTTPConnection("127.0.0.1", backend_port, timeout=5)
+        try:
+            conn.request("GET", self.path, headers={"Host": host_hdr, "Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read()
+            log_hit(host_only, self.path, resp.status)
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                    continue
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            log_hit(host_only, self.path, 502)
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        finally:
+            conn.close()
+
+    def log_message(self, format, *args):
+        pass
+
+
+class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+ThreadedHTTPServer((listen_host, listen_port), Handler).serve_forever()
+PY
+  a3_tap_pid=$!
+}
+
+run_a5_pinned_renewal_python() {
+  local port="$1" host="$2" ca_pem="$3" tardi_pid="$4"
+  local fp_old="$5" clock_file="$6" offset_due="$7"
+  local ready_path="$8" release_path="$9" timeout_path="${10}"
+  local log_path="${11}" stats_path="${12}" send_sighup="${13}"
+  python3 - "$port" "$host" "$ca_pem" "$tardi_pid" "$fp_old" \
+    "$clock_file" "$offset_due" "$ready_path" "$release_path" "$timeout_path" \
+    "$log_path" "$stats_path" "$send_sighup" <<'PY'
+import hashlib, json, os, signal, socket, ssl, struct, sys, time
+
+(
+    port,
+    host,
+    ca_pem,
+    tardi_pid,
+    fp_old,
+    clock_file,
+    offset_due,
+    ready_path,
+    release_path,
+    timeout_path,
+    log_path,
+    stats_path,
+    send_sighup,
+) = sys.argv[1:14]
+port = int(port)
+tardi_pid = int(tardi_pid)
+send_sighup = send_sighup == "1"
+
+
+def make_ctx(alpn):
+    ctx = ssl.create_default_context(cafile=ca_pem)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols([alpn])
+    return ctx
+
+
+def connect_tls(alpn):
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    ctx = make_ctx(alpn)
+    sock = ctx.wrap_socket(raw, server_hostname=host)
+    if sock.selected_alpn_protocol() != alpn:
+        sock.close()
+        raise RuntimeError(f"alpn_mismatch:{sock.selected_alpn_protocol()}")
+    return sock
+
+
+def normalize_fp(fp):
+    if "=" in fp:
+        fp = fp.split("=", 1)[1]
+    return fp.replace(":", "").strip().lower()
+
+
+def leaf_fp(sock):
+    der = sock.getpeercert(binary_form=True)
+    return hashlib.sha256(der).hexdigest()
+
+
+def h1_healthz(sock, close=False):
+    conn_hdr = "close" if close else "keep-alive"
+    req = f"GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: {conn_hdr}\r\n\r\n".encode("ascii")
+    sock.sendall(req)
+    sock.settimeout(5.0)
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise RuntimeError("h1_eof_headers")
+        data += chunk
+    head, rest = data.split(b"\r\n\r\n", 1)
+    status_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+    if " 200 " not in status_line:
+        raise RuntimeError(f"h1_status:{status_line}")
+    cl = 0
+    for line in head.split(b"\r\n")[1:]:
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":", 1)[1].strip())
+    body = rest
+    while len(body) < cl:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise RuntimeError("h1_eof_body")
+        body += chunk
+    if body[:cl] != b"acme-a5-ok":
+        raise RuntimeError(f"h1_body_mismatch:{body[:cl]!r}")
+
+
+def h2_send_frame(sock, typ, flags, stream_id, payload):
+    length = len(payload)
+    hdr = struct.pack("!I", (length << 8) | typ) + struct.pack("!BI", flags, stream_id & 0x7FFFFFFF)
+    sock.sendall(hdr + payload)
+
+
+def h2_read_frame(sock):
+    sock.settimeout(5.0)
+    buf = b""
+    while len(buf) < 9:
+        c = sock.recv(9 - len(buf))
+        if not c:
+            raise RuntimeError("h2_eof_hdr")
+        buf += c
+    length = (buf[0] << 16) | (buf[1] << 8) | buf[2]
+    typ, flags = buf[3], buf[4]
+    stream_id = struct.unpack("!I", buf[5:9])[0] & 0x7FFFFFFF
+    payload = b""
+    while len(payload) < length:
+        c = sock.recv(length - len(payload))
+        if not c:
+            raise RuntimeError("h2_eof_payload")
+        payload += c
+    return typ, flags, stream_id, payload
+
+
+def h2_init(sock):
+    sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    h2_send_frame(sock, 0x4, 0, 0, b"")
+    saw_settings = False
+    for _ in range(16):
+        typ, flags, sid, payload = h2_read_frame(sock)
+        if typ == 0x4 and (flags & 0x1) == 0:
+            h2_send_frame(sock, 0x4, 0x1, 0, b"")
+            saw_settings = True
+            break
+    if not saw_settings:
+        raise RuntimeError("h2_no_settings")
+
+
+def h2_ping(sock, payload):
+    h2_send_frame(sock, 0x6, 0, 0, payload)
+    for _ in range(16):
+        typ, flags, sid, pl = h2_read_frame(sock)
+        if typ == 0x6 and (flags & 0x1) != 0 and pl == payload:
+            return
+    raise RuntimeError("h2_no_ping_ack")
+
+
+def write_clock(val):
+    tmp = clock_file + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{val}\n")
+    os.replace(tmp, clock_file)
+
+
+def read_new_orders():
+    with open(stats_path) as f:
+        return int(json.load(f).get("new_order_posts", 0))
+
+
+h1 = None
+h2 = None
+fp_old_hex = normalize_fp(fp_old)
+try:
+    h1 = connect_tls("http/1.1")
+    h2 = connect_tls("h2")
+    if leaf_fp(h1) != fp_old_hex or leaf_fp(h2) != fp_old_hex:
+        raise RuntimeError("pinned_initial_fp_mismatch")
+    h1_healthz(h1, close=False)
+    h2_init(h2)
+
+    orders_before = read_new_orders()
+    pre_log_bytes = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+
+    write_clock(offset_due)
+
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline:
+        if os.path.exists(ready_path) and os.path.getsize(ready_path) > 0:
+            break
+        if os.path.exists(timeout_path):
+            raise RuntimeError("tap_timeout_waiting_ready")
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("renewal_challenge_not_reached")
+
+    write_clock("0")
+
+    sighup_ok = 0
+    if send_sighup:
+        os.kill(tardi_pid, signal.SIGHUP)
+        dl = time.monotonic() + 5.0
+        while time.monotonic() < dl:
+            with open(log_path, "rb") as f:
+                f.seek(pre_log_bytes)
+                chunk = f.read().decode("utf-8", errors="replace")
+            if "configuration hot-reload applied" in chunk:
+                sighup_ok = 1
+                break
+            time.sleep(0.05)
+        if not sighup_ok:
+            raise RuntimeError("sighup_not_applied_during_renewal")
+        if read_new_orders() != orders_before + 1:
+            raise RuntimeError(f"unexpected_order_count:{read_new_orders()}!={orders_before + 1}")
+        probe_held = connect_tls("http/1.1")
+        try:
+            if leaf_fp(probe_held) != fp_old_hex:
+                raise RuntimeError("cert_changed_before_tap_release")
+        finally:
+            probe_held.close()
+
+    with open(release_path, "w") as f:
+        f.write("go\n")
+
+    fp_new = ""
+    dl = time.monotonic() + 25.0
+    while time.monotonic() < dl:
+        p = connect_tls("http/1.1")
+        try:
+            cand = leaf_fp(p)
+            if cand != fp_old_hex:
+                fp_new = cand
+                break
+        finally:
+            p.close()
+        time.sleep(0.1)
+    if not fp_new:
+        raise RuntimeError("new_generation_never_served")
+
+    h1_healthz(h1, close=True)
+    h2_ping(h2, b"A5ROTATE")
+    print(f"ok=1 fp_new={fp_new} sighup_ok={sighup_ok} orders_delta={read_new_orders() - orders_before}")
+except Exception as exc:
+    print(f"ok=0 err={exc}")
+    sys.exit(1)
+finally:
+    for s in (h1, h2):
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+PY
+}
+
+check_a5_renewal_metrics() {
+  local label="$1" metrics_file="$2" h1="$3" dir_url="$4"
+  local want_min_failures="${5:-}" want_class="${6:-}" want_min_next="${7:-}" want_max_next="${8:-}"
+  local res="" rc=0
+  res="$(python3 - "$metrics_file" "$h1" "$dir_url" "$want_min_failures" "$want_class" "$want_min_next" "$want_max_next" <<'PY'
+import re, sys
+path, h1, dir_url, min_fail_s, want_class, min_next_s, max_next_s = sys.argv[1:8]
+text = open(path, "r", encoding="utf-8", errors="replace").read()
+required_metrics = [
+    "tardigrade_acme_renewal_not_after_seconds",
+    "tardigrade_acme_renewal_next_attempt_timestamp_seconds",
+    "tardigrade_acme_renewal_consecutive_failures",
+    "tardigrade_acme_renewal_last_failure",
+    "tardigrade_acme_renewal_activation_pending",
+]
+for m in required_metrics:
+    if m not in text:
+        print(f"missing_metric:{m}")
+        sys.exit(1)
+if h1 in text:
+    print("raw_hostname_leaked_in_metrics")
+    sys.exit(1)
+if dir_url in text:
+    print("ca_url_leaked_in_metrics")
+    sys.exit(1)
+allowed_classes = {"transport", "protocol", "persistence", "resource"}
+hex32 = re.compile(r"^[0-9a-f]{32}$")
+groups = set()
+failures_vals = []
+next_vals = []
+active_classes = set()
+for line in text.splitlines():
+    if not line.startswith("tardigrade_acme_renewal_"):
+        continue
+    m = re.match(r'^(tardigrade_acme_renewal_[a-z_]+)\{([^}]*)\}\s+(-?[0-9]+)$', line)
+    if not m:
+        print(f"unexpected_metric_line:{line}")
+        sys.exit(1)
+    name, labels_s, val_s = m.group(1), m.group(2), int(m.group(3))
+    labels = dict(re.findall(r'([a-z_]+)="([^"]*)"', labels_s))
+    gid = labels.get("group", "")
+    if not hex32.match(gid):
+        print(f"bad_group_label:{gid}")
+        sys.exit(1)
+    groups.add(gid)
+    if "class" in labels and labels["class"] not in allowed_classes:
+        print(f"bad_class_label:{labels['class']}")
+        sys.exit(1)
+    if name == "tardigrade_acme_renewal_consecutive_failures":
+        failures_vals.append(val_s)
+    elif name == "tardigrade_acme_renewal_next_attempt_timestamp_seconds":
+        next_vals.append(val_s)
+    elif name == "tardigrade_acme_renewal_last_failure" and val_s == 1:
+        active_classes.add(labels.get("class", ""))
+if not groups:
+    print("no_group_samples")
+    sys.exit(1)
+if min_fail_s:
+    want = int(min_fail_s)
+    if not failures_vals or max(failures_vals) < want:
+        print(f"failures_too_low:{failures_vals}<{want}")
+        sys.exit(1)
+if want_class and want_class not in active_classes:
+    print(f"missing_active_class:{want_class}:got={sorted(active_classes)}")
+    sys.exit(1)
+if min_next_s:
+    mn = int(min_next_s)
+    if not next_vals or min(next_vals) < mn:
+        print(f"next_too_low:{next_vals}<{mn}")
+        sys.exit(1)
+if max_next_s:
+    mx = int(max_next_s)
+    if not next_vals or max(next_vals) > mx:
+        print(f"next_too_high:{next_vals}>{mx}")
+        sys.exit(1)
+print(f"ok groups={len(groups)} failures={failures_vals} classes={sorted(active_classes)}")
+PY
+)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    ok "$label"
+    return 0
+  fi
+  bad "$label" "${res:-metrics check failed}"
+  return 1
+}
+
+run_a5() {
+  local work
+  work="$(mktemp -d "${TMPDIR:-/tmp}/tardi-acme-a5.XXXXXX")"
+  chmod 700 "$work"
+  a3_work="$work"
+  local pebble_name="tardi-acme-a5-pebble-$$"
+  a3_pebble_name="$pebble_name"
+  local tardi_bin="${TARDI_A5_BIN:-$tardi}"
+  local h1="tardigrade-acme-a5-one.test"
+  local -a all_a5_logs=()
+  local -a a5_secrets=()
+
+  local h3_curl="" h3_failed=0
+  h3_curl="$(find_h3_curl || true)"
+  if [ -n "$h3_curl" ]; then
+    h3_evidence_status="enabled_pending"
+    h3_evidence_detail="HTTP/3-capable curl detected"
+  elif [ "${ACME_REQUIRE_H3:-0}" = "1" ]; then
+    h3_evidence_status="missing_required"
+    h3_evidence_detail="ACME_REQUIRE_H3=1 but no HTTP/3-capable curl installed"
+    bad "a5: HTTP/3 capability requirement" "$h3_evidence_detail"
+    return
+  else
+    h3_evidence_status="unavailable_no_h3_curl"
+    h3_evidence_detail="no HTTP/3-capable curl installed; lease ownership covered by unit tests"
+  fi
+
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    bad "a5: prerequisites" "docker daemon is not reachable"
+    return
+  fi
+  if ! command -v openssl >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    bad "a5: prerequisites" "openssl, curl, and python3 are required"
+    return
+  fi
+  if ! ensure_tardi_a5_bin "$work"; then
+    return
+  fi
+  [ -f "$work/build.log" ] && all_a5_logs+=("$work/build.log")
+
+  local http01_bind_host="127.0.0.1" kernel
+  kernel="$(uname -s)"
+  if [ "$kernel" = "Linux" ]; then
+    http01_bind_host="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>"$work/docker-net.log")"
+    if [ -z "$http01_bind_host" ]; then
+      bad "a5: prerequisites" "could not determine Docker bridge gateway IP"
+      return
+    fi
+  fi
+  local -a pebble_add_host_args
+  if [ "$kernel" = "Linux" ]; then
+    pebble_add_host_args=(--add-host "${h1}:${http01_bind_host}")
+  else
+    pebble_add_host_args=(--add-host "${h1}:host-gateway")
+  fi
+
+  local extract_cid
+  a3_extract_name="tardi-acme-a5-extract-$$"
+  extract_cid="$(docker create --name "$a3_extract_name" "$pebble_image" 2>"$work/pebble-pull.log")"
+  if [ -z "$extract_cid" ]; then
+    bad "a5: pebble image" "docker create failed: $(cat "$work/pebble-pull.log")"
+    return
+  fi
+  docker cp "$extract_cid:/test" "$work/pebble-root" >/dev/null 2>&1
+  docker rm -f "$a3_extract_name" >/dev/null 2>&1
+  a3_extract_name=""
+  if [ ! -f "$work/pebble-root/config/pebble-config.json" ]; then
+    bad "a5: pebble image" "could not extract pebble-config.json"
+    return
+  fi
+
+  local http01_port http01_tardi_port pebble_dir_port pebble_mgmt_port proxy_port main_port quic_port
+  http01_port="$(free_port)"
+  http01_tardi_port="$(free_port)"
+  pebble_dir_port="$(free_port)"
+  pebble_mgmt_port="$(free_port)"
+  proxy_port="$(free_port)"
+  main_port="$(free_port)"
+  quic_port="$(free_udp_port)"
+
+  python3 - "$work/pebble-root/config/pebble-config.json" "$http01_port" <<'PY'
+import json, sys
+path, port = sys.argv[1], int(sys.argv[2])
+with open(path) as f:
+    cfg = json.load(f)
+cfg["pebble"]["httpPort"] = port
+# Pin Pebble to its 90-day default profile so renewal/expiry clock offsets are
+# deterministic (Pebble otherwise picks between default and shortlived at random).
+profiles = cfg["pebble"].get("profiles")
+if isinstance(profiles, dict) and "default" in profiles:
+    cfg["pebble"]["profiles"] = {"default": profiles["default"]}
+with open(path, "w") as f:
+    json.dump(cfg, f)
+PY
+
+  local proxy_certs="$work/proxy-certs"
+  if ! generate_a5_proxy_certs "$proxy_certs"; then
+    bad "a5: proxy certs" "failed to generate local TLS certs for CA fault-injection proxy"
+    return
+  fi
+
+  local tap_ctrl="$work/tap-ctrl.json" tap_log="$work/http01-tap.log"
+  : >"$tap_log"
+  a5_write_json "$tap_ctrl" '{"mode":"pass","round":0}'
+  start_a5_http01_tap \
+    "$http01_bind_host" "$http01_port" "$http01_tardi_port" \
+    "$tap_ctrl" "$tap_log" "$h1" "$work/tap.out" "$work/tap.err"
+  local tap_wait_i=0 tap_up=0
+  while [ "$tap_wait_i" -lt 40 ]; do
+    if python3 -c "import socket; socket.create_connection(('${http01_bind_host}', ${http01_port}), timeout=0.2).close()" 2>/dev/null; then
+      tap_up=1; break
+    fi
+    kill -0 "$a3_tap_pid" 2>/dev/null || break
+    tap_wait_i=$((tap_wait_i + 1)); sleep 0.25
+  done
+  if [ "$tap_up" -ne 1 ]; then
+    bad "a5: prerequisites" "HTTP-01 tap failed to start on ${http01_bind_host}:${http01_port}"
+    return
+  fi
+
+  if ! docker run -d --name "$pebble_name" \
+    -p "127.0.0.1:${pebble_dir_port}:14000" \
+    -p "127.0.0.1:${pebble_mgmt_port}:15000" \
+    "${pebble_add_host_args[@]}" \
+    -v "$work/pebble-root:/test:ro" \
+    -e PEBBLE_VA_NOSLEEP=1 \
+    -e PEBBLE_AUTHZREUSE=0 \
+    -e PEBBLE_WFE_NONCEREJECT=0 \
+    "$pebble_image" -config /test/config/pebble-config.json \
+    >"$work/pebble-run.log" 2>&1; then
+    bad "a5: pebble startup" "docker run failed; $(log_summary pebble_run "$work/pebble-run.log")"
+    return
+  fi
+
+  local minica="$work/pebble-root/certs/pebble.minica.pem"
+  local i=0 pebble_ready=0
+  while [ "$i" -lt 60 ]; do
+    if curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_dir_port}/dir" >"$work/pebble-dir.json" 2>/dev/null \
+      && grep -q '"newOrder"' "$work/pebble-dir.json"; then
+      pebble_ready=1; break
+    fi
+    docker inspect -f '{{.State.Running}}' "$pebble_name" 2>/dev/null | grep -q true || break
+    i=$((i + 1)); sleep 0.25
+  done
+  if [ "$pebble_ready" -ne 1 ]; then
+    bad "a5: independent CA ready" "Pebble never served ACME directory"
+    return
+  fi
+  ok "a5: independent Pebble CA container is up and serving an ACME directory over TLS"
+
+  curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_mgmt_port}/roots/0" -o "$work/pebble-issuing-root.pem" 2>/dev/null
+  if ! openssl x509 -in "$work/pebble-issuing-root.pem" -noout 2>/dev/null; then
+    bad "a5: fetched Pebble issuing root" "GET /roots/0 did not return a valid certificate"
+    return
+  fi
+
+  local proxy_ctrl="$work/proxy-ctrl.json" proxy_stats="$work/proxy-stats.json" proxy_log="$work/proxy.log"
+  : >"$proxy_log"
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900}'
+  start_a5_ca_proxy \
+    "$proxy_port" "$pebble_dir_port" "$minica" \
+    "$proxy_certs/server.pem" "$proxy_certs/server.key" \
+    "$proxy_ctrl" "$proxy_stats" "$proxy_log" "$work/proxy.out" "$work/proxy.err"
+  local proxy_up=0 pi=0
+  while [ "$pi" -lt 40 ]; do
+    if python3 -c "import socket; socket.create_connection(('127.0.0.1', ${proxy_port}), timeout=0.2).close()" 2>/dev/null; then
+      proxy_up=1; break
+    fi
+    kill -0 "$a5_proxy_pid" 2>/dev/null || break
+    pi=$((pi + 1)); sleep 0.25
+  done
+  if [ "$proxy_up" -ne 1 ]; then
+    bad "a5: CA fault-injection proxy" "proxy failed to start on 127.0.0.1:${proxy_port}"
+    return
+  fi
+  ok "a5: TLS CA fault-injection proxy is up in front of Pebble"
+
+  local state_dir="$work/state"
+  local clock_file="$work/clock-offset.txt"
+  local dir_url="https://127.0.0.1:${proxy_port}/dir"
+  local offset_due="5270400"      # 61 days (inside 30d renewal window of 90d cert)
+  local offset_expired="7862400"  # 91 days (past 90d cert not_after)
+  mkdir -p "$state_dir" && chmod 700 "$state_dir"
+  a5_set_clock_offset "$clock_file" "0"
+
+  cat >"$work/a5.conf" <<CONF
+pid $work/a5.pid;
+location = /healthz {
+    return 200 "acme-a5-ok";
+}
+CONF
+
+  start_tardi_a5() {
+    local tag="$1"
+    local h3_enabled_env="false"
+    [ -n "$h3_curl" ] && h3_enabled_env="true"
+    TARDIGRADE_CONFIG_PATH="$work/a5.conf" \
+    TARDIGRADE_LISTEN_HOST=127.0.0.1 TARDIGRADE_LISTEN_PORT="$main_port" \
+    TARDIGRADE_QUIC_PORT="$quic_port" \
+    TARDIGRADE_HTTP3_ENABLED="$h3_enabled_env" \
+    TARDIGRADE_WORKER_THREADS=4 \
+    TARDIGRADE_KEEP_ALIVE_TIMEOUT_MS=60000 \
+    TARDIGRADE_HEADER_TIMEOUT_MS=60000 \
+    TARDIGRADE_ERROR_LOG_PATH="$work/tardi-${tag}.log" \
+    TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+    TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$state_dir" \
+    TARDIGRADE_TLS_ACME_DOMAINS="$h1" \
+    TARDIGRADE_TLS_ACME_DIRECTORY_URL="$dir_url" \
+    TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$proxy_certs/ca.pem" \
+    TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
+    TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY=30 \
+    TARDIGRADE_METRICS_PATH="/status/metrics" \
+    TARDIGRADE_ACME_TEST_CLOCK_OFFSET_FILE="$clock_file" \
+    TARDIGRADE_ACME_TEST_MAX_WAKE_SECONDS=1 \
+    "$tardi_bin" >"$work/tardi-${tag}.out" 2>&1 &
+    a3_tardi_pid=$!
+    all_a5_logs+=("$work/tardi-${tag}.log" "$work/tardi-${tag}.out")
+  }
+
+  stop_tardi_a5() {
+    if [ -n "${a3_tardi_pid:-}" ]; then
+      kill -TERM "$a3_tardi_pid" 2>/dev/null || true
+      wait "$a3_tardi_pid" 2>/dev/null || true
+      a3_tardi_pid=""
+    fi
+  }
+
+  wait_tardi_serving_cert() {
+    local want_fp="$1" max_tries="${2:-120}"
+    local want_fp_hex=""
+    if [ -n "$want_fp" ]; then
+      want_fp_hex="$(printf '%s' "$want_fp" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+    fi
+    local k=0 code=""
+    while [ "$k" -lt "$max_tries" ]; do
+      code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
+        --max-time 2 -o /dev/null -w '%{http_code}' "https://${h1}:${main_port}/healthz" 2>/dev/null || echo "")"
+      if [ "$code" = "200" ]; then
+        if [ -z "$want_fp_hex" ]; then
+          return 0
+        fi
+        local got_fp=""
+        got_fp="$(openssl s_client -tls1_3 -alpn http/1.1 -connect "127.0.0.1:${main_port}" -servername "$h1" -CAfile "$work/pebble-issuing-root.pem" </dev/null 2>/dev/null \
+          | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+        if [ "$got_fp" = "$want_fp_hex" ]; then
+          return 0
+        fi
+      fi
+      kill -0 "$a3_tardi_pid" 2>/dev/null || return 1
+      k=$((k + 1)); sleep 0.25
+    done
+    return 1
+  }
+
+  # --- 1. Initial issuance (genA) at clock offset 0 ----------------------
+  start_tardi_a5 "main"
+  if ! wait_tardi_serving_cert "" 160; then
+    bad "a5: initial issuance (genA)" "gateway did not begin serving TLS 1.3 with a Pebble-issued certificate"
+    return
+  fi
+
+  local current_file="" group_dir="" genA_id="" genA_chain="" fp_A=""
+  current_file="$(find "$state_dir/groups" -maxdepth 2 -name current 2>/dev/null | head -n 1)"
+  if [ -z "$current_file" ] || [ ! -f "$current_file" ]; then
+    bad "a5: initial issuance (genA)" "missing committed current file"
+    return
+  fi
+  group_dir="$(dirname "$current_file")"
+  genA_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
+  genA_chain="$group_dir/generations/$genA_id/chain.pem"
+  fp_A="$(cert_fingerprint_sha256 "$genA_chain" 2>/dev/null || echo "")"
+  if [ -z "$genA_id" ] || [ -z "$fp_A" ]; then
+    bad "a5: initial issuance (genA)" "could not read genA id/fingerprint"
+    return
+  fi
+  verify_sni_chain_and_identity \
+    "a5: genA issued by independent Pebble CA serves valid TLS 1.3 chain and exact SAN" \
+    "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$fp_A" "$genA_chain" "$work/chain-a" "$h1"
+  check_tls13_alpn_healthz "a5: genA serves TLS 1.3 HTTP/1.1" "$main_port" "$h1" "http/1.1" "$work/pebble-issuing-root.pem" "acme-a5-ok" "$work/alpn-a-h1"
+  check_tls13_alpn_healthz "a5: genA serves TLS 1.3 HTTP/2" "$main_port" "$h1" "h2" "$work/pebble-issuing-root.pem" "acme-a5-ok" "$work/alpn-a-h2"
+  if [ -n "$h3_curl" ]; then
+    check_h3_identity_healthz "a5: genA serves HTTP/3" "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a5-ok" "$fp_A" "$work/h3-a" || h3_failed=1
+  fi
+
+  local now_real=""
+  now_real="$(date +%s)"
+  local metrics_code=""
+  metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
+    --max-time 5 -o "$work/metrics-a.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+  check_http_status "a5: /status/metrics reachable after genA" "$metrics_code" "200" "genA metrics"
+  [ -f "$work/metrics-a.txt" ] && all_a5_logs+=("$work/metrics-a.txt")
+  check_a5_renewal_metrics "a5: genA renewal metrics expose only hex group digest and far-future next attempt" \
+    "$work/metrics-a.txt" "$h1" "$dir_url" "" "" "$((now_real + 50 * 86400))" ""
+
+  local orders_after_a=""
+  orders_after_a="$(a5_proxy_stat "$proxy_stats" new_order_posts)"
+  sleep 2
+  if [ "$(a5_proxy_stat "$proxy_stats" new_order_posts)" = "$orders_after_a" ]; then
+    ok "a5: scheduler settles after genA with zero extra CA orders"
+  else
+    bad "a5: scheduler settles after genA with zero extra CA orders" "unexpected extra order(s) while outside renewal window"
+  fi
+
+  # --- 2. Automatic renewal A -> B with pinned H1/H2 + overlapping SIGHUP -
+  a5_write_json "$tap_ctrl" "{\"mode\":\"hold\",\"round\":1,\"ready_path\":\"$work/tap-b-ready\",\"release_path\":\"$work/tap-b-release\",\"timeout_path\":\"$work/tap-b-timeout\",\"hold_timeout_s\":20}"
+  local rot_b_res="" rot_b_rc=0
+  rot_b_res="$(run_a5_pinned_renewal_python \
+    "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$a3_tardi_pid" \
+    "$fp_A" "$clock_file" "$offset_due" \
+    "$work/tap-b-ready" "$work/tap-b-release" "$work/tap-b-timeout" \
+    "$work/tardi-main.log" "$proxy_stats" "1")" || rot_b_rc=$?
+  a5_write_json "$tap_ctrl" '{"mode":"pass","round":0}'
+  if [ "$rot_b_rc" -eq 0 ] && printf '%s' "$rot_b_res" | grep -q 'ok=1 '; then
+    ok "a5: automatic renewal A->B completes with overlapping SIGHUP (no duplicate order) and keeps pinned H1/H2 connections alive"
+  else
+    bad "a5: automatic renewal A->B completes with overlapping SIGHUP (no duplicate order) and keeps pinned H1/H2 connections alive" "$rot_b_res"
+    return
+  fi
+  local genB_id="" genB_chain="" fp_B=""
+  genB_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
+  genB_chain="$group_dir/generations/$genB_id/chain.pem"
+  fp_B="$(cert_fingerprint_sha256 "$genB_chain" 2>/dev/null || echo "")"
+  check_cert_fingerprint_differs "a5: genB fingerprint differs from genA" "$fp_A" "$fp_B"
+  verify_sni_chain_and_identity \
+    "a5: genB serves valid TLS 1.3 chain, exact fingerprint, and exact SAN" \
+    "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$fp_B" "$genB_chain" "$work/chain-b" "$h1"
+  if [ -n "$h3_curl" ]; then
+    check_h3_identity_healthz "a5: genB serves HTTP/3" "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a5-ok" "$fp_B" "$work/h3-b" || h3_failed=1
+  fi
+
+  # --- 3. Stop/start & SIGHUP between renewals with CA in outage mode ----
+  stop_tardi_a5
+  a5_write_json "$proxy_ctrl" '{"mode":"outage"}'
+  local outage_before_restart=""
+  outage_before_restart="$(a5_proxy_stat "$proxy_stats" outage_attempts)"
+  start_tardi_a5 "restart-b"
+  if wait_tardi_serving_cert "$fp_B" 80; then
+    ok "a5: restart between renewals serves genB immediately from disk while CA is unreachable"
+  else
+    bad "a5: restart between renewals serves genB immediately from disk while CA is unreachable" "genB not served on restart with CA in outage"
+  fi
+  sleep 2
+  if [ "$(a5_proxy_stat "$proxy_stats" outage_attempts)" = "$outage_before_restart" ]; then
+    ok "a5: restart with valid non-due genB makes zero CA network calls"
+  else
+    bad "a5: restart with valid non-due genB makes zero CA network calls" "unexpected CA connection attempt(s) on non-due restart"
+  fi
+
+  local pre_hup_b=0
+  pre_hup_b="$(wc -c <"$work/tardi-restart-b.log" | tr -d '[:space:]')"
+  kill -HUP "$a3_tardi_pid" 2>/dev/null || true
+  local hup_wait=0 hup_seen=0
+  while [ "$hup_wait" -lt 40 ]; do
+    if tail -c "+$((pre_hup_b + 1))" "$work/tardi-restart-b.log" 2>/dev/null | grep -q "configuration hot-reload applied"; then
+      hup_seen=1; break
+    fi
+    hup_wait=$((hup_wait + 1)); sleep 0.1
+  done
+  if [ "$hup_seen" -eq 1 ] && wait_tardi_serving_cert "$fp_B" 20 && [ "$(a5_proxy_stat "$proxy_stats" outage_attempts)" = "$outage_before_restart" ]; then
+    ok "a5: SIGHUP between renewals retains genB with zero CA calls"
+  else
+    bad "a5: SIGHUP between renewals retains genB with zero CA calls" "hup_seen=$hup_seen"
+  fi
+
+  # --- 4. Second automatic renewal B -> C with pinned H1/H2 --------------
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900}'
+  a5_write_json "$tap_ctrl" "{\"mode\":\"hold\",\"round\":2,\"ready_path\":\"$work/tap-c-ready\",\"release_path\":\"$work/tap-c-release\",\"timeout_path\":\"$work/tap-c-timeout\",\"hold_timeout_s\":20}"
+  local rot_c_res="" rot_c_rc=0
+  rot_c_res="$(run_a5_pinned_renewal_python \
+    "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$a3_tardi_pid" \
+    "$fp_B" "$clock_file" "$offset_due" \
+    "$work/tap-c-ready" "$work/tap-c-release" "$work/tap-c-timeout" \
+    "$work/tardi-restart-b.log" "$proxy_stats" "0")" || rot_c_rc=$?
+  a5_write_json "$tap_ctrl" '{"mode":"pass","round":0}'
+  if [ "$rot_c_rc" -eq 0 ] && printf '%s' "$rot_c_res" | grep -q 'ok=1 '; then
+    ok "a5: second automatic renewal B->C completes and keeps pinned H1/H2 connections alive"
+  else
+    bad "a5: second automatic renewal B->C completes and keeps pinned H1/H2 connections alive" "$rot_c_res"
+    return
+  fi
+  local genC_id="" genC_chain="" fp_C=""
+  genC_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
+  genC_chain="$group_dir/generations/$genC_id/chain.pem"
+  fp_C="$(cert_fingerprint_sha256 "$genC_chain" 2>/dev/null || echo "")"
+  if [ -n "$fp_C" ] && [ "$fp_C" != "$fp_B" ] && [ "$fp_C" != "$fp_A" ]; then
+    ok "a5: A -> B -> C produced three distinct Pebble-issued certificate generations"
+  else
+    bad "a5: A -> B -> C produced three distinct Pebble-issued certificate generations" "fp_A=$fp_A fp_B=$fp_B fp_C=$fp_C"
+  fi
+  verify_sni_chain_and_identity \
+    "a5: genC serves valid TLS 1.3 chain, exact fingerprint, and exact SAN" \
+    "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$fp_C" "$genC_chain" "$work/chain-c" "$h1"
+  if [ -n "$h3_curl" ]; then
+    check_h3_identity_healthz "a5: genC serves HTTP/3" "$h3_curl" "$quic_port" "$h1" "$work/pebble-issuing-root.pem" "acme-a5-ok" "$fp_C" "$work/h3-c" || h3_failed=1
+    if [ "$h3_failed" -eq 0 ]; then
+      h3_evidence_status="verified"
+      h3_evidence_detail="live HTTP/3 probes verified genA, genB, and genC"
+    else
+      h3_evidence_status="failed"
+      h3_evidence_detail="one or more live HTTP/3 probes failed"
+    fi
+  fi
+  local max_conc=""
+  max_conc="$(a5_proxy_stat "$proxy_stats" max_concurrent_new_orders)"
+  if [ "${max_conc:-0}" -le 1 ]; then
+    ok "a5: single serialized worker enforced (max concurrent newOrder=${max_conc:-0})"
+  else
+    bad "a5: single serialized worker enforced (max concurrent newOrder=${max_conc:-0})" "observed overlapping newOrder requests ($max_conc)"
+  fi
+
+  # --- 5. Fault: CA 429 + Retry-After + cross-restart floor --------------
+  a5_write_json "$proxy_ctrl" '{"mode":"rate_limit","retry_after":900}'
+  local rl_before=""
+  rl_before="$(a5_proxy_stat "$proxy_stats" rate_limited_posts)"
+  local now_due=""
+  now_due="$(( $(date +%s) + offset_due ))"
+  a5_set_clock_offset "$clock_file" "$offset_due"
+  local rl_wait=0 rl_seen=0
+  while [ "$rl_wait" -lt 80 ]; do
+    if [ "$(a5_proxy_stat "$proxy_stats" rate_limited_posts)" -gt "$rl_before" ]; then
+      rl_seen=1; break
+    fi
+    rl_wait=$((rl_wait + 1)); sleep 0.25
+  done
+  sleep 0.5
+  local renewal_json="$group_dir/renewal.json"
+  if [ "$rl_seen" -eq 1 ] && wait_tardi_serving_cert "$fp_C" 20; then
+    ok "a5: CA 429/Retry-After preserves serving genC"
+  else
+    bad "a5: CA 429/Retry-After preserves serving genC" "rl_seen=$rl_seen"
+  fi
+  metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
+    --max-time 5 -o "$work/metrics-429.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+  [ -f "$work/metrics-429.txt" ] && all_a5_logs+=("$work/metrics-429.txt")
+  check_a5_renewal_metrics "a5: 429/Retry-After metrics record protocol failure and honor Retry-After bound" \
+    "$work/metrics-429.txt" "$h1" "$dir_url" "1" "protocol" "$((now_due + 850))" ""
+
+  local rl_after_settle=""
+  rl_after_settle="$(a5_proxy_stat "$proxy_stats" rate_limited_posts)"
+  sleep 2
+  if [ "$(a5_proxy_stat "$proxy_stats" rate_limited_posts)" = "$rl_after_settle" ]; then
+    ok "a5: 429/Retry-After stops immediate retries (no hot loop)"
+  else
+    bad "a5: 429/Retry-After stops immediate retries (no hot loop)" "proxy observed retry before Retry-After elapsed"
+  fi
+
+  stop_tardi_a5
+  start_tardi_a5 "restart-429"
+  if wait_tardi_serving_cert "$fp_C" 80; then
+    sleep 2
+    if [ "$(a5_proxy_stat "$proxy_stats" rate_limited_posts)" = "$rl_after_settle" ]; then
+      ok "a5: durable 429/Retry-After floor survives restart with genC preserved and zero CA retries"
+    else
+      bad "a5: durable 429/Retry-After floor survives restart with genC preserved and zero CA retries" "restart bypassed persisted Retry-After floor"
+    fi
+  else
+    bad "a5: durable 429/Retry-After floor survives restart with genC preserved and zero CA retries" "genC not served after restart"
+  fi
+  stop_tardi_a5
+
+  # --- 6. Fault: real Pebble authorization failure (tap 404) -------------
+  rm -f "$renewal_json"
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900}'
+  a5_write_json "$tap_ctrl" "{\"mode\":\"reject\",\"round\":3,\"ready_path\":\"$work/tap-rej-ready\",\"release_path\":\"$work/tap-rej-release\",\"timeout_path\":\"$work/tap-rej-timeout\",\"hold_timeout_s\":20}"
+  rm -f "$work/tap-rej-ready" "$work/tap-rej-release" "$work/tap-rej-timeout"
+  now_due="$(( $(date +%s) + offset_due ))"
+  a5_set_clock_offset "$clock_file" "$offset_due"
+  start_tardi_a5 "authz-fail"
+  local rj_wait=0 rj_ready=0
+  while [ "$rj_wait" -lt 80 ]; do
+    [ -s "$work/tap-rej-ready" ] && { rj_ready=1; break; }
+    rj_wait=$((rj_wait + 1)); sleep 0.25
+  done
+  local rj_host="" rj_path=""
+  if [ "$rj_ready" -eq 1 ]; then
+    IFS=$'\t' read -r rj_host rj_path <"$work/tap-rej-ready"
+    printf 'go\n' >"$work/tap-rej-release"
+  fi
+  local rj_fail_wait=0 rj_failures=0
+  while [ "$rj_fail_wait" -lt 80 ]; do
+    if [ -r "$renewal_json" ]; then
+      rj_failures="$(a5_renewal_json_field "$renewal_json" failures)"
+      [ "${rj_failures:-0}" -ge 1 ] && break
+    fi
+    rj_fail_wait=$((rj_fail_wait + 1)); sleep 0.25
+  done
+  local rj_cleanup_code=""
+  [ -n "$rj_path" ] && rj_cleanup_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${rj_host}" "http://127.0.0.1:${http01_tardi_port}${rj_path}" 2>/dev/null || echo "")"
+  a5_write_json "$tap_ctrl" '{"mode":"pass","round":0}'
+  if [ "$rj_ready" -eq 1 ] && [ "${rj_failures:-0}" -ge 1 ] && [ "$rj_cleanup_code" = "404" ] && wait_tardi_serving_cert "$fp_C" 20; then
+    ok "a5: Pebble authorization failure cleans up challenge token, records bounded failure, and preserves genC"
+  else
+    bad "a5: Pebble authorization failure cleans up challenge token, records bounded failure, and preserves genC" "rj_ready=$rj_ready failures=${rj_failures:-0} cleanup=$rj_cleanup_code"
+  fi
+  stop_tardi_a5
+
+  # --- 7. Fault: corrupt renewal.json conservative cooldown --------------
+  printf 'not json\n' >"$renewal_json"
+  chmod 600 "$renewal_json"
+  local orders_before_corrupt=""
+  orders_before_corrupt="$(a5_proxy_stat "$proxy_stats" new_order_posts)"
+  now_due="$(( $(date +%s) + offset_due ))"
+  a5_set_clock_offset "$clock_file" "$offset_due"
+  start_tardi_a5 "corrupt-retry"
+  if ! wait_tardi_serving_cert "$fp_C" 80; then
+    bad "a5: corrupt renewal.json preserves genC and applies conservative cooldown" "genC not served"
+  else
+    sleep 2
+    metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
+      --max-time 5 -o "$work/metrics-corrupt.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+    [ -f "$work/metrics-corrupt.txt" ] && all_a5_logs+=("$work/metrics-corrupt.txt")
+    if [ "$(a5_proxy_stat "$proxy_stats" new_order_posts)" = "$orders_before_corrupt" ]; then
+      check_a5_renewal_metrics "a5: corrupt renewal.json applies 5-minute conservative cooldown with zero CA retries and genC preserved" \
+        "$work/metrics-corrupt.txt" "$h1" "$dir_url" "1" "" "$((now_due + 250))" "$((now_due + 360))"
+    else
+      bad "a5: corrupt renewal.json applies 5-minute conservative cooldown with zero CA retries and genC preserved" "unexpected CA order despite corrupt renewal.json"
+    fi
+  fi
+  stop_tardi_a5
+
+  # --- 8. Fault: failed persistence (generations/ read-only) -------------
+  rm -f "$renewal_json"
+  if [ "$(id -u)" -ne 0 ]; then
+    chmod 500 "$group_dir/generations"
+    a5_set_clock_offset "$clock_file" "$offset_due"
+    start_tardi_a5 "persist-fail"
+    local pf_wait=0 pf_failures=0 pf_class=""
+    while [ "$pf_wait" -lt 100 ]; do
+      if [ -r "$renewal_json" ]; then
+        pf_failures="$(a5_renewal_json_field "$renewal_json" failures)"
+        pf_class="$(a5_renewal_json_field "$renewal_json" last_failure_class)"
+        [ "${pf_failures:-0}" -ge 1 ] && break
+      fi
+      pf_wait=$((pf_wait + 1)); sleep 0.25
+    done
+    local pf_cur_id=""
+    pf_cur_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
+    chmod 700 "$group_dir/generations"
+    if [ "${pf_failures:-0}" -ge 1 ] && [ "$pf_class" = "persistence" ] && [ "$pf_cur_id" = "$genC_id" ] && wait_tardi_serving_cert "$fp_C" 20; then
+      ok "a5: failed persistence preserves genC, records persistence failure class, and leaves current intact"
+    else
+      bad "a5: failed persistence preserves genC, records persistence failure class, and leaves current intact" "failures=${pf_failures:-0} class=$pf_class current=$pf_cur_id want=$genC_id"
+    fi
+    stop_tardi_a5
+  else
+    echo "note: running as root; skipping chmod 500 generations/ persistence-failure check" >&2
+  fi
+
+  # --- 9. Cancel during active challenge (deterministic shutdown) --------
+  rm -f "$renewal_json"
+  rm -f "$work/tap-cancel-ready" "$work/tap-cancel-release" "$work/tap-cancel-timeout"
+  a5_write_json "$tap_ctrl" "{\"mode\":\"hold\",\"round\":4,\"ready_path\":\"$work/tap-cancel-ready\",\"release_path\":\"$work/tap-cancel-release\",\"timeout_path\":\"$work/tap-cancel-timeout\",\"hold_timeout_s\":20}"
+  a5_set_clock_offset "$clock_file" "$offset_due"
+  start_tardi_a5 "cancel-active"
+  local cw=0 c_ready=0
+  while [ "$cw" -lt 80 ]; do
+    [ -s "$work/tap-cancel-ready" ] && { c_ready=1; break; }
+    cw=$((cw + 1)); sleep 0.25
+  done
+  local c_host="" c_path="" c_live_code=""
+  if [ "$c_ready" -eq 1 ]; then
+    IFS=$'\t' read -r c_host c_path <"$work/tap-cancel-ready"
+    c_live_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${c_host}" "http://127.0.0.1:${http01_tardi_port}${c_path}" 2>/dev/null || echo "")"
+  fi
+  local shutdown_start="" shutdown_end="" cancel_pid="$a3_tardi_pid"
+  shutdown_start="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
+  kill -TERM "$cancel_pid" 2>/dev/null || true
+  local sw=0 exited=0
+  while [ "$sw" -lt 50 ]; do
+    if ! kill -0 "$cancel_pid" 2>/dev/null; then
+      exited=1; break
+    fi
+    sw=$((sw + 1)); sleep 0.1
+  done
+  shutdown_end="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
+  wait "$cancel_pid" 2>/dev/null || true
+  a3_tardi_pid=""
+  printf 'go\n' >"$work/tap-cancel-release"
+  a5_write_json "$tap_ctrl" '{"mode":"pass","round":0}'
+  local post_cancel_id=""
+  post_cancel_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
+  if [ "$c_ready" -eq 1 ] && [ "$c_live_code" = "200" ] && [ "$exited" -eq 1 ] && [ "$post_cancel_id" = "$genC_id" ] && [ ! -e "$group_dir/current.tmp" ]; then
+    ok "a5: SIGTERM during active HTTP-01 challenge shuts down cleanly (elapsed <5s) with genC intact"
+  else
+    bad "a5: SIGTERM during active HTTP-01 challenge shuts down cleanly (elapsed <5s) with genC intact" "ready=$c_ready live=$c_live_code exited=$exited current=$post_cancel_id start=$shutdown_start end=$shutdown_end"
+  fi
+
+  # --- 10. Deliberately expired cert + unreachable CA (fail-closed) ------
+  rm -f "$renewal_json"
+  a5_write_json "$proxy_ctrl" '{"mode":"outage"}'
+  local out_before_exp=""
+  out_before_exp="$(a5_proxy_stat "$proxy_stats" outage_attempts)"
+  a5_set_clock_offset "$clock_file" "$offset_expired"
+  start_tardi_a5 "expired-outage"
+  local ew=0 exp_failures=0 exp_class=""
+  while [ "$ew" -lt 80 ]; do
+    if [ -r "$renewal_json" ]; then
+      exp_failures="$(a5_renewal_json_field "$renewal_json" failures)"
+      exp_class="$(a5_renewal_json_field "$renewal_json" last_failure_class)"
+      [ "${exp_failures:-0}" -ge 1 ] && break
+    fi
+    ew=$((ew + 1)); sleep 0.25
+  done
+  check_no_cert_presented "a5: expired cert with unreachable CA fails closed (no expired cert served)" "$main_port" "$h1" "$work/expired-tls.out" "$work/expired-tls.err"
+  check_plaintext_rejected "a5: expired cert with unreachable CA still rejects plaintext" "$main_port" "$h1"
+  local out_after_exp=""
+  out_after_exp="$(a5_proxy_stat "$proxy_stats" outage_attempts)"
+  sleep 2
+  if [ "${exp_failures:-0}" -ge 1 ] && [ "$exp_class" = "transport" ] && [ "$out_after_exp" -gt "$out_before_exp" ] && [ "$(a5_proxy_stat "$proxy_stats" outage_attempts)" = "$out_after_exp" ]; then
+    ok "a5: expired cert with unreachable CA records transport failure and does not hot-retry"
+  else
+    bad "a5: expired cert with unreachable CA records transport failure and does not hot-retry" "failures=${exp_failures:-0} class=$exp_class before=$out_before_exp after=$out_after_exp now=$(a5_proxy_stat "$proxy_stats" outage_attempts)"
+  fi
+  stop_tardi_a5
+
+  # --- 11. Secret redaction across ALL a5 logs & metrics -----------------
+  local s=""
+  s="$(private_key_secret_sample "$state_dir/account.key" 2>/dev/null || echo "")"
+  [ -n "$s" ] && a5_secrets+=("account key=$s")
+  for gid_iter in "$genA_id" "$genB_id" "$genC_id"; do
+    s="$(private_key_secret_sample "$group_dir/generations/$gid_iter/leaf.key" 2>/dev/null || echo "")"
+    [ -n "$s" ] && a5_secrets+=("leaf key $gid_iter=$s")
+  done
+  local thumb=""
+  thumb="$(compute_es256_jwk_thumbprint "$state_dir/account.key" 2>/dev/null || echo "")"
+  if [ -r "$tap_log" ] && [ -n "$thumb" ]; then
+    while IFS=$'\t' read -r _thost tpath _tstat; do
+      local tok="${tpath##*/}"
+      if [ -n "$tok" ]; then
+        a5_secrets+=("token=${tok}" "key_auth=${tok}.${thumb}")
+      fi
+    done < <(sort -u "$tap_log")
+  fi
+  check_logs_for_secrets \
+    "a5: all gateway lifetime outputs and metrics leak no keys, tokens, or key authorizations" \
+    "${a5_secrets[@]}" \
+    -- "${all_a5_logs[@]}"
+}
 run_a6() { skip_mode "a6: TLS-ALPN-01 interoperability" "not available: #938/#939/#940 (RFC 8737 challenge certs and ClientHello selector) have not landed yet"; }
 
 # Isolated subshell entrypoint for run_mode_subprocess so parent-shell

@@ -149,12 +149,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // actually built from a specific source commit with a specific
             // build option, rather than trusting an arbitrary executable
             // bit on a possibly stale/differently-configured artifact.
-            try stdout.print("{s} (tls-profile={s}, tls-backend=native, commit={s}, acme-experimental={})\n", .{
-                http.SERVER_VERSION,
-                build_options.tls_profile,
-                build_options.commit,
-                build_options.acme_experimental,
-            });
+            if (build_options.acme_renewal_test_hook_enabled) {
+                try stdout.print("{s} (tls-profile={s}, tls-backend=native, commit={s}, acme-experimental={}, acme-renewal-test-hook=true)\n", .{
+                    http.SERVER_VERSION,
+                    build_options.tls_profile,
+                    build_options.commit,
+                    build_options.acme_experimental,
+                });
+            } else {
+                try stdout.print("{s} (tls-profile={s}, tls-backend=native, commit={s}, acme-experimental={})\n", .{
+                    http.SERVER_VERSION,
+                    build_options.tls_profile,
+                    build_options.commit,
+                    build_options.acme_experimental,
+                });
+            }
             try stdout.flush();
         },
         .config_init => |options| try writeStarterConfig(options),

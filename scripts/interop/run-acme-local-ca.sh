@@ -25,12 +25,10 @@
 # is used as before. No DNS server, no `pebble-challtestsrv`, and no code
 # sharing with the system under test.
 #
-# Modes: a3, a4, a5, a6, all. `a3` (#833), `a4` (#834), and `a5` (#835) are
-# implemented; `a6` is an explicit, non-silent "not yet available" gate --
-# running it (directly or via `all`) reports FAIL and exits nonzero rather
-# than reporting a false pass or being silently skipped. See
-# `docs/ACME_AUTOMATIC_HTTPS.md` and the tracking issues (#833 a3, #834 a4,
-# #835 a5, #940 a6, #837 release gate) for what each mode is meant to cover.
+# Modes: a3, a4, a5, a6, all. All modes are implemented: A3 (#833), A4
+# (#834), A5 (#835), and A6 (#836/#940). `all` runs every mode in a fresh
+# subprocess and aggregates their redacted JSON/JUnit evidence for the A7
+# (#837) release gate. See `docs/ACME_AUTOMATIC_HTTPS.md` for the evidence map.
 #
 # usage: scripts/interop/run-acme-local-ca.sh <a3|a4|a5|a6|all>
 #   TARDI_BIN                 gateway binary (default zig-out/bin/tardi;
@@ -877,13 +875,13 @@ run_a3() {
   # deliberately prepared artifact, so it skips the rebuild but is still
   # required to prove its own commit/acme-experimental provenance below.
   if [ -z "${TARDI_BIN:-}" ]; then
-    if ! (cd "$root" && with_timeout 180 zig build -Dacme-experimental) >"$work/build.log" 2>&1; then
+    if ! (cd "$root" && with_timeout 180 ./scripts/zig-build -Dacme-experimental) >"$work/build.log" 2>&1; then
       bad "a3: prerequisites" "bounded experimental build failed or timed out: $(tail -20 "$work/build.log")"
       return
     fi
   fi
   if [ ! -x "$tardi" ]; then
-    bad "a3: prerequisites" "gateway binary not found/executable at $tardi -- build with: zig build -Dacme-experimental"
+    bad "a3: prerequisites" "gateway binary not found/executable at $tardi -- build with: ./scripts/zig-build -Dacme-experimental"
     return
   fi
   local head_sha version_out
@@ -3814,11 +3812,6 @@ PY
   fi
 
   # Capture stage 1 /status/metrics (gen1 live).
-  # Sample gen1 leaf keys before any later rotation can prune older generations.
-  local gen1_a_key_sample="" gen1_b_key_sample=""
-  gen1_a_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid1/generations/$gen1_a/leaf.key" || true)"
-  gen1_b_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid2/generations/$gen1_b/leaf.key" || true)"
-
   local metrics_code=""
   metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
     --max-time 5 -o "$work/metrics-gen1.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
@@ -5736,10 +5729,6 @@ CONF
 
   local now_real=""
   now_real="$(date +%s)"
-  # Sample gen1 leaf keys before any later rotation can prune older generations.
-  local gen1_a_key_sample="" gen1_b_key_sample=""
-  gen1_a_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid1/generations/$gen1_a/leaf.key" || true)"
-  gen1_b_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid2/generations/$gen1_b/leaf.key" || true)"
 
   local metrics_code=""
   metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \

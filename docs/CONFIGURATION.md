@@ -740,7 +740,7 @@ TLS stream capacity. Defaults are deterministic from native stream queue capacit
 
 | Env key | Type | Default | Valid values / behavior | Example |
 | --- | --- | --- | --- | --- |
-| `TARDIGRADE_TLS_AUTOMATIC_HTTPS` / `TARDIGRADE_TLS_ACME_ENABLED` (alias) | bool | `false` | Opt-in for native automatic HTTPS. The grammar below is parsed and validated (#832), but the feature is **not supported yet**: `true` is rejected after validation in every release build. General-profile builds compiled with `-Dacme-experimental` accept it for `tardi acme-account` only (docs/ACME_AUTOMATIC_HTTPS.md §4.5). With the opt-in off, any non-default `TARDIGRADE_TLS_ACME_*` setting is a config error. | (unset) |
+| `TARDIGRADE_TLS_AUTOMATIC_HTTPS` / `TARDIGRADE_TLS_ACME_ENABLED` (alias) | bool | `false` | Opt-in for native automatic HTTPS. It is **experimental**: only a general-profile build compiled with `-Dacme-experimental` accepts it and runs native account creation, issuance, activation, persistence, and renewal. Default release artifacts and the appliance profile reject it at config validation. With the opt-in off, any non-default `TARDIGRADE_TLS_ACME_*` setting is a config error. The supported experimental limits and release evidence are in [ACME_AUTOMATIC_HTTPS.md](ACME_AUTOMATIC_HTTPS.md). | (unset) |
 | `TARDIGRADE_TLS_ACME_AGREE_TOS` | bool | `false` | Operator accepts the CA's terms of service. Required `true` when enabled; rejected if set without the opt-in. | (unset) |
 | `TARDIGRADE_TLS_ACME_STATE_DIR` | path | `""` | Durable ACME state root (alias: `TARDIGRADE_TLS_ACME_CERT_DIR`). Required when enabled. | (unset) |
 | `TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH` | path | `""` | Trust anchors for the ACME directory server only (empty = system bundle). Rejected if set without the opt-in. | (unset) |
@@ -753,6 +753,43 @@ TLS stream capacity. Defaults are deterministic from native stream queue capacit
 | `TARDIGRADE_TLS_ACME_ACCOUNT_KEY_PATH` | path | `""` | Optional pre-provisioned PEM P-256 account key (must exist, `0600`, owned by the runtime user); read only, never created. Empty uses `account.key` in the state directory. | `TARDIGRADE_TLS_ACME_ACCOUNT_KEY_PATH=/var/lib/tardigrade/acme/account.key` |
 | `TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY` | u32 days | `30` | Renewal trigger window. | `TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY=21` |
 | `TARDIGRADE_TLS_ACME_HTTP01_LISTEN` | `host:port` | `0.0.0.0:80` | Dedicated bounded HTTP-01 challenge listener (#881, docs/ACME_AUTOMATIC_HTTPS.md §8.0). Required to differ from the main listener whenever `http-01` or `TARDIGRADE_TLS_HTTPS_REDIRECT` is enabled; not bound in `tls-alpn-01`-only mode with redirect disabled. Startup-fixed (a reload that changes it is rejected). | `TARDIGRADE_TLS_ACME_HTTP01_LISTEN=127.0.0.1:8080` |
+
+#### Experimental automatic-HTTPS example
+
+This is a manual staging smoke, not a CI command: the hostname must resolve to
+this machine and public TCP ports 80 and 443 must reach it. Build explicitly
+with the experimental gate, use a fresh owner-only state directory, and begin
+with the CA staging directory. Do not point automated runs at a public CA.
+
+```sh
+./scripts/zig-build -Dacme-experimental
+install -d -m 700 /var/lib/tardigrade/acme
+cat >tardigrade-acme.conf <<'EOF'
+listen 443 ssl;
+server_name example.com;
+
+automatic_https true;
+acme_agree_tos true;
+acme_state_dir /var/lib/tardigrade/acme;
+acme_directory_url https://acme-staging-v02.api.letsencrypt.org/directory;
+acme_domains example.com,www.example.com;
+acme_email ops@example.com;
+acme_http01_listen 0.0.0.0:80;
+https_redirect true;
+
+location = /health {
+    return 200 ok;
+}
+EOF
+./zig-out/bin/tardi check tardigrade-acme.conf
+TARDIGRADE_CONFIG_PATH=$PWD/tardigrade-acme.conf ./zig-out/bin/tardi run
+```
+
+The default release artifact deliberately rejects this configuration. Existing
+manual certificate identities may coexist only for names outside
+`acme_domains`; an overlapping SNI name is rejected. See
+[ACME_AUTOMATIC_HTTPS.md](ACME_AUTOMATIC_HTTPS.md) for recovery, challenge,
+and protocol limits.
 
 ### HTTP/3 And QUIC
 

@@ -530,7 +530,7 @@ fn executeAcmeAccountCommandOrExit(allocator: std.mem.Allocator, options: Common
     var stderr_buf: [2048]u8 = undefined;
     var stderr = compat.stderrWriter(&stderr_buf);
     if (!build_options.acme_experimental or edge_config.is_appliance_tls_profile) {
-        try stderr.print("error: acme-account requires a general-profile build compiled with -Dacme-experimental; automatic HTTPS is not supported yet\n", .{});
+        try stderr.print("error: acme-account requires a general-profile build compiled with -Dacme-experimental; automatic HTTPS remains disabled in default release artifacts\n", .{});
         try stderr.flush();
         std.process.exit(EXIT_CONFIG_INVALID);
     }

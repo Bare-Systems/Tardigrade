@@ -1,0 +1,67 @@
+name: ACME local-CA release gate
+
+# #837's long independent acceptance gate. The regular CI ACME job keeps its
+# short hermetic unit/live-process smoke; this workflow instead uses the
+# pinned Pebble image and real Docker network path. It is intentionally
+# dispatchable and weekly, not a per-PR latency cost.
+on:
+  workflow_dispatch:
+    inputs:
+      require_h3:
+        description: Fail if the runner cannot provide HTTP/3-capable curl
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "37 5 * * 2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acme-local-ca-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  all-modes:
+    name: Independent Pebble A3–A6 matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Zig
+        uses: $/.github/actions/setup-zig
+        with:
+          mirrors: ${{ vars.ZIG_DOWNLOAD_MIRRORS }}
+
+      - name: Check harness helpers
+        run: |
+          shellcheck scripts/interop/run-acme-local-ca.sh scripts/interop/test-acme-local-ca-helpers.sh
+          bash scripts/interop/test-acme-local-ca-helpers.sh
+
+      - name: Build experimental gateway with renewal test clock
+        run: ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook --summary all --error-style verbose
+
+      - name: Run independent local-CA matrix
+        env:
+          ACME_INTEROP_RESULTS_DIR: ${{ github.workspace }}/artifacts/acme-local-ca
+          ACME_REQUIRE_H3: ${{ github.event_name == 'workflow_dispatch' && inputs.require_h3 && '1' || '0' }}
+          TARDI_BIN: ${{ github.workspace }}/zig-out/bin/tardi
+        run: scripts/interop/run-acme-local-ca.sh all
+
+      # The harness deletes process logs, TLS captures, state, and key material
+      # itself. Its results directory contains only the redacted JSON/JUnit
+      # evidence contract, which is safe to retain for release review.
+      - name: Upload redacted ACME evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acme-local-ca-${{ github.run_id }}
+          path: artifacts/acme-local-ca
+          if-no-files-found: warn
+          retention-days: 90

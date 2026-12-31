@@ -47,6 +47,12 @@ release gates for the same evidence.
 
 ### Required For Release Candidate
 
+- For any automatic-HTTPS maturity or shipping-policy change, dispatch the
+  `ACME local-CA release gate` workflow for the candidate SHA. It must retain
+  a passing `all-results.json` and JUnit summary from
+  `scripts/interop/run-acme-local-ca.sh all`; record any unavailable HTTP/3
+  probe explicitly rather than treating it as a pass. This gate uses only the
+  pinned local Pebble CA and test credentials—never a public CA.
 - `.github/workflows/release.yml` must build Linux and Darwin archives from
   the selected release SHA with `-Dcpu=baseline`, the default general native
   TLS profile, and Linux `*-linux-gnu.2.28` targets.

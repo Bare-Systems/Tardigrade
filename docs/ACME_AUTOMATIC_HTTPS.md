@@ -1,19 +1,15 @@
 # Native automatic HTTPS (ACME) — architecture and implementation contract (#831)
 
-Phase **A1** of epic #759 (under #773). This is a **design document**. It
-specifies how Tardigrade will obtain and renew certificates with ACME
-(RFC 8555) on the native, pure-Zig TLS stack. It implements nothing.
+Started as phase **A1** of epic #759 (under #773), this document now records
+the native ACME design, implementation boundaries, and release evidence.
 
-> **Status: not supported.** `TARDIGRADE_TLS_ACME_ENABLED=true` is still
-> rejected at config validation (`validateNativeTlsBuildConfig`,
-> `src/edge_config.zig`) on the appliance profile and on every build not
-> compiled with `-Dacme-experimental` (off by default, never set for release
-> artifacts). An experimental general-profile build now does drive real
-> issuance, activation and serving end to end (A4, #884) -- that is a test
-> capability for this repository's own CI and interop work, not an
-> operator-facing support claim. Nothing in this document is a support
-> claim. Support is advertised only when A7 (interop and release gating)
-> lands and `docs/SUPPORT_MATRIX.md` is updated by that PR.
+> **Status: experimental, not shipped.** A general-profile build compiled
+> with `-Dacme-experimental` drives native account creation, issuance,
+> activation, persistence, renewal, multi-SNI, and HTTP-01/TLS-ALPN-01.
+> Default release artifacts and the appliance profile reject
+> `TARDIGRADE_TLS_ACME_ENABLED=true` at config validation. The A7 gate retains
+> independent Pebble evidence and keeps the public maturity at
+> `experimental`; it does not promote this feature to stable.
 
 Contents: [1 History](#1-history-and-reuse-rule) ·
 [2 Audit](#2-audit-of-current-code) ·
@@ -55,8 +51,9 @@ the old design got wrong for the native stack.
 
 ## 2. Audit of current code
 
-Classification: **Reusable** (use as is), **Stub** (surface exists, behavior
-does not), **Missing** (nothing in tree).
+This is the original A1 audit, preserved as a historical snapshot of the
+pre-A2 tree. Later phases replace its missing/stub entries; the current
+implementation/evidence map is in §10.5–§10.6 and the A7 release gate below.
 
 | Area | Location | Class | Notes |
 | --- | --- | --- | --- |
@@ -244,16 +241,17 @@ permission bits. Existing keys are never rewritten or loosened.
 4. Profile gate (§4.6).
 5. Interaction rules (§4.7).
 
-Until A7, step 4 still ends in `UnsupportedNativeTlsConfiguration` for
-everyone. Each Ax PR moves only the pieces it implements behind a build-time
-`acme_experimental` option that is off in release builds; none of this is
-reachable by operators before A7.
+The general profile accepts this configuration only with the build-time
+`acme_experimental` option; it remains off in release artifacts. The appliance
+profile and every build without that option fail with
+`UnsupportedNativeTlsConfiguration`. A7 retains independent local-CA evidence
+and documents the experimental boundary; it does not change the release gate.
 
 ### 4.6 Profile behavior
 
 | Profile | Behavior |
 | --- | --- |
-| `general` | Supported once A7 passes. |
+| `general` | Experimental when compiled with `-Dacme-experimental`; default release artifacts reject it. |
 | `appliance` | **Unsupported, fail closed**, unchanged. The appliance contract is exactly one operator-provisioned Ed25519 identity with a required `TARDIGRADE_TLS_SERVER_NAME` (`docs/BARE_APPLIANCE_TLS.md`); ACME issues ECDSA P-256 leaves and manages a dynamic bundle set. Supporting it would be a separate product decision with its own issue, not an extension of this track. The existing `tls_acme_enabled` rejection and its test stay. |
 
 ### 4.7 Manual certificate interaction
@@ -795,7 +793,7 @@ changes no operator-visible support claim until A7.
 | **A4 Activation** (#834) | startup TLS-topology change so `automatic_https` yields an initially-empty TLS provider (G11, §7.4.1); `src/acme/activate.zig`: `verifyIssued()` (§6.4), `persist()` generation model (§9.2), bytes-based `prepareReloadFromBundles` (G2) on `NativeCredentialStore`; automatic-HTTPS wiring and HTTP→HTTPS redirect (G8, §8.3). Publishes through the existing provider. | verification, persistence, publish, redirect | persist-before-publish; `current` is the only commit point; no independent store; constant-time key binding. |
 | **A5 Renewal** (#835) | `src/acme/renewal_policy.zig`: pure due-date/backoff decision. `src/acme/renewal_state.zig`: durable per-group retry record. `src/acme_renewal.zig`: `Worker`, the single lifetime-managed scheduler (replaces A4's one-shot bootstrap thread), cancel/restart/reload (§5.4–5.5, G7); bounded status snapshot (§9.4). | worker lifecycle | failure floor across restarts; interruptible waits; no CA hammering. |
 | **A6 TLS-ALPN-01 / multi-SNI** (#836 / #932 / #938 / #939 / #940) | Validation-cert bundle selectable only under exclusive `acme-tls/1` ALPN (§8.4); `ChallengePolicy` (`http-01`, `tls-alpn-01`, or both in preference order), per-group order wiring for multiple SNI names, binding-scoped cleanup, and Pebble `a6` harness. See §10.6 for the six-checkbox evidence map and operator runbook. | `src/acme/groups.zig`, `tls_alpn_challenges.zig`, `tls_alpn_identity.zig`, `tls_alpn_credential.zig`, `orders.zig`, `acme_renewal.zig` | native TCP TLS only (never UDP/H3); no fallback outside configured policy; validation cert never selectable for normal ALPN. |
-| **A7 Interop / release gating** | Local-CA interop in CI, TLS client matrix, fuzz targets, docs/support-matrix/CHANGELOG, flip the gate and update `TLS_DEPENDENCY_POLICY.md` and `SUPPORT_MATRIX.md`. | release | no support claim before all of §11 passes; production CA never contacted by CI. |
+| **A7 Interop / release gating** (#837) | Retained local-CA interop workflow, TLS client matrix, fuzz targets, docs/support-matrix/CHANGELOG, and dependency-policy reconciliation. | release | preserves `experimental` maturity and the default-off release gate; production CA is never contacted by CI. |
 
 This split matches the existing child issues (#832 accounts/JWS/transport,
 #833 orders and HTTP-01 routing, #834 persistence/activation and redirect

@@ -484,8 +484,9 @@ covered by `src/tls/sni_provider.zig` and `src/http/native_tls_connection.zig`.
 `all` runs each mode inside an isolated subprocess with its own cleanup trap,
 removes stale submode result files before launch, validates freshness and
 consistency (`source_sha`, `mode`, `started_at`, non-empty `cases`, totals, and
-`outcome`), and aggregates the per-mode JSON results so resources or stale
-passes never leak across modes.
+`outcome`), preserves per-mode H3 metadata in `h3_evidence_by_mode` (`a4`/`a5`)
+with a worst-first top-level `h3_evidence` rollup, and aggregates the per-mode
+JSON results so resources or stale passes never leak across modes.
 
 `a5` (#835) runs `tardi` built with `-Dacme-experimental -Dacme-renewal-test-hook`
 (a compile-time-gated, test-only injectable clock offset and bounded wake

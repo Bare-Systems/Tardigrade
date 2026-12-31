@@ -113,6 +113,10 @@ a4_issuer_pid=""
 a5_proxy_pid=""
 h3_evidence_status="not_applicable"
 h3_evidence_detail=""
+h3_evidence_a4_status="not_applicable"
+h3_evidence_a4_detail=""
+h3_evidence_a5_status="not_applicable"
+h3_evidence_a5_detail=""
 reset_cleanup_globals() {
   a3_work=""
   a3_pebble_name=""
@@ -123,6 +127,25 @@ reset_cleanup_globals() {
   a5_proxy_pid=""
   h3_evidence_status="not_applicable"
   h3_evidence_detail=""
+  h3_evidence_a4_status="not_applicable"
+  h3_evidence_a4_detail=""
+  h3_evidence_a5_status="not_applicable"
+  h3_evidence_a5_detail=""
+}
+set_mode_h3_evidence() {
+  local submode="$1" status="$2" detail="$3"
+  h3_evidence_status="$status"
+  h3_evidence_detail="$detail"
+  case "$submode" in
+    a4)
+      h3_evidence_a4_status="$status"
+      h3_evidence_a4_detail="$detail"
+      ;;
+    a5)
+      h3_evidence_a5_status="$status"
+      h3_evidence_a5_detail="$detail"
+      ;;
+  esac
 }
 cleanup() {
   [ -n "${a4_issuer_pid:-}" ] && kill "$a4_issuer_pid" 2>/dev/null
@@ -190,6 +213,35 @@ write_results() {
 
   local json="$results_dir/$mode-results.json"
   local junit="$results_dir/$mode-results.junit.xml"
+  local top_h3_status="$h3_evidence_status"
+  local top_h3_detail="$h3_evidence_detail"
+  if [ "$mode" = "all" ]; then
+    local combined_h3=""
+    combined_h3="$(python3 - "$h3_evidence_a4_status" "$h3_evidence_a4_detail" "$h3_evidence_a5_status" "$h3_evidence_a5_detail" <<'PY'
+import json, sys
+a4_s, a4_d, a5_s, a5_d = sys.argv[1:5]
+priority = (
+    "failed",
+    "missing_required",
+    "enabled_pending",
+    "unavailable_no_h3_curl",
+    "not_applicable",
+)
+status = "verified"
+for cand in priority:
+    if cand in (a4_s, a5_s):
+        status = cand
+        break
+if a4_s == a5_s and a4_d == a5_d:
+    detail = a4_d
+else:
+    detail = f"a4={a4_s} ({a4_d}); a5={a5_s} ({a5_d})"
+print(json.dumps({"status": status, "detail": detail}))
+PY
+)"
+    top_h3_status="$(printf '%s' "$combined_h3" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
+    top_h3_detail="$(printf '%s' "$combined_h3" | python3 -c 'import json,sys; print(json.load(sys.stdin)["detail"], end="")')"
+  fi
   {
     printf '{\n'
     printf '  "schema_version": 1,\n'
@@ -201,8 +253,18 @@ write_results() {
     printf '  "os": "%s",\n' "$os_name"
     printf '  "started_at": "%s",\n' "$started_at"
     printf '  "h3_evidence": {"status": %s, "detail": %s},\n' \
-      "$(printf '%s' "$h3_evidence_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
-      "$(printf '%s' "$h3_evidence_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+      "$(printf '%s' "$top_h3_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+      "$(printf '%s' "$top_h3_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+    if [ "$mode" = "all" ]; then
+      printf '  "h3_evidence_by_mode": {\n'
+      printf '    "a4": {"status": %s, "detail": %s},\n' \
+        "$(printf '%s' "$h3_evidence_a4_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+        "$(printf '%s' "$h3_evidence_a4_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+      printf '    "a5": {"status": %s, "detail": %s}\n' \
+        "$(printf '%s' "$h3_evidence_a5_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+        "$(printf '%s' "$h3_evidence_a5_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+      printf '  },\n'
+    fi
     printf '  "pass": %d,\n' "$pass"
     printf '  "fail": %d,\n' "$fail"
     printf '  "cases": [\n'
@@ -4116,12 +4178,106 @@ a5_proxy_stat() {
   python3 - "$stats_path" "$field" <<'PY'
 import json, sys
 try:
-    with open(sys.argv[1]) as f:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
         d = json.load(f)
-    print(d.get(sys.argv[2], 0))
-except Exception:
-    print(0)
+except Exception as exc:
+    print(f"stats_read_error:{exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(d, dict):
+    print("stats_not_object", file=sys.stderr)
+    sys.exit(1)
+field = sys.argv[2]
+if field not in d:
+    print(f"stats_missing_field:{field}", file=sys.stderr)
+    sys.exit(1)
+val = d[field]
+if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+    print(f"stats_invalid_int:{field}={val!r}", file=sys.stderr)
+    sys.exit(1)
+print(val)
 PY
+}
+
+a5_check_serialized_worker() {
+  local label="$1" stats_path="$2"
+  local max_conc="" max_conc_rc=0 total_orders="" total_orders_rc=0
+  max_conc="$(a5_proxy_stat "$stats_path" max_concurrent_new_orders 2>/dev/null)" || max_conc_rc=$?
+  total_orders="$(a5_proxy_stat "$stats_path" new_order_posts 2>/dev/null)" || total_orders_rc=$?
+  if [ "$max_conc_rc" -ne 0 ] || [ "$total_orders_rc" -ne 0 ]; then
+    bad "$label" "failed to read CA proxy stats (max_conc_rc=$max_conc_rc total_orders_rc=$total_orders_rc)"
+    return 1
+  fi
+  if [ "$total_orders" -le 0 ]; then
+    bad "$label" "no newOrder requests observed (new_order_posts=$total_orders)"
+    return 1
+  fi
+  if [ "$max_conc" -ge 1 ] && [ "$max_conc" -le 1 ]; then
+    ok "$label"
+    return 0
+  fi
+  bad "$label" "observed overlapping newOrder requests (new_order_posts=$total_orders max_concurrent_new_orders=$max_conc)"
+  return 1
+}
+
+a5_shutdown_status=""
+a5_stop_pid_within_deadline() {
+  local pid="$1" max_seconds="${2:-5}"
+  a5_shutdown_status=""
+  local flag_file="" start_s="" end_s="" wd_pid="" timed_out=0
+  flag_file="$(mktemp "${TMPDIR:-/tmp}/tardi-a5-shutdown.XXXXXX")"
+  rm -f -- "$flag_file"
+  start_s="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+  # Watchdog sends SIGKILL at the monotonic deadline so bash wait() cannot hang.
+  python3 - "$pid" "$start_s" "$max_seconds" "$flag_file" </dev/null >/dev/null 2>&1 <<'PY' &
+import os, signal, sys, time
+pid = int(sys.argv[1])
+start_s = float(sys.argv[2])
+max_s = float(sys.argv[3])
+flag_path = sys.argv[4]
+deadline = start_s + max_s
+while True:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        break
+    time.sleep(min(0.05, rem))
+try:
+    os.kill(pid, 0)
+except ProcessLookupError:
+    sys.exit(0)
+except PermissionError:
+    pass
+tmp_path = flag_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as f:
+    f.write("timeout\n")
+os.replace(tmp_path, flag_path)
+try:
+    os.kill(pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+PY
+  wd_pid=$!
+  kill -TERM "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  end_s="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+  kill -TERM "$wd_pid" 2>/dev/null || true
+  wait "$wd_pid" 2>/dev/null || true
+  [ -s "$flag_file" ] && timed_out=1
+  rm -f -- "$flag_file"
+  local eval_out="" eval_rc=0
+  eval_out="$(python3 - "$start_s" "$end_s" "$max_seconds" "$timed_out" <<'PY'
+import sys
+start_s, end_s, max_s = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+timed_out = sys.argv[4] == "1"
+elapsed = end_s - start_s
+within = (not timed_out) and (elapsed < max_s)
+exited = not timed_out
+print(f"exited={1 if exited else 0} timed_out={1 if timed_out else 0} elapsed={elapsed:.3f} within_deadline={1 if within else 0}")
+sys.exit(0 if within else 1)
+PY
+)" || eval_rc=$?
+  a5_shutdown_status="$eval_out"
+  printf '%s\n' "$eval_out"
+  return "$eval_rc"
 }
 
 a5_renewal_json_field() {
@@ -4671,6 +4827,81 @@ def h1_healthz(sock, close=False):
         raise RuntimeError(f"h1_body_mismatch:{body[:cl]!r}")
 
 
+def hpack_read_int(data, pos, prefix_bits):
+    if pos >= len(data):
+        raise ValueError("h2_hpack_eof")
+    mask = (1 << prefix_bits) - 1
+    val = data[pos] & mask
+    pos += 1
+    if val < mask:
+        return val, pos
+    m = 0
+    while True:
+        if pos >= len(data):
+            raise ValueError("h2_hpack_eof")
+        b = data[pos]
+        pos += 1
+        val += (b & 0x7F) << m
+        if (b & 0x80) == 0:
+            break
+        m += 7
+    return val, pos
+
+
+def hpack_read_str(data, pos):
+    if pos >= len(data):
+        raise ValueError("h2_hpack_eof")
+    is_huff = (data[pos] & 0x80) != 0
+    length, pos = hpack_read_int(data, pos, 7)
+    end = pos + length
+    if end > len(data):
+        raise ValueError("h2_hpack_eof")
+    return is_huff, data[pos:end], end
+
+
+def hpack_extract_status(block):
+    static_status = {
+        8: "200", 9: "204", 10: "206", 11: "304",
+        12: "400", 13: "404", 14: "500",
+    }
+    pos = 0
+    status = None
+    while pos < len(block):
+        b = block[pos]
+        if b & 0x80:
+            idx, pos = hpack_read_int(block, pos, 7)
+            if idx in static_status:
+                status = static_status[idx]
+        elif (b & 0xC0) == 0x40:
+            idx, pos = hpack_read_int(block, pos, 6)
+            if idx == 0:
+                _hn, name_b, pos = hpack_read_str(block, pos)
+            else:
+                name_b = b""
+            hv, val_b, pos = hpack_read_str(block, pos)
+            if idx in static_status or name_b == b":status":
+                status = "huff" if hv else val_b.decode("ascii", "ignore")
+        elif (b & 0xE0) == 0x20:
+            _sz, pos = hpack_read_int(block, pos, 5)
+        else:
+            idx, pos = hpack_read_int(block, pos, 4)
+            if idx == 0:
+                _hn, name_b, pos = hpack_read_str(block, pos)
+            else:
+                name_b = b""
+            hv, val_b, pos = hpack_read_str(block, pos)
+            if idx in static_status or name_b == b":status":
+                status = "huff" if hv else val_b.decode("ascii", "ignore")
+    return status
+
+
+def h2_encode_str(s):
+    b = s.encode("ascii")
+    if len(b) >= 127:
+        raise ValueError("h2_str_too_long")
+    return bytes([len(b)]) + b
+
+
 def h2_send_frame(sock, typ, flags, stream_id, payload):
     length = len(payload)
     hdr = struct.pack("!I", (length << 8) | typ) + struct.pack("!BI", flags, stream_id & 0x7FFFFFFF)
@@ -4697,27 +4928,93 @@ def h2_read_frame(sock):
     return typ, flags, stream_id, payload
 
 
-def h2_init(sock):
-    sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-    h2_send_frame(sock, 0x4, 0, 0, b"")
-    saw_settings = False
-    for _ in range(16):
-        typ, flags, sid, payload = h2_read_frame(sock)
-        if typ == 0x4 and (flags & 0x1) == 0:
-            h2_send_frame(sock, 0x4, 0x1, 0, b"")
-            saw_settings = True
-            break
-    if not saw_settings:
-        raise RuntimeError("h2_no_settings")
+class A5H2Client:
+    def __init__(self, sock):
+        self.sock = sock
+        self.next_stream = 1
+        sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        h2_send_frame(sock, 0x4, 0, 0, b"")
+        saw_settings = False
+        for _ in range(16):
+            typ, flags, _sid, payload = h2_read_frame(sock)
+            if typ == 0x4 and (flags & 0x1) == 0:
+                h2_send_frame(sock, 0x4, 0x1, 0, b"")
+                saw_settings = True
+                break
+            if typ == 0x6 and (flags & 0x1) == 0:
+                h2_send_frame(sock, 0x6, 0x1, 0, payload)
+            if typ == 0x7:
+                raise RuntimeError("h2_goaway")
+        if not saw_settings:
+            raise RuntimeError("h2_no_settings")
 
+    def request_get(self, path="/healthz", expected_body=b"acme-a5-ok", label="held"):
+        sid = self.next_stream
+        self.next_stream += 2
+        hblock = bytes([0x82, 0x87])
+        hblock += bytes([0x04]) + h2_encode_str(path)
+        hblock += bytes([0x01]) + h2_encode_str(host)
+        h2_send_frame(self.sock, 0x1, 0x05, sid, hblock)
 
-def h2_ping(sock, payload):
-    h2_send_frame(sock, 0x6, 0, 0, payload)
-    for _ in range(16):
-        typ, flags, sid, pl = h2_read_frame(sock)
-        if typ == 0x6 and (flags & 0x1) != 0 and pl == payload:
-            return
-    raise RuntimeError("h2_no_ping_ack")
+        status = None
+        body = bytearray()
+        hbuf = bytearray()
+        got_end_headers = False
+        got_end_stream = False
+        frames_seen = 0
+        while not got_end_stream:
+            frames_seen += 1
+            if frames_seen > 64:
+                raise RuntimeError(f"h2_{label}_frame_limit")
+            typ, flags, stream_id, payload = h2_read_frame(self.sock)
+            if typ == 0x4:
+                if (flags & 0x1) == 0:
+                    h2_send_frame(self.sock, 0x4, 0x1, 0, b"")
+            elif typ == 0x6:
+                if (flags & 0x1) == 0:
+                    h2_send_frame(self.sock, 0x6, 0x1, 0, payload)
+            elif typ == 0x8:
+                pass
+            elif typ == 0x7:
+                raise RuntimeError(f"h2_{label}_goaway")
+            elif typ == 0x3 and stream_id == sid:
+                raise RuntimeError(f"h2_{label}_rst_stream")
+            elif typ == 0x1 and stream_id == sid:
+                frag = payload
+                pad = 0
+                if flags & 0x08:
+                    pad = frag[0]
+                    frag = frag[1:]
+                if flags & 0x20:
+                    frag = frag[5:]
+                if pad:
+                    frag = frag[:-pad]
+                hbuf.extend(frag)
+                if flags & 0x04:
+                    got_end_headers = True
+                    status = hpack_extract_status(bytes(hbuf))
+                if flags & 0x01:
+                    got_end_stream = True
+            elif typ == 0x9 and stream_id == sid:
+                hbuf.extend(payload)
+                if flags & 0x04:
+                    got_end_headers = True
+                    status = hpack_extract_status(bytes(hbuf))
+            elif typ == 0x0 and stream_id == sid:
+                frag = payload
+                if flags & 0x08:
+                    pad = frag[0]
+                    frag = frag[1:-pad] if pad else frag[1:]
+                body.extend(frag)
+                if flags & 0x01:
+                    got_end_stream = True
+        if not got_end_headers:
+            raise RuntimeError(f"h2_{label}_missing_headers")
+        if status != "200":
+            code = status if (status and len(status) == 3 and status.isdigit()) else "non_numeric"
+            raise RuntimeError(f"h2_{label}_bad_status:{code}")
+        if bytes(body) != expected_body:
+            raise RuntimeError(f"h2_{label}_body_mismatch:{bytes(body)!r}")
 
 
 def write_clock(val):
@@ -4728,12 +5025,19 @@ def write_clock(val):
 
 
 def read_new_orders():
-    with open(stats_path) as f:
-        return int(json.load(f).get("new_order_posts", 0))
+    with open(stats_path, "r", encoding="utf-8") as f:
+        d = json.load(f)
+    if not isinstance(d, dict) or "new_order_posts" not in d:
+        raise RuntimeError("stats_missing_new_order_posts")
+    val = d["new_order_posts"]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise RuntimeError(f"stats_invalid_new_order_posts:{val!r}")
+    return val
 
 
 h1 = None
 h2 = None
+h2_fresh = None
 fp_old_hex = normalize_fp(fp_old)
 try:
     h1 = connect_tls("http/1.1")
@@ -4741,7 +5045,8 @@ try:
     if leaf_fp(h1) != fp_old_hex or leaf_fp(h2) != fp_old_hex:
         raise RuntimeError("pinned_initial_fp_mismatch")
     h1_healthz(h1, close=False)
-    h2_init(h2)
+    h2_client = A5H2Client(h2)
+    h2_client.request_get("/healthz", label="held_pre")
 
     orders_before = read_new_orders()
     pre_log_bytes = os.path.getsize(log_path) if os.path.exists(log_path) else 0
@@ -4802,13 +5107,22 @@ try:
         raise RuntimeError("new_generation_never_served")
 
     h1_healthz(h1, close=True)
-    h2_ping(h2, b"A5ROTATE")
+    if leaf_fp(h2) != fp_old_hex:
+        raise RuntimeError("held_h2_fp_changed")
+    h2_client.request_get("/healthz", label="held_post")
+
+    h2_fresh = connect_tls("h2")
+    if leaf_fp(h2_fresh) != fp_new:
+        raise RuntimeError("fresh_h2_fp_mismatch")
+    h2_fresh_client = A5H2Client(h2_fresh)
+    h2_fresh_client.request_get("/healthz", label="fresh_post")
+
     print(f"ok=1 fp_new={fp_new} sighup_ok={sighup_ok} orders_delta={read_new_orders() - orders_before}")
 except Exception as exc:
     print(f"ok=0 err={exc}")
     sys.exit(1)
 finally:
-    for s in (h1, h2):
+    for s in (h1, h2, h2_fresh):
         if s is not None:
             try:
                 s.close()
@@ -5198,13 +5512,14 @@ CONF
   check_a5_renewal_metrics "a5: genA renewal metrics expose only hex group digest and far-future next attempt" \
     "$work/metrics-a.txt" "$h1" "$dir_url" "" "" "$((now_real + 50 * 86400))" ""
 
-  local orders_after_a=""
-  orders_after_a="$(a5_proxy_stat "$proxy_stats" new_order_posts)"
+  local orders_after_a="" orders_after_a_rc=0 orders_after_a_settle="" orders_after_a_settle_rc=0
+  orders_after_a="$(a5_proxy_stat "$proxy_stats" new_order_posts 2>/dev/null)" || orders_after_a_rc=$?
   sleep 2
-  if [ "$(a5_proxy_stat "$proxy_stats" new_order_posts)" = "$orders_after_a" ]; then
+  orders_after_a_settle="$(a5_proxy_stat "$proxy_stats" new_order_posts 2>/dev/null)" || orders_after_a_settle_rc=$?
+  if [ "$orders_after_a_rc" -eq 0 ] && [ "$orders_after_a_settle_rc" -eq 0 ] && [ "$orders_after_a_settle" = "$orders_after_a" ]; then
     ok "a5: scheduler settles after genA with zero extra CA orders"
   else
-    bad "a5: scheduler settles after genA with zero extra CA orders" "unexpected extra order(s) while outside renewal window"
+    bad "a5: scheduler settles after genA with zero extra CA orders" "before=${orders_after_a:-err}(rc=$orders_after_a_rc) after=${orders_after_a_settle:-err}(rc=$orders_after_a_settle_rc)"
   fi
 
   # --- 2. Automatic renewal A -> B with pinned H1/H2 + overlapping SIGHUP -
@@ -5237,8 +5552,8 @@ CONF
   # --- 3. Stop/start & SIGHUP between renewals with CA in outage mode ----
   stop_tardi_a5
   a5_write_json "$proxy_ctrl" '{"mode":"outage"}'
-  local outage_before_restart=""
-  outage_before_restart="$(a5_proxy_stat "$proxy_stats" outage_attempts)"
+  local outage_before_restart="" outage_before_rc=0
+  outage_before_restart="$(a5_proxy_stat "$proxy_stats" outage_attempts 2>/dev/null)" || outage_before_rc=$?
   start_tardi_a5 "restart-b"
   if wait_tardi_serving_cert "$fp_B" 80; then
     ok "a5: restart between renewals serves genB immediately from disk while CA is unreachable"
@@ -5246,10 +5561,12 @@ CONF
     bad "a5: restart between renewals serves genB immediately from disk while CA is unreachable" "genB not served on restart with CA in outage"
   fi
   sleep 2
-  if [ "$(a5_proxy_stat "$proxy_stats" outage_attempts)" = "$outage_before_restart" ]; then
+  local outage_after_restart="" outage_after_rc=0
+  outage_after_restart="$(a5_proxy_stat "$proxy_stats" outage_attempts 2>/dev/null)" || outage_after_rc=$?
+  if [ "$outage_before_rc" -eq 0 ] && [ "$outage_after_rc" -eq 0 ] && [ "$outage_after_restart" = "$outage_before_restart" ]; then
     ok "a5: restart with valid non-due genB makes zero CA network calls"
   else
-    bad "a5: restart with valid non-due genB makes zero CA network calls" "unexpected CA connection attempt(s) on non-due restart"
+    bad "a5: restart with valid non-due genB makes zero CA network calls" "before=${outage_before_restart:-err}(rc=$outage_before_rc) after=${outage_after_restart:-err}(rc=$outage_after_rc)"
   fi
 
   local pre_hup_b=0
@@ -5262,10 +5579,12 @@ CONF
     fi
     hup_wait=$((hup_wait + 1)); sleep 0.1
   done
-  if [ "$hup_seen" -eq 1 ] && wait_tardi_serving_cert "$fp_B" 20 && [ "$(a5_proxy_stat "$proxy_stats" outage_attempts)" = "$outage_before_restart" ]; then
+  local outage_after_hup="" outage_hup_rc=0
+  outage_after_hup="$(a5_proxy_stat "$proxy_stats" outage_attempts 2>/dev/null)" || outage_hup_rc=$?
+  if [ "$hup_seen" -eq 1 ] && wait_tardi_serving_cert "$fp_B" 20 && [ "$outage_before_rc" -eq 0 ] && [ "$outage_hup_rc" -eq 0 ] && [ "$outage_after_hup" = "$outage_before_restart" ]; then
     ok "a5: SIGHUP between renewals retains genB with zero CA calls"
   else
-    bad "a5: SIGHUP between renewals retains genB with zero CA calls" "hup_seen=$hup_seen"
+    bad "a5: SIGHUP between renewals retains genB with zero CA calls" "hup_seen=$hup_seen before=${outage_before_restart:-err}(rc=$outage_before_rc) after=${outage_after_hup:-err}(rc=$outage_hup_rc)"
   fi
 
   # --- 4. Second automatic renewal B -> C with pinned H1/H2 --------------
@@ -5306,34 +5625,33 @@ CONF
       h3_evidence_detail="one or more live HTTP/3 probes failed"
     fi
   fi
-  local max_conc=""
-  max_conc="$(a5_proxy_stat "$proxy_stats" max_concurrent_new_orders)"
-  if [ "${max_conc:-0}" -le 1 ]; then
-    ok "a5: single serialized worker enforced (max concurrent newOrder=${max_conc:-0})"
-  else
-    bad "a5: single serialized worker enforced (max concurrent newOrder=${max_conc:-0})" "observed overlapping newOrder requests ($max_conc)"
-  fi
+  a5_check_serialized_worker "a5: single serialized worker enforced" "$proxy_stats" || true
 
   # --- 5. Fault: CA 429 + Retry-After + cross-restart floor --------------
   a5_write_json "$proxy_ctrl" '{"mode":"rate_limit","retry_after":900}'
-  local rl_before=""
-  rl_before="$(a5_proxy_stat "$proxy_stats" rate_limited_posts)"
+  local rl_before="" rl_before_rc=0
+  rl_before="$(a5_proxy_stat "$proxy_stats" rate_limited_posts 2>/dev/null)" || rl_before_rc=$?
   local now_due=""
   now_due="$(( $(date +%s) + offset_due ))"
   a5_set_clock_offset "$clock_file" "$offset_due"
-  local rl_wait=0 rl_seen=0
-  while [ "$rl_wait" -lt 80 ]; do
-    if [ "$(a5_proxy_stat "$proxy_stats" rate_limited_posts)" -gt "$rl_before" ]; then
+  local rl_wait=0 rl_seen=0 rl_now="" rl_now_rc=0
+  while [ "$rl_before_rc" -eq 0 ] && [ "$rl_wait" -lt 80 ]; do
+    rl_now_rc=0
+    rl_now="$(a5_proxy_stat "$proxy_stats" rate_limited_posts 2>/dev/null)" || rl_now_rc=$?
+    if [ "$rl_now_rc" -ne 0 ]; then
+      break
+    fi
+    if [ "$rl_now" -gt "$rl_before" ]; then
       rl_seen=1; break
     fi
     rl_wait=$((rl_wait + 1)); sleep 0.25
   done
   sleep 0.5
   local renewal_json="$group_dir/renewal.json"
-  if [ "$rl_seen" -eq 1 ] && wait_tardi_serving_cert "$fp_C" 20; then
+  if [ "$rl_before_rc" -eq 0 ] && [ "$rl_now_rc" -eq 0 ] && [ "$rl_seen" -eq 1 ] && wait_tardi_serving_cert "$fp_C" 20; then
     ok "a5: CA 429/Retry-After preserves serving genC"
   else
-    bad "a5: CA 429/Retry-After preserves serving genC" "rl_seen=$rl_seen"
+    bad "a5: CA 429/Retry-After preserves serving genC" "rl_seen=$rl_seen before_rc=$rl_before_rc now_rc=$rl_now_rc"
   fi
   metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
     --max-time 5 -o "$work/metrics-429.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
@@ -5341,23 +5659,26 @@ CONF
   check_a5_renewal_metrics "a5: 429/Retry-After metrics record protocol failure and honor Retry-After bound" \
     "$work/metrics-429.txt" "$h1" "$dir_url" "1" "protocol" "$((now_due + 850))" ""
 
-  local rl_after_settle=""
-  rl_after_settle="$(a5_proxy_stat "$proxy_stats" rate_limited_posts)"
+  local rl_after_settle="" rl_settle_rc=0 rl_after_wait="" rl_wait_rc=0
+  rl_after_settle="$(a5_proxy_stat "$proxy_stats" rate_limited_posts 2>/dev/null)" || rl_settle_rc=$?
   sleep 2
-  if [ "$(a5_proxy_stat "$proxy_stats" rate_limited_posts)" = "$rl_after_settle" ]; then
+  rl_after_wait="$(a5_proxy_stat "$proxy_stats" rate_limited_posts 2>/dev/null)" || rl_wait_rc=$?
+  if [ "$rl_settle_rc" -eq 0 ] && [ "$rl_wait_rc" -eq 0 ] && [ "$rl_after_wait" = "$rl_after_settle" ]; then
     ok "a5: 429/Retry-After stops immediate retries (no hot loop)"
   else
-    bad "a5: 429/Retry-After stops immediate retries (no hot loop)" "proxy observed retry before Retry-After elapsed"
+    bad "a5: 429/Retry-After stops immediate retries (no hot loop)" "settle=${rl_after_settle:-err}(rc=$rl_settle_rc) after=${rl_after_wait:-err}(rc=$rl_wait_rc)"
   fi
 
   stop_tardi_a5
   start_tardi_a5 "restart-429"
   if wait_tardi_serving_cert "$fp_C" 80; then
     sleep 2
-    if [ "$(a5_proxy_stat "$proxy_stats" rate_limited_posts)" = "$rl_after_settle" ]; then
+    local rl_after_restart="" rl_restart_rc=0
+    rl_after_restart="$(a5_proxy_stat "$proxy_stats" rate_limited_posts 2>/dev/null)" || rl_restart_rc=$?
+    if [ "$rl_settle_rc" -eq 0 ] && [ "$rl_restart_rc" -eq 0 ] && [ "$rl_after_restart" = "$rl_after_settle" ]; then
       ok "a5: durable 429/Retry-After floor survives restart with genC preserved and zero CA retries"
     else
-      bad "a5: durable 429/Retry-After floor survives restart with genC preserved and zero CA retries" "restart bypassed persisted Retry-After floor"
+      bad "a5: durable 429/Retry-After floor survives restart with genC preserved and zero CA retries" "settle=${rl_after_settle:-err}(rc=$rl_settle_rc) after=${rl_after_restart:-err}(rc=$rl_restart_rc)"
     fi
   else
     bad "a5: durable 429/Retry-After floor survives restart with genC preserved and zero CA retries" "genC not served after restart"
@@ -5403,8 +5724,8 @@ CONF
   # --- 7. Fault: corrupt renewal.json conservative cooldown --------------
   printf 'not json\n' >"$renewal_json"
   chmod 600 "$renewal_json"
-  local orders_before_corrupt=""
-  orders_before_corrupt="$(a5_proxy_stat "$proxy_stats" new_order_posts)"
+  local orders_before_corrupt="" orders_corrupt_before_rc=0
+  orders_before_corrupt="$(a5_proxy_stat "$proxy_stats" new_order_posts 2>/dev/null)" || orders_corrupt_before_rc=$?
   now_due="$(( $(date +%s) + offset_due ))"
   a5_set_clock_offset "$clock_file" "$offset_due"
   start_tardi_a5 "corrupt-retry"
@@ -5415,11 +5736,13 @@ CONF
     metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
       --max-time 5 -o "$work/metrics-corrupt.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
     [ -f "$work/metrics-corrupt.txt" ] && all_a5_logs+=("$work/metrics-corrupt.txt")
-    if [ "$(a5_proxy_stat "$proxy_stats" new_order_posts)" = "$orders_before_corrupt" ]; then
+    local orders_after_corrupt="" orders_corrupt_after_rc=0
+    orders_after_corrupt="$(a5_proxy_stat "$proxy_stats" new_order_posts 2>/dev/null)" || orders_corrupt_after_rc=$?
+    if [ "$orders_corrupt_before_rc" -eq 0 ] && [ "$orders_corrupt_after_rc" -eq 0 ] && [ "$orders_after_corrupt" = "$orders_before_corrupt" ]; then
       check_a5_renewal_metrics "a5: corrupt renewal.json applies 5-minute conservative cooldown with zero CA retries and genC preserved" \
         "$work/metrics-corrupt.txt" "$h1" "$dir_url" "1" "" "$((now_due + 250))" "$((now_due + 360))"
     else
-      bad "a5: corrupt renewal.json applies 5-minute conservative cooldown with zero CA retries and genC preserved" "unexpected CA order despite corrupt renewal.json"
+      bad "a5: corrupt renewal.json applies 5-minute conservative cooldown with zero CA retries and genC preserved" "before=${orders_before_corrupt:-err}(rc=$orders_corrupt_before_rc) after=${orders_after_corrupt:-err}(rc=$orders_corrupt_after_rc)"
     fi
   fi
   stop_tardi_a5
@@ -5468,36 +5791,42 @@ CONF
     IFS=$'\t' read -r c_host c_path <"$work/tap-cancel-ready"
     c_live_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${c_host}" "http://127.0.0.1:${http01_tardi_port}${c_path}" 2>/dev/null || echo "")"
   fi
-  local shutdown_start="" shutdown_end="" cancel_pid="$a3_tardi_pid"
-  shutdown_start="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
-  kill -TERM "$cancel_pid" 2>/dev/null || true
-  local sw=0 exited=0
-  while [ "$sw" -lt 50 ]; do
-    if ! kill -0 "$cancel_pid" 2>/dev/null; then
-      exited=1; break
-    fi
-    sw=$((sw + 1)); sleep 0.1
-  done
-  shutdown_end="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
-  wait "$cancel_pid" 2>/dev/null || true
+  local cancel_pid="$a3_tardi_pid" shutdown_status="" shutdown_rc=0
+  a5_stop_pid_within_deadline "$cancel_pid" 5 >/dev/null || shutdown_rc=$?
+  shutdown_status="$a5_shutdown_status"
   a3_tardi_pid=""
   printf 'go\n' >"$work/tap-cancel-release"
   a5_write_json "$tap_ctrl" '{"mode":"pass","round":0}'
   local post_cancel_id=""
   post_cancel_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
-  if [ "$c_ready" -eq 1 ] && [ "$c_live_code" = "200" ] && [ "$exited" -eq 1 ] && [ "$post_cancel_id" = "$genC_id" ] && [ ! -e "$group_dir/current.tmp" ]; then
+  if [ "$c_ready" -eq 1 ] && [ "$c_live_code" = "200" ] && [ "$shutdown_rc" -eq 0 ] && [ "$post_cancel_id" = "$genC_id" ] && [ ! -e "$group_dir/current.tmp" ]; then
     ok "a5: SIGTERM during active HTTP-01 challenge shuts down cleanly (elapsed <5s) with genC intact"
   else
-    bad "a5: SIGTERM during active HTTP-01 challenge shuts down cleanly (elapsed <5s) with genC intact" "ready=$c_ready live=$c_live_code exited=$exited current=$post_cancel_id start=$shutdown_start end=$shutdown_end"
+    bad "a5: SIGTERM during active HTTP-01 challenge shuts down cleanly (elapsed <5s) with genC intact" "ready=$c_ready live=$c_live_code shutdown_rc=$shutdown_rc $shutdown_status current=$post_cancel_id"
   fi
 
   # --- 10. Deliberately expired cert + unreachable CA (fail-closed) ------
   rm -f "$renewal_json"
   a5_write_json "$proxy_ctrl" '{"mode":"outage"}'
-  local out_before_exp=""
-  out_before_exp="$(a5_proxy_stat "$proxy_stats" outage_attempts)"
+  local out_before_exp="" out_before_exp_rc=0
+  out_before_exp="$(a5_proxy_stat "$proxy_stats" outage_attempts 2>/dev/null)" || out_before_exp_rc=$?
   a5_set_clock_offset "$clock_file" "$offset_expired"
   start_tardi_a5 "expired-outage"
+  if [ -n "$c_path" ] && [ -n "$c_host" ]; then
+    local c_restart_code="" cw_post=0
+    while [ "$cw_post" -lt 40 ]; do
+      c_restart_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${c_host}" "http://127.0.0.1:${http01_tardi_port}${c_path}" 2>/dev/null || echo "")"
+      [ -n "$c_restart_code" ] && [ "$c_restart_code" != "000" ] && break
+      cw_post=$((cw_post + 1)); sleep 0.1
+    done
+    if [ "$c_restart_code" = "404" ]; then
+      ok "a5: cancelled HTTP-01 challenge token is absent after restart"
+    else
+      bad "a5: cancelled HTTP-01 challenge token is absent after restart" "got HTTP status=${c_restart_code:-none}"
+    fi
+  else
+    bad "a5: cancelled HTTP-01 challenge token is absent after restart" "missing cancelled challenge host/path"
+  fi
   local ew=0 exp_failures=0 exp_class=""
   while [ "$ew" -lt 80 ]; do
     if [ -r "$renewal_json" ]; then
@@ -5509,13 +5838,14 @@ CONF
   done
   check_no_cert_presented "a5: expired cert with unreachable CA fails closed (no expired cert served)" "$main_port" "$h1" "$work/expired-tls.out" "$work/expired-tls.err"
   check_plaintext_rejected "a5: expired cert with unreachable CA still rejects plaintext" "$main_port" "$h1"
-  local out_after_exp=""
-  out_after_exp="$(a5_proxy_stat "$proxy_stats" outage_attempts)"
+  local out_after_exp="" out_after_exp_rc=0 out_after_exp_wait="" out_wait_exp_rc=0
+  out_after_exp="$(a5_proxy_stat "$proxy_stats" outage_attempts 2>/dev/null)" || out_after_exp_rc=$?
   sleep 2
-  if [ "${exp_failures:-0}" -ge 1 ] && [ "$exp_class" = "transport" ] && [ "$out_after_exp" -gt "$out_before_exp" ] && [ "$(a5_proxy_stat "$proxy_stats" outage_attempts)" = "$out_after_exp" ]; then
+  out_after_exp_wait="$(a5_proxy_stat "$proxy_stats" outage_attempts 2>/dev/null)" || out_wait_exp_rc=$?
+  if [ "${exp_failures:-0}" -ge 1 ] && [ "$exp_class" = "transport" ] && [ "$out_before_exp_rc" -eq 0 ] && [ "$out_after_exp_rc" -eq 0 ] && [ "$out_wait_exp_rc" -eq 0 ] && [ "$out_after_exp" -gt "$out_before_exp" ] && [ "$out_after_exp_wait" = "$out_after_exp" ]; then
     ok "a5: expired cert with unreachable CA records transport failure and does not hot-retry"
   else
-    bad "a5: expired cert with unreachable CA records transport failure and does not hot-retry" "failures=${exp_failures:-0} class=$exp_class before=$out_before_exp after=$out_after_exp now=$(a5_proxy_stat "$proxy_stats" outage_attempts)"
+    bad "a5: expired cert with unreachable CA records transport failure and does not hot-retry" "failures=${exp_failures:-0} class=$exp_class before=${out_before_exp:-err}(rc=$out_before_exp_rc) after=${out_after_exp:-err}(rc=$out_after_exp_rc) now=${out_after_exp_wait:-err}(rc=$out_wait_exp_rc)"
   fi
   stop_tardi_a5
 
@@ -5574,9 +5904,8 @@ run_mode_subprocess() {
   # crashes before writing results can never cause stale passes to be ingested.
   if [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
     if ! rm -f -- "$sub_json" 2>/dev/null || [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
-      if [ "$submode" = "a4" ]; then
-        h3_evidence_status="failed"
-        h3_evidence_detail="a4 submode results could not be cleared before launch"
+      if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+        set_mode_h3_evidence "$submode" "failed" "$submode submode results could not be cleared before launch"
       fi
       bad "$submode: mode aggregation" "failed to remove stale submode results JSON before launch"
       return 1
@@ -5584,9 +5913,8 @@ run_mode_subprocess() {
   fi
   if [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
     if ! rm -f -- "$sub_junit" 2>/dev/null || [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
-      if [ "$submode" = "a4" ]; then
-        h3_evidence_status="failed"
-        h3_evidence_detail="a4 submode results could not be cleared before launch"
+      if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+        set_mode_h3_evidence "$submode" "failed" "$submode submode results could not be cleared before launch"
       fi
       bad "$submode: mode aggregation" "failed to remove stale submode results JUnit before launch"
       return 1
@@ -5596,9 +5924,8 @@ run_mode_subprocess() {
   (run_mode_isolated "$submode" "$started_at") || sub_rc=$?
 
   if [ -L "$sub_json" ] || [ ! -f "$sub_json" ] || [ ! -r "$sub_json" ]; then
-    if [ "$submode" = "a4" ]; then
-      h3_evidence_status="failed"
-      h3_evidence_detail="a4 submode results missing or invalid"
+    if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+      set_mode_h3_evidence "$submode" "failed" "$submode submode results missing or invalid"
     fi
     bad "$submode: mode execution" "subprocess exited without fresh regular results JSON (rc=$sub_rc)"
     return 1
@@ -5636,7 +5963,7 @@ if data.get("started_at") != want_started:
     print("ERR:started_at_mismatch", file=sys.stderr)
     sys.exit(1)
 h3_present = "h3_evidence" in data
-if want_mode == "a4" and not h3_present:
+if want_mode in ("a4", "a5") and not h3_present:
     print("ERR:missing_h3_evidence", file=sys.stderr)
     sys.exit(1)
 if h3_present:
@@ -5652,7 +5979,7 @@ if h3_present:
     if not isinstance(h3_detail, str):
         print("ERR:invalid_h3_detail", file=sys.stderr)
         sys.exit(1)
-    if want_mode == "a4":
+    if want_mode in ("a4", "a5"):
         with open(h3_out_path, "w") as hf:
             json.dump({"status": h3_status, "detail": h3_detail}, hf)
 cases = data.get("cases")
@@ -5700,14 +6027,13 @@ PY
 )" || parse_rc=$?
   if [ "$parse_rc" -ne 0 ] || [ -z "$row_lines" ]; then
     rm -f -- "$h3_meta_tmp"
-    if [ "$submode" = "a4" ]; then
-      h3_evidence_status="failed"
-      h3_evidence_detail="a4 submode results failed validation"
+    if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+      set_mode_h3_evidence "$submode" "failed" "$submode submode results failed validation"
     fi
     bad "$submode: mode aggregation" "submode results JSON failed freshness/consistency validation"
     return 1
   fi
-  if [ "$submode" = "a4" ]; then
+  if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
     local parsed_h3_status="" parsed_h3_detail="" h3_read_rc=0
     parsed_h3_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$h3_meta_tmp" 2>/dev/null)" || h3_read_rc=$?
     if [ "$h3_read_rc" -eq 0 ]; then
@@ -5715,11 +6041,11 @@ PY
     fi
     rm -f -- "$h3_meta_tmp"
     if [ "$h3_read_rc" -ne 0 ] || [ -z "$parsed_h3_status" ]; then
-      h3_evidence_status="failed"
-      h3_evidence_detail="a4 h3_evidence could not be extracted"
-      bad "$submode: mode aggregation" "failed to read validated h3_evidence from a4 results JSON"
+      set_mode_h3_evidence "$submode" "failed" "$submode h3_evidence could not be extracted"
+      bad "$submode: mode aggregation" "failed to read validated h3_evidence from $submode results JSON"
       return 1
     fi
+    set_mode_h3_evidence "$submode" "$parsed_h3_status" "$parsed_h3_detail"
     h3_evidence_status="$parsed_h3_status"
     h3_evidence_detail="$parsed_h3_detail"
   else

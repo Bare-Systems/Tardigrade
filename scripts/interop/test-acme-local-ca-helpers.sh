@@ -2043,5 +2043,305 @@ PY
 )"
 assert_eq "a6 proxy expiry rewrite once and 0600 token capture" "$a6_px_check" "ok"
 
+# --- #837 regressions: A5 prior-gen key redaction, build metadata, validator ---
+a5_red_dir="$tmp/a5-redaction"
+mkdir -p "$a5_red_dir"
+openssl ecparam -name prime256v1 -genkey -noout -out "$a5_red_dir/genA.key" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$a5_red_dir/account.key" 2>/dev/null
+genA_sample="$(private_key_secret_sample "$a5_red_dir/genA.key")"
+printf 'normal log line\n' >"$a5_red_dir/clean.log"
+printf 'leaked prior gen key=%s\n' "$genA_sample" >"$a5_red_dir/leaked-genA.log"
+
+# Missing prior-generation sample must fail (never silently dropped).
+reset_counts
+check_logs_for_secrets "a5 missing genA sample fails" \
+  "genA leaf key=$(private_key_secret_sample "$a5_red_dir/pruned-genA.key" || true)" \
+  -- "$a5_red_dir/clean.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a5 missing genA sample rc" "$rc" "1"
+
+# Deliberately leaked prior-generation key must fail.
+reset_counts
+check_logs_for_secrets "a5 leaked genA key fails" \
+  "genA leaf key=$genA_sample" \
+  -- "$a5_red_dir/leaked-genA.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a5 leaked genA key rc" "$rc" "1"
+
+# Missing/empty tap tokens must fail mandatory extraction and secret scan.
+: >"$a5_red_dir/empty-tap.log"
+extract_tap_tokens_and_auths "a5" "$a5_red_dir/empty-tap.log" "$a5_red_dir/account.key" "one.a5.test" >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "a5 empty tap extraction fails" "$rc" "2"
+reset_counts
+check_logs_for_secrets "a5 missing tap tokens sample fails" \
+  "a5 tap tokens/key_auth=" \
+  -- "$a5_red_dir/clean.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a5 missing tap tokens scan rc" "$rc" "1"
+
+# record_tardi_metadata parses profile/experimental/hook into write_results.
+reset_cleanup_globals
+record_tardi_metadata "0.6.0 (tls-profile=general, tls-backend=native, commit=abc123, acme-experimental=true, acme-renewal-test-hook=true)"
+assert_eq "metadata profile" "$tardi_profile" "general"
+assert_eq "metadata acme_experimental" "$tardi_acme_experimental" "true"
+assert_eq "metadata renewal_test_hook" "$tardi_renewal_test_hook" "true"
+reset_cleanup_globals
+record_tardi_metadata "0.6.0 (tls-profile=general, tls-backend=native, commit=abc123, acme-experimental=true)"
+assert_eq "metadata renewal_test_hook default false" "$tardi_renewal_test_hook" "false"
+
+# validate-acme-results.py enforces exact SHA, metadata, counts, JUnit, and required H3.
+val_dir="$tmp/validate-results"
+mkdir -p "$val_dir"
+python3 - "$val_dir" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+sha = "0" * 40
+img = "ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef"
+started = "2026-12-31T00:00:00Z"
+def write_mode(m, h3_status, hook=True):
+    data = {
+        "schema_version": 1,
+        "mode": m,
+        "outcome": "pass",
+        "source_sha": sha,
+        "pebble_image": img,
+        "profile": "general",
+        "acme_experimental": True,
+        "renewal_test_hook": hook,
+        "zig_version": "0.16.0",
+        "os": "Linux x86_64",
+        "started_at": started,
+        "h3_evidence": {"status": h3_status, "detail": "ok"},
+        "pass": 1,
+        "fail": 0,
+        "cases": [{"name": f"{m} case", "status": "pass", "detail": ""}],
+    }
+    if m == "all":
+        data["pass"] = 4
+        data["cases"] = [{"name": f"{s} case", "status": "pass", "detail": ""} for s in ("a3", "a4", "a5", "a6")]
+        data["h3_evidence_by_mode"] = {
+            s: {"status": "verified", "detail": "ok"} for s in ("a4", "a5", "a6")
+        }
+    with open(os.path.join(d, f"{m}-results.json"), "w") as fh:
+        json.dump(data, fh)
+    tests = data["pass"]
+    with open(os.path.join(d, f"{m}-results.junit.xml"), "w") as fh:
+        fh.write(f'<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="acme-local-ca.{m}" tests="{tests}" failures="0">\n')
+        for c in data["cases"]:
+            fh.write(f'  <testcase name="{c["name"]}"/>\n')
+        fh.write("</testsuite>\n")
+write_mode("a3", "not_applicable", hook=False)
+write_mode("a4", "verified", hook=False)
+write_mode("a5", "verified", hook=True)
+write_mode("a6", "verified", hook=True)
+write_mode("all", "verified", hook=True)
+PY
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator accepts complete verified fixture" "$rc" "0"
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "1111111111111111111111111111111111111111" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator rejects wrong source_sha" "$rc" "1"
+python3 - "$val_dir/all-results.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["h3_evidence_by_mode"]["a5"]["status"] = "unavailable_no_h3_curl"
+json.dump(d, open(p, "w"))
+PY
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator rejects unavailable H3 when required" "$rc" "1"
+python3 - "$val_dir/all-results.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["h3_evidence_by_mode"]["a5"]["status"] = "verified"
+d["acme_experimental"] = False
+json.dump(d, open(p, "w"))
+PY
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator rejects non-experimental metadata" "$rc" "1"
+python3 - "$val_dir/all-results.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["acme_experimental"] = True
+json.dump(d, open(p, "w"))
+PY
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator accepts restored clean fixture" "$rc" "0"
+
+# Isolated fixture mutations: equal-count case rename, detail mismatch, missing
+# timestamps across all files, invalid timestamp, missing zig_version/os, and
+# JUnit name/status mismatches must all exit 1 for the expected reason.
+run_validator_mutation() {
+  local label="$1" expected_err="$2" py_mutate="$3"
+  local mdir="$tmp/val-mut"
+  local err_out=""
+  rm -rf "$mdir"
+  cp -R "$val_dir" "$mdir"
+  python3 - "$mdir" "$py_mutate" <<'PY'
+import json, os, sys
+d, expr = sys.argv[1], sys.argv[2]
+exec(expr, {"d": d, "json": json, "os": os})
+PY
+  err_out="$(python3 "$here/validate-acme-results.py" "$mdir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 2>&1)" && rc=0 || rc=$?
+  assert_eq "$label rc" "$rc" "1"
+  tests_run=$((tests_run + 1))
+  if ! printf '%s' "$err_out" | grep -Fq -- "$expected_err"; then
+    echo "FAIL: $label unexpected stderr: $err_out (want '$expected_err')" >&2
+    tests_failed=$((tests_failed + 1))
+  fi
+}
+
+run_validator_mutation "validator rejects renamed case in all with equal counts" "cases mismatch concatenated a3-a6 cases" '
+p = os.path.join(d, "all-results.json")
+obj = json.load(open(p))
+obj["cases"][0]["name"] = "unrelated case"
+json.dump(obj, open(p, "w"))
+jp = os.path.join(d, "all-results.junit.xml")
+txt = open(jp).read().replace("a3 case", "unrelated case", 1)
+open(jp, "w").write(txt)
+'
+run_validator_mutation "validator rejects mismatched case detail in all" "cases mismatch concatenated a3-a6 cases" '
+p = os.path.join(d, "all-results.json")
+obj = json.load(open(p))
+obj["cases"][1]["detail"] = "different detail"
+json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects omitted started_at across all files" "missing or invalid UTC started_at" '
+for m in ("a3", "a4", "a5", "a6", "all"):
+    p = os.path.join(d, f"{m}-results.json")
+    obj = json.load(open(p))
+    del obj["started_at"]
+    json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects invalid started_at format" "missing or invalid UTC started_at" '
+for m in ("a3", "a4", "a5", "a6", "all"):
+    p = os.path.join(d, f"{m}-results.json")
+    obj = json.load(open(p))
+    obj["started_at"] = "2026-1-1T00:00:00Z"
+    json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects missing zig_version" "missing or unknown zig_version" '
+p = os.path.join(d, "a3-results.json")
+obj = json.load(open(p))
+del obj["zig_version"]
+json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects unknown os" "missing or unknown os" '
+p = os.path.join(d, "a4-results.json")
+obj = json.load(open(p))
+obj["os"] = "unknown"
+json.dump(obj, open(p, "w"))
+'
+run_validator_mutation "validator rejects JUnit testcase name mismatch" "JSON case name" '
+jp = os.path.join(d, "a3-results.junit.xml")
+txt = open(jp).read().replace("a3 case", "wrong junit name", 1)
+open(jp, "w").write(txt)
+'
+
+# install-h3-curl-ci.sh must verify SHA-256 before executing any binary and
+# must reject symlinks. A wrong-hash executable that writes a sentinel MUST NOT run.
+h3_inst_dir="$tmp/h3-install"
+mkdir -p "$h3_inst_dir"
+sentinel_exec="$h3_inst_dir/exec-sentinel"
+cat >"$h3_inst_dir/evil-curl" <<EOF
+#!/usr/bin/env bash
+touch "$sentinel_exec"
+echo "curl 8.24.0 HTTP3 OpenSSL"
+EOF
+chmod 0755 "$h3_inst_dir/evil-curl"
+ln -s "$h3_inst_dir/evil-curl" "$h3_inst_dir/link-curl"
+(
+  # shellcheck source=scripts/interop/install-h3-curl-ci.sh
+  H3_CURL_INSTALL_SOURCE_ONLY=1 source "$here/install-h3-curl-ci.sh"
+  verify_binary "$h3_inst_dir/evil-curl"
+) >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "h3 curl verify rejects wrong-hash binary" "$rc" "1"
+assert_eq "h3 curl wrong-hash binary was never executed" "$([ -e "$sentinel_exec" ] && echo ran || echo safe)" "safe"
+(
+  # shellcheck source=scripts/interop/install-h3-curl-ci.sh
+  H3_CURL_INSTALL_SOURCE_ONLY=1 source "$here/install-h3-curl-ci.sh"
+  verify_binary "$h3_inst_dir/link-curl"
+) >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "h3 curl verify rejects symlink" "$rc" "1"
+assert_eq "h3 curl symlink binary was never executed" "$([ -e "$sentinel_exec" ] && echo ran || echo safe)" "safe"
+
+# Fresh install must exit 0 under set -u, export an executable CURL path,
+# remove the temporary staging/archive directory, and leave no staging file behind.
+h3_fresh_root="$tmp/h3-fresh"
+h3_fresh_bin="$h3_fresh_root/mock-bin"
+h3_fresh_install="$h3_fresh_root/install"
+h3_fresh_tmpdir="$h3_fresh_root/tmpdir"
+h3_fresh_env="$h3_fresh_root/github_env"
+mkdir -p "$h3_fresh_bin" "$h3_fresh_tmpdir"
+: >"$h3_fresh_env"
+pinned_shas="$(
+  # shellcheck source=scripts/interop/install-h3-curl-ci.sh
+  H3_CURL_INSTALL_SOURCE_ONLY=1 source "$here/install-h3-curl-ci.sh"
+  printf '%s %s\n' "$CURL_ARCHIVE_SHA256" "$CURL_BINARY_SHA256"
+)"
+pinned_archive_sha="${pinned_shas%% *}"
+pinned_binary_sha="${pinned_shas#* }"
+cat >"$h3_fresh_bin/uname" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -s) echo "Linux" ;;
+  -m) echo "x86_64" ;;
+  *) echo "unexpected uname arg: ${1:-}" >&2; exit 1 ;;
+esac
+EOF
+cat >"$h3_fresh_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+out_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    out_file="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$out_file" ] || exit 1
+printf 'mock-archive\n' >"$out_file"
+EOF
+cat >"$h3_fresh_bin/tar" <<'EOF'
+#!/usr/bin/env bash
+out_dir=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-C" ]; then
+    out_dir="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$out_dir" ] || exit 1
+cat >"$out_dir/curl" <<'MOCK'
+#!/usr/bin/env bash
+echo "curl 8.24.0 HTTP3 OpenSSL"
+MOCK
+chmod 0755 "$out_dir/curl"
+EOF
+cat >"$h3_fresh_bin/sha256sum" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+  *.tar.xz) echo "$pinned_archive_sha  \$1" ;;
+  *) echo "$pinned_binary_sha  \$1" ;;
+esac
+EOF
+chmod 0755 "$h3_fresh_bin/uname" "$h3_fresh_bin/curl" "$h3_fresh_bin/tar" "$h3_fresh_bin/sha256sum"
+h3_fresh_out=""
+h3_fresh_err="$h3_fresh_root/stderr"
+h3_fresh_out="$(
+  PATH="$h3_fresh_bin:$PATH" \
+  TMPDIR="$h3_fresh_tmpdir" \
+  H3_CURL_INSTALL_DIR="$h3_fresh_install" \
+  GITHUB_ENV="$h3_fresh_env" \
+  bash "$here/install-h3-curl-ci.sh" 2>"$h3_fresh_err"
+)" && rc=0 || rc=$?
+assert_eq "h3 curl fresh install exits 0" "$rc" "0"
+assert_eq "h3 curl fresh install stdout path" "$h3_fresh_out" "$h3_fresh_install/curl"
+assert_eq "h3 curl fresh install exports CURL" "$(cat "$h3_fresh_env")" "CURL=$h3_fresh_install/curl"
+assert_eq "h3 curl fresh install binary exists and is executable" "$([ ! -L "$h3_fresh_install/curl" ] && [ -f "$h3_fresh_install/curl" ] && [ -x "$h3_fresh_install/curl" ] && echo ok || echo bad)" "ok"
+assert_eq "h3 curl fresh install removes temp dir" "$(ls -A "$h3_fresh_tmpdir")" ""
+assert_eq "h3 curl fresh install leaves no staging files" "$(ls -A "$h3_fresh_install")" "curl"
+
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

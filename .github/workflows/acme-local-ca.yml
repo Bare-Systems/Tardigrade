@@ -1,0 +1,98 @@
+name: ACME local-CA release gate
+
+# #837's long independent acceptance gate. The regular CI ACME job keeps its
+# short hermetic unit/live-process smoke; this workflow instead uses the
+# pinned Pebble image and real Docker network path. It is intentionally
+# dispatchable and weekly, not a per-PR latency cost.
+on:
+  workflow_dispatch:
+    inputs:
+      require_h3:
+        description: Fail if HTTP/3-capable curl or H3 probes fail (keep true for release evidence; false is non-release diagnostic only)
+        required: false
+        default: true
+        type: boolean
+  schedule:
+    - cron: "37 5 * * 2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acme-local-ca-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  all-modes:
+    name: Independent Pebble A3–A6 matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Zig
+        uses: $/.github/actions/setup-zig
+        with:
+          mirrors: ${{ vars.ZIG_DOWNLOAD_MIRRORS }}
+
+      - name: Install pinned HTTP/3-capable curl
+        run: ./scripts/interop/install-h3-curl-ci.sh
+
+      - name: Check harness helpers
+        run: |
+          shellcheck scripts/interop/run-acme-local-ca.sh scripts/interop/test-acme-local-ca-helpers.sh scripts/interop/install-h3-curl-ci.sh
+          python3 -m py_compile scripts/interop/validate-acme-results.py
+          bash scripts/interop/test-acme-local-ca-helpers.sh
+
+      - name: Build experimental gateway with renewal test clock
+        run: ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook --summary all --error-style verbose
+
+      - name: Run independent local-CA matrix
+        env:
+          ACME_INTEROP_RESULTS_DIR: ${{ github.workspace }}/artifacts/acme-local-ca
+          ACME_REQUIRE_H3: ${{ github.event_name == 'schedule' && '1' || (inputs.require_h3 && '1' || '0') }}
+          TARDI_BIN: ${{ github.workspace }}/zig-out/bin/tardi
+        run: |
+          ulimit -c 0
+          scripts/interop/run-acme-local-ca.sh all
+
+      - name: Validate release-gate artifact contract
+        env:
+          ACME_REQUIRE_H3: ${{ github.event_name == 'schedule' && '1' || (inputs.require_h3 && '1' || '0') }}
+        run: |
+          args=(
+            artifacts/acme-local-ca
+            --expected-sha "${{ github.sha }}"
+          )
+          if [ "$ACME_REQUIRE_H3" = "1" ]; then
+            args+=(--require-h3)
+          else
+            echo "WARNING: non-release diagnostic run (require_h3=false); do not cite as #837 release evidence"
+          fi
+          python3 scripts/interop/validate-acme-results.py "${args[@]}"
+
+      # The harness deletes process logs, TLS captures, state, and key material
+      # itself. Restrict uploads strictly to the expected redacted JSON/JUnit
+      # evidence files and fail if the expected outputs are missing.
+      - name: Upload redacted ACME evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acme-local-ca-${{ github.run_id }}
+          path: |
+            artifacts/acme-local-ca/a3-results.json
+            artifacts/acme-local-ca/a3-results.junit.xml
+            artifacts/acme-local-ca/a4-results.json
+            artifacts/acme-local-ca/a4-results.junit.xml
+            artifacts/acme-local-ca/a5-results.json
+            artifacts/acme-local-ca/a5-results.junit.xml
+            artifacts/acme-local-ca/a6-results.json
+            artifacts/acme-local-ca/a6-results.junit.xml
+            artifacts/acme-local-ca/all-results.json
+            artifacts/acme-local-ca/all-results.junit.xml
+          if-no-files-found: error
+          retention-days: 90

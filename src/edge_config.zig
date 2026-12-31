@@ -4001,10 +4001,10 @@ fn validateNativeTlsBuildConfig(cfg: *const EdgeConfig) !void {
     // this gate passes -- `rejectAcmeRuntime`'s blanket "not implemented
     // yet" refusal, which previously stopped every build here regardless of
     // this gate, is gone (the whole reason A4 existed was to lift it). The
-    // experimental gate and the release-support claim in
-    // `docs/SUPPORT_MATRIX.md` stay closed until A7 (#837).
+    // experimental gate and the default-off release-support claim in
+    // `docs/SUPPORT_MATRIX.md` remain in force after A7 (#837).
     if (cfg.tls_acme_enabled and (!build_options.acme_experimental or is_appliance_tls_profile)) {
-        logConfigDiagnostic("config validation failed: native-TLS builds do not support TARDIGRADE_TLS_ACME_ENABLED (ACME issuance/renewal is not implemented by native Tardigrade and #649 retired the only production build that ever supported it, #634)", .{});
+        logConfigDiagnostic("config validation failed: TARDIGRADE_TLS_ACME_ENABLED requires a general-profile build compiled with -Dacme-experimental; default release artifacts and the appliance profile keep automatic HTTPS disabled", .{});
         return error.UnsupportedNativeTlsConfiguration;
     }
 

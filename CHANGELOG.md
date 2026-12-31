@@ -8,7 +8,7 @@ All notable user-facing changes to Tardigrade are documented here.
 
 - **Experimental multi-SNI ACME TLS-ALPN-01 (`acme-tls/1`) integration (#940 / #836).**
   Behind `-Dacme-experimental` (general TLS profile only; still off by default
-  in release builds until #837), `TARDIGRADE_TLS_ACME_CHALLENGES` now accepts
+  in release builds), `TARDIGRADE_TLS_ACME_CHALLENGES` now accepts
   `http-01`, `tls-alpn-01`, or both comma-separated in preference order without
   duplicates, enforcing strict no-fallback outside the configured policy.
   `src/acme/groups.zig` adds `ChallengeType`/`ChallengePolicy` and
@@ -22,6 +22,12 @@ All notable user-facing changes to Tardigrade are documented here.
 
 ### Changed
 
+- **ACME local-CA release gate (#837).** A retained, dispatchable/weekly
+  independent Pebble A3–A6 matrix now runs the real experimental `tardi`
+  binary and uploads only redacted JSON/JUnit evidence. The configuration,
+  dependency policy, support matrix, and release checklist now accurately
+  describe native automatic HTTPS as experimental and default-off; this does
+  not promote it to a shipped/stable feature.
 - GitHub Actions now cache the complete Zig 0.16.0 distribution separately
   from build artifacts, verify pinned official checksums on every install,
   and support configurable HTTPS fallback mirrors, including Cloudflare R2.

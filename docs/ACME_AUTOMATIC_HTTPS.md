@@ -1128,6 +1128,7 @@ bash scripts/interop/test-acme-local-ca-helpers.sh
 # Independent local-CA (Pebble) shipping-gateway suite
 # (requires Docker and non-root user; ACME_REQUIRE_H3=1 requires HTTP/3-capable curl)
 # A3/A4 use the standard binary (no test hooks); A5/A6 use -Dacme-renewal-test-hook.
+mkdir -p .zig-cache
 ./scripts/zig-build --summary all && cp zig-out/bin/tardi .zig-cache/tardi-standard
 ./scripts/zig-build -Dacme-renewal-test-hook --summary all && cp zig-out/bin/tardi .zig-cache/tardi-a5
 TARDI_BIN=.zig-cache/tardi-standard TARDI_A5_BIN=.zig-cache/tardi-a5 ACME_REQUIRE_H3=1 scripts/interop/run-acme-local-ca.sh all

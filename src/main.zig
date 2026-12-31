@@ -1612,6 +1612,7 @@ test {
     _ = @import("config_reference.zig");
     _ = @import("acme_account_cmd.zig");
     _ = @import("acme_activation.zig");
+    _ = @import("acme_renewal.zig");
 }
 
 test "rotateLogFiles shifts generations" {

@@ -93,6 +93,18 @@ pub fn classify(err: anyerror) FailureClass {
     if (err == error.OutOfMemory) return .resource;
     if (inSet(state_mod.Error, err)) return .persistence;
     if (inSet(ProtocolError, err) or inSet(url_mod.Error, err)) return .protocol;
+    switch (err) {
+        // Challenge-policy rejections occur after a valid CA authorization
+        // response; classify them as protocol failures instead of transport.
+        error.NoHttp01Challenge,
+        error.NoTlsAlpn01Challenge,
+        error.NoSupportedChallenge,
+        => return .protocol,
+        // A missing local TLS-ALPN registry is a local runtime/wiring failure,
+        // not a broken CA connection or on-disk state corruption.
+        error.TlsAlpnRegistryUnavailable => return .resource,
+        else => {},
+    }
     return .transport;
 }
 

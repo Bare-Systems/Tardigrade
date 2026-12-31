@@ -422,7 +422,7 @@ validation request reaches the real shipping `acme_http01_listener.Listener`
 over the Docker bridge (`--add-host NAME:host-gateway`); there is no shared
 code between the CA and the system under test.
 
-Modes: `a3 | a4 | a5 | a6 | all`. `a3` (#833), `a4` (#834), and `a5` (#835) are implemented today:
+Modes: `a3 | a4 | a5 | a6 | all`. All four modes are implemented:
 
 ```sh
 ./scripts/zig-build -Dacme-experimental
@@ -431,6 +431,7 @@ scripts/interop/run-acme-local-ca.sh a4
 
 ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook
 scripts/interop/run-acme-local-ca.sh a5
+scripts/interop/run-acme-local-ca.sh a6
 ```
 
 `a3` stands up Pebble, issues a real multi-SAN certificate for two test
@@ -484,7 +485,7 @@ covered by `src/tls/sni_provider.zig` and `src/http/native_tls_connection.zig`.
 `all` runs each mode inside an isolated subprocess with its own cleanup trap,
 removes stale submode result files before launch, validates freshness and
 consistency (`source_sha`, `mode`, `started_at`, non-empty `cases`, totals, and
-`outcome`), preserves per-mode H3 metadata in `h3_evidence_by_mode` (`a4`/`a5`)
+`outcome`), preserves per-mode H3 metadata in `h3_evidence_by_mode` (`a4`/`a5`/`a6`)
 with a worst-first top-level `h3_evidence` rollup, and aggregates the per-mode
 JSON results so resources or stale passes never leak across modes.
 
@@ -509,16 +510,33 @@ HTTP-01 challenge, expired certificate + unreachable CA fail-closed behavior
 without hot retries, and secret-redaction scans across all gateway outputs and
 metrics snapshots.
 
-`a6` is an explicit "not yet available" gate -- running it reports `FAIL` and
-a nonzero exit, never a silent skip or a false pass. It is deferred follow-up
-work (TLS-ALPN-01 once #940 lands), along with CI wiring.
+`a6` (#836 / #940) drives `tardi run` (`-Dacme-experimental -Dacme-renewal-test-hook`,
+general profile) with `TARDIGRADE_TLS_ACME_CHALLENGES` against Pebble behind a
+local CA fault/challenge-filter proxy and a raw TCP bridge (zero TLS mutation)
+forwarding `tlsPort` straight to the shipping native TLS 1.3 listener. It
+verifies invalid challenge-policy and manual-SNI-overlap rejections via
+`tardi check`, accepts `tls-alpn-01`-only without binding port 80 and both
+dual-mode preference orders, holds Pebble's active `tls-alpn-01` validation to
+verify RFC 8737 critical 32-byte `acmeIdentifier` + single DNS SAN while
+rejecting wrong/absent SNI, hiding the temporary cert on mixed/ordinary/absent
+ALPN, and running bounded simultaneous probes with FD/thread/time observations.
+It then verifies `gen1` and `gen2` rotation for both `alpha.a6.test` and
+`beta.a6.test` (keeping `gen1` live on ordinary HTTPS during renewal), H1/H2
+(and H3 when HTTP/3-capable `curl` is installed, tracked in `h3_evidence`),
+failure recovery (`corrupt_cert`, `chmod 500 generations/`, validation drop,
+`SIGHUP`, `SIGTERM` mid-active-challenge with no orphaned cert on offline
+outage restart), single-process dual-mode coexistence in both preference orders
+with active HTTP-01 hold/redirect checks, the separate `gamma.a6.test`
+HTTP-01-only regression, and strict secret-redaction scans across all gateway
+logs and metrics (all account/leaf keys, HTTP-01 tokens/key authorizations, and
+extracted `acmeIdentifier` hex digests).
 
 ```sh
 KEEP_LOGS=1 ACME_INTEROP_RESULTS_DIR=/tmp/acme-evidence scripts/interop/run-acme-local-ca.sh a3
 ```
 
 `KEEP_LOGS=1` retains only explicitly allowlisted safe generated metadata
-(`build.log`, `a3.conf`, `a4.conf`, `a5.conf`); raw HTTP/TLS/CA outputs, credential-bearing
+(`build.log`, `a3.conf`, `a4.conf`, `a5.conf`, `a6.conf`); raw HTTP/TLS/CA outputs, credential-bearing
 state, tap captures, private keys, and process logs are always deleted on exit.
 JSON and JUnit evidence (source SHA, Pebble image digest, Zig version, OS,
 per-case pass/fail) is always written to `ACME_INTEROP_RESULTS_DIR` (default

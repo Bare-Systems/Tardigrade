@@ -11,6 +11,8 @@ const client_mod = @import("client.zig");
 const state_mod = @import("state.zig");
 const transport_mod = @import("transport.zig");
 const orders_mod = @import("orders.zig");
+const groups_mod = @import("groups.zig");
+const tls_alpn_challenges = @import("tls_alpn_challenges.zig");
 const fake = @import("fake_ca.zig");
 const challenge_store_mod = @import("../http/acme_challenge_store.zig");
 const zig_compat = @import("zig_compat");
@@ -1077,4 +1079,333 @@ test "ACME orders (#833): no silent automatic retry on protocol errors requiring
         try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/order/1/finalize"));
         try env.expectStoreEmpty();
     }
+}
+
+test "ACME orders (#940): tls-alpn-01 publishes only to the ALPN registry, verifies host isolation, and cleans up" {
+    var env = try Env.init();
+    defer env.deinit();
+    var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+    defer registry.deinit();
+
+    const session = try env.openSession();
+    defer session.close();
+
+    env.ca.script.authz.no_http01 = true;
+    env.ca.script.authz.include_tls_alpn01 = true;
+    const Validator = struct {
+        registry: *tls_alpn_challenges.Registry,
+        time: *TestTime,
+        seen: usize = 0,
+        ok: bool = true,
+
+        fn validate(ctx: ?*anyopaque, host: []const u8, _: []const u8, key_auth: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.seen += 1;
+            const alpn = [_][]const u8{tls_alpn_challenges.protocol};
+            // Wrong SNI must never obtain this host's challenge material.
+            const wrong = self.registry.lookup(testing.allocator, self.time.unix, "other.example.com", &alpn) catch {
+                self.ok = false;
+                return false;
+            };
+            if (wrong) |w| {
+                var lease = w;
+                lease.deinit();
+                self.ok = false;
+                return false;
+            }
+            // Mixed ALPN must never obtain challenge material.
+            const mixed = [_][]const u8{ "h2", tls_alpn_challenges.protocol };
+            const mixed_res = self.registry.lookup(testing.allocator, self.time.unix, host, &mixed) catch {
+                self.ok = false;
+                return false;
+            };
+            if (mixed_res) |m| {
+                var lease = m;
+                lease.deinit();
+                self.ok = false;
+                return false;
+            }
+            var lease = (self.registry.lookup(testing.allocator, self.time.unix, host, &alpn) catch {
+                self.ok = false;
+                return false;
+            }) orelse {
+                self.ok = false;
+                return false;
+            };
+            defer lease.deinit();
+            if (!std.mem.eql(u8, lease.host, host) or !std.mem.eql(u8, lease.material, key_auth)) {
+                self.ok = false;
+                return false;
+            }
+            return true;
+        }
+    };
+    var validator = Validator{ .registry = &registry, .time = &env.time };
+    env.ca.live_validate = .{ .ctx = &validator, .validateFn = Validator.validate };
+
+    var opts = env.options();
+    opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+    opts.tls_alpn_registry = &registry;
+
+    const names = [_][]const u8{ "a.example.com", "b.example.com" };
+    var issued = try orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts);
+    defer issued.deinit(testing.allocator);
+
+    try testing.expect(validator.ok);
+    try testing.expectEqual(@as(usize, 2), validator.seen);
+    try testing.expectEqual(@as(usize, 0), env.ca.countRequests(.POST, "/authz/1/http-01"));
+    try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/authz/1/tls-alpn-01"));
+    try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/authz/2/tls-alpn-01"));
+    try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    try testing.expectEqual(@as(u32, 0), registry.liveIdentities());
+    try env.expectStoreEmpty();
+}
+
+test "ACME orders (#940): challenge policy enforces strict no-fallback and preference order" {
+    // http-01-only refuses when CA only offers tls-alpn-01.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.authz.no_http01 = true;
+        env.ca.script.authz.include_tls_alpn01 = true;
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("http-01");
+        opts.tls_alpn_registry = &registry;
+        const names = [_][]const u8{"a.example.com"};
+        try testing.expectError(error.NoHttp01Challenge, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+        try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    }
+
+    // tls-alpn-01-only refuses when CA only offers http-01.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+        opts.tls_alpn_registry = &registry;
+        const names = [_][]const u8{"a.example.com"};
+        try testing.expectError(error.NoTlsAlpn01Challenge, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+        try env.expectStoreEmpty();
+    }
+
+    // Missing registry fails immediately before opening an order.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+        opts.tls_alpn_registry = null;
+        const names = [_][]const u8{"a.example.com"};
+        try testing.expectError(error.TlsAlpnRegistryUnavailable, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+        try testing.expectEqual(@as(usize, 0), env.ca.countRequests(.POST, "/new-order"));
+    }
+
+    // Dual policy prefers configured order and uses the other enabled type when preferred is absent.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.authz.include_tls_alpn01 = true;
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01,http-01");
+        opts.tls_alpn_registry = &registry;
+        const names = [_][]const u8{"a.example.com"};
+        var issued = try orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts);
+        defer issued.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/authz/1/tls-alpn-01"));
+        try testing.expectEqual(@as(usize, 0), env.ca.countRequests(.POST, "/authz/1/http-01"));
+    }
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01,http-01");
+        opts.tls_alpn_registry = &registry;
+        const names = [_][]const u8{"a.example.com"};
+        var issued = try orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts);
+        defer issued.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), env.ca.countRequests(.POST, "/authz/1/tls-alpn-01"));
+        try testing.expectEqual(@as(usize, 1), env.ca.countRequests(.POST, "/authz/1/http-01"));
+    }
+}
+
+test "ACME orders (#940): hostile tls-alpn-01 responses fail closed and leave no registry residue" {
+    const names = [_][]const u8{"a.example.com"};
+    // Duplicate tls-alpn-01 entry.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.authz.no_http01 = true;
+        env.ca.script.authz.include_tls_alpn01 = true;
+        env.ca.script.authz.duplicate_tls_alpn01 = true;
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+        opts.tls_alpn_registry = &registry;
+        try testing.expectError(error.BadAuthorizationResponse, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+        try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    }
+    // Cross-host challenge URL.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.authz.no_http01 = true;
+        env.ca.script.authz.include_tls_alpn01 = true;
+        env.ca.script.authz.cross_host_tls_alpn01 = true;
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+        opts.tls_alpn_registry = &registry;
+        try testing.expectError(error.CrossHostUrl, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+        try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    }
+    // Missing token on tls-alpn-01.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.authz.no_http01 = true;
+        env.ca.script.authz.include_tls_alpn01 = true;
+        env.ca.script.authz.tls_alpn01_missing_token = true;
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+        opts.tls_alpn_registry = &registry;
+        try testing.expectError(error.BadAuthorizationResponse, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+        try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    }
+    // Mismatched challenge ack type (CA echoes http-01 for a tls-alpn-01 trigger).
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.authz.no_http01 = true;
+        env.ca.script.authz.include_tls_alpn01 = true;
+        env.ca.script.challenge.ack_type_override = "http-01";
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+        opts.tls_alpn_registry = &registry;
+        try testing.expectError(error.BadAuthorizationResponse, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+        try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    }
+    // Invalid authorization cleans up registry entry.
+    {
+        var env = try Env.init();
+        defer env.deinit();
+        var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const session = try env.openSession();
+        defer session.close();
+        env.ca.script.authz.no_http01 = true;
+        env.ca.script.authz.include_tls_alpn01 = true;
+        env.ca.script.authz.final_status = .invalid;
+        var opts = env.options();
+        opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+        opts.tls_alpn_registry = &registry;
+        try testing.expectError(error.AuthorizationInvalid, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+        try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    }
+}
+
+test "ACME orders (#940): expired tls-alpn-01 authorization becomes unselectable and times out cleanly" {
+    var env = try Env.init();
+    defer env.deinit();
+    var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+    defer registry.deinit();
+    const session = try env.openSession();
+    defer session.close();
+
+    // 3 seconds after `TestTime.unix`'s starting value (1_700_000_000 =
+    // 2023-11-14T22:13:20Z).
+    env.ca.script.authz.no_http01 = true;
+    env.ca.script.authz.include_tls_alpn01 = true;
+    env.ca.script.authz.expires_override = "2023-11-14T22:13:23Z";
+    env.ca.script.authz.polls_before_final = 1_000_000;
+
+    const ExpiryWaiter = struct {
+        registry: *tls_alpn_challenges.Registry,
+        time: *TestTime,
+        seen: usize = 0,
+        ok: bool = true,
+
+        fn wait(ctx: ?*anyopaque, ms: u32, cancel: orders_mod.Cancel) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.seen == 0) {
+                self.seen += 1;
+                const alpn = [_][]const u8{tls_alpn_challenges.protocol};
+                var lease = (self.registry.lookup(testing.allocator, self.time.unix, "a.example.com", &alpn) catch {
+                    self.ok = false;
+                    return false;
+                }) orelse {
+                    self.ok = false;
+                    return false;
+                };
+                defer lease.deinit();
+                if (lease.expires_at != 1_700_000_003) {
+                    self.ok = false;
+                    return false;
+                }
+                // Selectable one second before CA expiry.
+                const gate = self.registry.confirmAndAcquire(&lease, 1_700_000_002) catch {
+                    self.ok = false;
+                    return false;
+                };
+                gate.release();
+                // Unselectable at CA expiry even before the next poll revokes it.
+                if (self.registry.confirmAndAcquire(&lease, 1_700_000_003)) |unexpected_gate| {
+                    unexpected_gate.release();
+                    self.ok = false;
+                    return false;
+                } else |err| {
+                    if (err != error.Expired) {
+                        self.ok = false;
+                        return false;
+                    }
+                }
+            }
+            return advanceOnWait(self.time, ms, cancel);
+        }
+    };
+    var probe = ExpiryWaiter{ .registry = &registry, .time = &env.time };
+
+    var opts = env.options();
+    opts.waiter = .{ .ctx = &probe, .waitFn = ExpiryWaiter.wait };
+    opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+    opts.tls_alpn_registry = &registry;
+    fastPoll(&opts);
+
+    const names = [_][]const u8{"a.example.com"};
+    try testing.expectError(error.AuthorizationTimedOut, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+    try testing.expect(probe.ok);
+    try testing.expectEqual(@as(usize, 1), probe.seen);
+    try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    try testing.expectEqual(@as(u32, 0), registry.liveIdentities());
 }

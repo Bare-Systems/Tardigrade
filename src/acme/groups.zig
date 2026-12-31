@@ -16,6 +16,97 @@ pub const max_names_per_group = names_mod.max_names_per_group;
 /// 16 bytes of SHA-256, hex-encoded (design §4.4).
 pub const group_id_len = 32;
 
+pub const ChallengeType = enum {
+    http_01,
+    tls_alpn_01,
+
+    pub fn rfcName(self: ChallengeType) []const u8 {
+        return switch (self) {
+            .http_01 => "http-01",
+            .tls_alpn_01 => "tls-alpn-01",
+        };
+    }
+};
+
+/// Operator-configured challenge selection policy parsed from
+/// `TARDIGRADE_TLS_ACME_CHALLENGES` (#940, A6-4 of #759).
+/// Preserves preference order and strictly forbids duplicates, empty entries,
+/// uppercase names, and unsupported challenge types (such as `dns-01`).
+pub const ChallengePolicy = struct {
+    http01: bool = false,
+    tls_alpn01: bool = false,
+    preferred: ChallengeType = .http_01,
+
+    pub fn defaultHttp01() ChallengePolicy {
+        return .{ .http01 = true, .tls_alpn01 = false, .preferred = .http_01 };
+    }
+
+    pub fn allows(self: ChallengePolicy, challenge_type: ChallengeType) bool {
+        return switch (challenge_type) {
+            .http_01 => self.http01,
+            .tls_alpn_01 => self.tls_alpn01,
+        };
+    }
+
+    /// Returns the preferred permitted challenge type present in the offered
+    /// flags, or null when no permitted type is offered. Never falls back to
+    /// an unconfigured challenge type.
+    pub fn select(self: ChallengePolicy, has_http01: bool, has_tls_alpn01: bool) ?ChallengeType {
+        const order = if (self.preferred == .tls_alpn_01)
+            [_]ChallengeType{ .tls_alpn_01, .http_01 }
+        else
+            [_]ChallengeType{ .http_01, .tls_alpn_01 };
+        for (order) |candidate| {
+            if (!self.allows(candidate)) continue;
+            const offered = switch (candidate) {
+                .http_01 => has_http01,
+                .tls_alpn_01 => has_tls_alpn01,
+            };
+            if (offered) return candidate;
+        }
+        return null;
+    }
+
+    pub fn eql(a: ChallengePolicy, b: ChallengePolicy) bool {
+        return a.http01 == b.http01 and a.tls_alpn01 == b.tls_alpn01 and a.preferred == b.preferred;
+    }
+};
+
+pub const ChallengePolicyError = error{
+    Empty,
+    DuplicateChallenge,
+    UnsupportedChallenge,
+};
+
+/// Parses canonical lowercase CSV `http-01`, `tls-alpn-01`, or both in either
+/// preference order. Rejects empty entries, duplicates, uppercase, and any
+/// unsupported type (including `dns-01`).
+pub fn parseChallengePolicy(raw: []const u8) ChallengePolicyError!ChallengePolicy {
+    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return error.Empty;
+    var out = ChallengePolicy{};
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |item_raw| {
+        const item = std.mem.trim(u8, item_raw, " \t\r\n");
+        if (item.len == 0) return error.UnsupportedChallenge;
+        const kind: ChallengeType = if (std.mem.eql(u8, item, "http-01"))
+            .http_01
+        else if (std.mem.eql(u8, item, "tls-alpn-01"))
+            .tls_alpn_01
+        else
+            return error.UnsupportedChallenge;
+
+        if (out.allows(kind)) return error.DuplicateChallenge;
+        switch (kind) {
+            .http_01 => out.http01 = true,
+            .tls_alpn_01 => out.tls_alpn01 = true,
+        }
+        if (count == 0) out.preferred = kind;
+        count += 1;
+    }
+    return out;
+}
+
 pub const Group = struct {
     names: [max_names_per_group][]const u8 = undefined,
     len: usize = 0,
@@ -37,10 +128,11 @@ pub const GroupList = struct {
 /// Re-splits an already-`names.validate`d `domains_spec` into its
 /// `;`-delimited order groups and `,`-delimited names (borrowed slices into
 /// `domains_spec`, valid for as long as it is). A caller that skips
-/// `names.validate` first still cannot read out of bounds here -- the same
-/// structural checks (non-empty groups/names, caps) are re-applied and fail
-/// closed with `error.Invalid` -- but this function trusts (and does not
-/// re-check) DNS syntax, casing, wildcard/IP rejection, or duplicates.
+/// `names.validate` first still cannot read out of bounds or admit duplicate
+/// names here -- structural checks (non-empty groups/names, caps) and
+/// case-insensitive deduplication across and within groups are re-applied and
+/// fail closed with `error.Invalid` -- but this function trusts (and does not
+/// re-check) full DNS syntax, casing, or wildcard/IP rejection.
 pub fn parse(domains_spec: []const u8) error{Invalid}!GroupList {
     var out = GroupList{};
     var group_it = std.mem.splitScalar(u8, domains_spec, ';');
@@ -59,6 +151,15 @@ pub fn parse(domains_spec: []const u8) error{Invalid}!GroupList {
             const name = std.mem.trim(u8, name_text, " \t\r\n");
             if (name.len == 0) continue;
             if (group.len >= max_names_per_group) return error.Invalid;
+            // Reject duplicates within this group or across earlier groups.
+            for (group.names[0..group.len]) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing, name)) return error.Invalid;
+            }
+            for (out.groups[0..out.len]) |prev_group| {
+                for (prev_group.names[0..prev_group.len]) |existing| {
+                    if (std.ascii.eqlIgnoreCase(existing, name)) return error.Invalid;
+                }
+            }
             group.names[group.len] = name;
             group.len += 1;
         }
@@ -148,6 +249,51 @@ test "groupId is stable under reordering and distinguishes name sets" {
 
     try testing.expectEqual(@as(usize, group_id_len), a.len);
     for (a) |ch| try testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+}
+
+test "parse rejects duplicate names within a group and across groups" {
+    try testing.expectError(error.Invalid, parse("a.example.com,a.example.com"));
+    try testing.expectError(error.Invalid, parse("a.example.com,A.EXAMPLE.COM"));
+    try testing.expectError(error.Invalid, parse("a.example.com;b.example.com;a.example.com"));
+    try testing.expectError(error.Invalid, parse("a.example.com;b.example.com,A.example.com"));
+}
+
+test "parseChallengePolicy parses valid policies and rejects invalid forms" {
+    const http_only = try parseChallengePolicy("http-01");
+    try testing.expect(http_only.http01 and !http_only.tls_alpn01);
+    try testing.expectEqual(ChallengeType.http_01, http_only.preferred);
+    try testing.expectEqual(@as(?ChallengeType, .http_01), http_only.select(true, true));
+    try testing.expectEqual(@as(?ChallengeType, null), http_only.select(false, true));
+
+    const alpn_only = try parseChallengePolicy("tls-alpn-01");
+    try testing.expect(!alpn_only.http01 and alpn_only.tls_alpn01);
+    try testing.expectEqual(ChallengeType.tls_alpn_01, alpn_only.preferred);
+    try testing.expectEqual(@as(?ChallengeType, .tls_alpn_01), alpn_only.select(true, true));
+    try testing.expectEqual(@as(?ChallengeType, null), alpn_only.select(true, false));
+
+    const both_http_first = try parseChallengePolicy("http-01, tls-alpn-01");
+    try testing.expect(both_http_first.http01 and both_http_first.tls_alpn01);
+    try testing.expectEqual(ChallengeType.http_01, both_http_first.preferred);
+    try testing.expectEqual(@as(?ChallengeType, .http_01), both_http_first.select(true, true));
+    try testing.expectEqual(@as(?ChallengeType, .tls_alpn_01), both_http_first.select(false, true));
+
+    const both_alpn_first = try parseChallengePolicy("tls-alpn-01,http-01");
+    try testing.expect(both_alpn_first.http01 and both_alpn_first.tls_alpn01);
+    try testing.expectEqual(ChallengeType.tls_alpn_01, both_alpn_first.preferred);
+    try testing.expectEqual(@as(?ChallengeType, .tls_alpn_01), both_alpn_first.select(true, true));
+    try testing.expectEqual(@as(?ChallengeType, .http_01), both_alpn_first.select(true, false));
+    try testing.expect(!ChallengePolicy.eql(both_http_first, both_alpn_first));
+
+    try testing.expectError(error.Empty, parseChallengePolicy(""));
+    try testing.expectError(error.Empty, parseChallengePolicy("   "));
+    try testing.expectError(error.DuplicateChallenge, parseChallengePolicy("http-01,http-01"));
+    try testing.expectError(error.DuplicateChallenge, parseChallengePolicy("tls-alpn-01,tls-alpn-01"));
+    try testing.expectError(error.UnsupportedChallenge, parseChallengePolicy("dns-01"));
+    try testing.expectError(error.UnsupportedChallenge, parseChallengePolicy("http-01,dns-01"));
+    try testing.expectError(error.UnsupportedChallenge, parseChallengePolicy("HTTP-01"));
+    try testing.expectError(error.UnsupportedChallenge, parseChallengePolicy("TLS-ALPN-01"));
+    try testing.expectError(error.UnsupportedChallenge, parseChallengePolicy("http-01,"));
+    try testing.expectError(error.UnsupportedChallenge, parseChallengePolicy(",tls-alpn-01"));
 }
 
 test {

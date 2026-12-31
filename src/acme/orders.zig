@@ -31,21 +31,29 @@
 
 const std = @import("std");
 const zig_compat = @import("zig_compat");
+const crypto = @import("crypto");
 const pki = @import("pki");
 const account_mod = @import("account.zig");
 const client_mod = @import("client.zig");
 const csr_mod = @import("csr.zig");
+const groups_mod = @import("groups.zig");
 const json_limits = @import("json_limits.zig");
 const names_mod = @import("names.zig");
+const tls_alpn_challenges = @import("tls_alpn_challenges.zig");
 const challenge_store_mod = @import("../http/acme_challenge_store.zig");
 
 pub const ChallengeStore = challenge_store_mod.ChallengeStore;
+pub const ChallengePolicy = groups_mod.ChallengePolicy;
+pub const ChallengeType = groups_mod.ChallengeType;
 
-pub const Error = client_mod.Error || csr_mod.Error || challenge_store_mod.PutError || error{
+pub const Error = client_mod.Error || csr_mod.Error || challenge_store_mod.PutError || tls_alpn_challenges.PutError || error{
     TooManyAuthorizations,
     DuplicateAuthorizationUrl,
     UnexpectedIdentifier,
     NoHttp01Challenge,
+    NoTlsAlpn01Challenge,
+    NoSupportedChallenge,
+    TlsAlpnRegistryUnavailable,
     AuthorizationInvalid,
     AuthorizationTimedOut,
     OrderInvalid,
@@ -164,6 +172,12 @@ pub const Options = struct {
     unix_clock: UnixClock = .{},
     waiter: Waiter = .{},
     cancel: Cancel = .{},
+    /// Permitted ACME challenge types and preference order (default: `http-01`
+    /// only, preserving all existing A3/A4/A5 callers).
+    challenge_policy: ChallengePolicy = ChallengePolicy.defaultHttp01(),
+    /// Borrowed TLS-ALPN-01 challenge registry (#932), required when
+    /// `challenge_policy.tls_alpn01` is true.
+    tls_alpn_registry: ?*tls_alpn_challenges.Registry = null,
 };
 
 test "ACME orders: the production Waiter returns promptly when cancelled mid-wait" {
@@ -245,6 +259,9 @@ pub fn obtain(
     options: Options,
 ) Error!IssuedChain {
     try csr_mod.validateGroup(order_group);
+    if (options.challenge_policy.tls_alpn01 and options.tls_alpn_registry == null) {
+        return error.TlsAlpnRegistryUnavailable;
+    }
 
     const order_deadline_ms = options.clock.now() + options.limits.order_deadline_s * 1000;
     try checkLive(options, order_deadline_ms);
@@ -506,7 +523,7 @@ const AuthorizationJson = struct {
 
 const Terminal = enum { pending, valid, invalid };
 
-const Http01Challenge = struct {
+const ChallengeOffer = struct {
     url: []const u8,
     token: []const u8,
 };
@@ -514,7 +531,8 @@ const Http01Challenge = struct {
 const FetchedAuthz = struct {
     parsed: std.json.Parsed(AuthorizationJson),
     terminal: Terminal,
-    http01: ?Http01Challenge,
+    http01: ?ChallengeOffer,
+    tls_alpn01: ?ChallengeOffer,
     identifier_value: []const u8,
     expires: ?[]const u8,
 
@@ -553,20 +571,31 @@ fn fetchAuthorization(
         // become `valid`.
         .invalid;
 
-    // Exactly one http-01 entry is accepted: a second one would leave it
-    // ambiguous which challenge is actually bound to this authorization, and
-    // #882 requires this duplicate shape to fail closed rather than silently
-    // picking the first.
-    var http01: ?Http01Challenge = null;
+    // At most one entry of each supported challenge type is accepted: a
+    // duplicate leaves it ambiguous which challenge is bound to this
+    // authorization, so duplicates fail closed rather than picking the first.
+    var http01: ?ChallengeOffer = null;
+    var tls_alpn01: ?ChallengeOffer = null;
     for (v.challenges) |c| {
         if (std.mem.eql(u8, c.type, "http-01")) {
             if (http01 != null) return error.BadAuthorizationResponse;
             const token = c.token orelse return error.BadAuthorizationResponse;
             http01 = .{ .url = c.url, .token = token };
+        } else if (std.mem.eql(u8, c.type, "tls-alpn-01")) {
+            if (tls_alpn01 != null) return error.BadAuthorizationResponse;
+            const token = c.token orelse return error.BadAuthorizationResponse;
+            tls_alpn01 = .{ .url = c.url, .token = token };
         }
     }
 
-    return .{ .parsed = parsed, .terminal = terminal, .http01 = http01, .identifier_value = v.identifier.value, .expires = v.expires };
+    return .{
+        .parsed = parsed,
+        .terminal = terminal,
+        .http01 = http01,
+        .tls_alpn01 = tls_alpn01,
+        .identifier_value = v.identifier.value,
+        .expires = v.expires,
+    };
 }
 
 /// Up to `max_transient_retries` retries for a single transient CA failure
@@ -744,6 +773,50 @@ fn buildKeyAuthorization(client: *client_mod.Client, token: []const u8, out: *[k
     return std.fmt.bufPrint(out, "{s}.{s}", .{ token, thumbprint }) catch error.BadAuthorizationResponse;
 }
 
+const ActiveChallenge = union(enum) {
+    http_01: struct { store: *ChallengeStore, host: []const u8, token: []const u8 },
+    tls_alpn_01: struct { registry: *tls_alpn_challenges.Registry, host: []const u8, binding: tls_alpn_challenges.Binding },
+
+    fn complete(self: ActiveChallenge) void {
+        switch (self) {
+            .http_01 => |h| _ = h.store.remove(h.host, h.token),
+            .tls_alpn_01 => |t| _ = t.registry.complete(t.host, t.binding),
+        }
+    }
+
+    fn revoke(self: ActiveChallenge) void {
+        switch (self) {
+            .http_01 => |h| _ = h.store.remove(h.host, h.token),
+            .tls_alpn_01 => |t| _ = t.registry.revoke(t.host, t.binding),
+        }
+    }
+};
+
+fn computeTlsAlpnBinding(
+    host: []const u8,
+    challenge_url: []const u8,
+    token: []const u8,
+    key_authorization: []const u8,
+) tls_alpn_challenges.Binding {
+    var nonce: [32]u8 = undefined;
+    zig_compat.randomBytes(&nonce);
+    defer crypto.secrets.secureZero(&nonce);
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(host);
+    hasher.update("\x00");
+    hasher.update(challenge_url);
+    hasher.update("\x00");
+    hasher.update(token);
+    hasher.update("\x00");
+    hasher.update(key_authorization);
+    hasher.update("\x00");
+    hasher.update(&nonce);
+    var out: tls_alpn_challenges.Binding = undefined;
+    hasher.final(&out);
+    return out;
+}
+
 fn authorizeOne(
     allocator: std.mem.Allocator,
     client: *client_mod.Client,
@@ -772,7 +845,15 @@ fn authorizeOne(
         .invalid => return error.AuthorizationInvalid,
         .pending => {},
     }
-    const challenge = first.http01 orelse return error.NoHttp01Challenge;
+    const selected_type = options.challenge_policy.select(first.http01 != null, first.tls_alpn01 != null) orelse {
+        if (options.challenge_policy.http01 and !options.challenge_policy.tls_alpn01) return error.NoHttp01Challenge;
+        if (options.challenge_policy.tls_alpn01 and !options.challenge_policy.http01) return error.NoTlsAlpn01Challenge;
+        return error.NoSupportedChallenge;
+    };
+    const challenge = switch (selected_type) {
+        .http_01 => first.http01.?,
+        .tls_alpn_01 => first.tls_alpn01.?,
+    };
     const host = first.identifier_value;
     const token = challenge.token;
     const challenge_url = challenge.url;
@@ -786,6 +867,7 @@ fn authorizeOne(
     if (options.clock.now() >= authz_deadline_ms) return error.AuthorizationTimedOut;
 
     var key_auth_buf: [key_authorization_buf_len]u8 = undefined;
+    defer crypto.secrets.secureZero(&key_auth_buf);
     const key_authorization = try buildKeyAuthorization(client, token, &key_auth_buf);
 
     const now_unix = options.unix_clock.now();
@@ -809,10 +891,23 @@ fn authorizeOne(
     }
 
     const remaining_s = @divTrunc(remainingOrderMs(options, effective_authz_deadline_ms), 1000);
-    var expires_at = std.math.add(i64, now_unix, remaining_s) catch std.math.maxInt(i64);
-    if (ca_expiry_unix) |ca_u| expires_at = @min(expires_at, ca_u);
-    try store.put(now_unix, host, token, key_authorization, expires_at);
-    errdefer _ = store.remove(host, token);
+    const active: ActiveChallenge = switch (selected_type) {
+        .http_01 => blk: {
+            var expires_at = std.math.add(i64, now_unix, remaining_s) catch std.math.maxInt(i64);
+            if (ca_expiry_unix) |ca_u| expires_at = @min(expires_at, ca_u);
+            try store.put(now_unix, host, token, key_authorization, expires_at);
+            break :blk .{ .http_01 = .{ .store = store, .host = host, .token = token } };
+        },
+        .tls_alpn_01 => blk: {
+            const registry = options.tls_alpn_registry orelse return error.TlsAlpnRegistryUnavailable;
+            var expires_at = std.math.add(i64, now_unix, @max(remaining_s, 1)) catch std.math.maxInt(i64);
+            if (ca_expiry_unix) |ca_u| expires_at = @min(expires_at, ca_u);
+            const binding = computeTlsAlpnBinding(host, challenge_url, token, key_authorization);
+            try registry.put(now_unix, host, binding, key_authorization, expires_at);
+            break :blk .{ .tls_alpn_01 = .{ .registry = registry, .host = host, .binding = binding } };
+        },
+    };
+    errdefer active.revoke();
 
     {
         const kid = client.kid orelse return error.BadAccountResponse;
@@ -831,7 +926,7 @@ fn authorizeOne(
         };
         defer ack.deinit();
         const av = ack.value;
-        if (!std.mem.eql(u8, av.type, "http-01") or !std.mem.eql(u8, av.url, challenge_url) or !std.mem.eql(u8, av.token, token))
+        if (!std.mem.eql(u8, av.type, selected_type.rfcName()) or !std.mem.eql(u8, av.url, challenge_url) or !std.mem.eql(u8, av.token, token))
             return error.BadAuthorizationResponse;
         if (!std.mem.eql(u8, av.status, "processing") and !std.mem.eql(u8, av.status, "valid"))
             return error.BadAuthorizationResponse;
@@ -842,11 +937,11 @@ fn authorizeOne(
     while (true) {
         if (options.cancel.isCancelled()) return error.Cancelled;
         if (options.clock.now() >= effective_authz_deadline_ms) {
-            _ = store.remove(host, token);
+            active.revoke();
             return error.AuthorizationTimedOut;
         }
         if (poll_attempt >= options.limits.max_polls) {
-            _ = store.remove(host, token);
+            active.revoke();
             return error.AuthorizationTimedOut;
         }
 
@@ -854,7 +949,7 @@ fn authorizeOne(
         var polled = fetchAuthorization(allocator, client, authz_url, order_group, cap) catch |err| {
             if (err == error.RateLimited) {
                 waitWithinDeadline(options, retryAfterWaitMs(client, options), effective_authz_deadline_ms, error.AuthorizationTimedOut) catch |e| {
-                    _ = store.remove(host, token);
+                    active.revoke();
                     return e;
                 };
                 poll_attempt +|= 1;
@@ -863,12 +958,12 @@ fn authorizeOne(
             if (isTransientFailure(client, err) and transient_attempt < max_transient_retries) {
                 transient_attempt += 1;
                 waitWithinDeadline(options, transientBackoffMs(transient_attempt - 1), effective_authz_deadline_ms, error.AuthorizationTimedOut) catch |e| {
-                    _ = store.remove(host, token);
+                    active.revoke();
                     return e;
                 };
                 continue;
             }
-            _ = store.remove(host, token);
+            active.revoke();
             return err;
         };
         defer polled.deinit();
@@ -879,23 +974,23 @@ fn authorizeOne(
         // other name's authorization uncovered while this `seen` slot wrongly
         // reads as already satisfied.
         if (!std.mem.eql(u8, polled.identifier_value, host)) {
-            _ = store.remove(host, token);
+            active.revoke();
             return error.UnexpectedIdentifier;
         }
 
         switch (polled.terminal) {
             .valid => {
-                _ = store.remove(host, token);
+                active.complete();
                 return;
             },
             .invalid => {
-                _ = store.remove(host, token);
+                active.revoke();
                 return error.AuthorizationInvalid;
             },
             .pending => {
                 const wait_ms = retryAfterOrPollInterval(client, poll_attempt, options.limits);
                 waitWithinDeadline(options, wait_ms, effective_authz_deadline_ms, error.AuthorizationTimedOut) catch |e| {
-                    _ = store.remove(host, token);
+                    active.revoke();
                     return e;
                 };
                 poll_attempt +|= 1;

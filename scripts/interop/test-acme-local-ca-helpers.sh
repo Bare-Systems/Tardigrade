@@ -1018,7 +1018,11 @@ run_all_h3_case() {
       ok "a5: ok"
     }
     # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
-    run_a6() { ok "a6: ok"; }
+    run_a6() {
+      h3_evidence_status="$want_status"
+      h3_evidence_detail="$want_detail"
+      ok "a6: ok"
+    }
     reset_counts
     run_all_modes "2026-12-30T03:00:00Z" >/dev/null
     write_results "2026-12-30T03:00:00Z" >/dev/null
@@ -1081,6 +1085,8 @@ run_all_a4_a5_h3_case() {
     h3_evidence_a4_detail=""
     h3_evidence_a5_status="not_applicable"
     h3_evidence_a5_detail=""
+    h3_evidence_a6_status="not_applicable"
+    h3_evidence_a6_detail=""
     # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
     run_a3() { ok "a3: ok"; }
     # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
@@ -1109,7 +1115,11 @@ run_all_a4_a5_h3_case() {
       esac
     }
     # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
-    run_a6() { ok "a6: ok"; }
+    run_a6() {
+      h3_evidence_status="verified"
+      h3_evidence_detail="a6-verified"
+      ok "a6: ok"
+    }
     reset_counts
     run_all_modes "2026-12-30T03:00:00Z" >/dev/null
     write_results "2026-12-30T03:00:00Z" >/dev/null
@@ -1135,6 +1145,80 @@ run_all_a4_a5_h3_case "a4-ver-a5-failed" "verified" "failed" "failed" "normal"
 run_all_a4_a5_h3_case "a4-ver-a5-crashed" "verified" "failed" "failed" "crash"
 run_all_a4_a5_h3_case "a4-ver-a5-missing" "verified" "failed" "failed" "missing_h3"
 run_all_a4_a5_h3_case "a4-ver-a5-invalid" "verified" "failed" "failed" "invalid_h3"
+
+# `all` mode aggregation must preserve A6 H3 status (PR #992 review).
+run_all_a4_a5_a6_h3_case() {
+  local label="$1" a6_st="$2" want_top="$3" a6_mode="${4:-normal}"
+  local case_dir="$tmp/all-a4-a5-a6-h3-$label"
+  mkdir -p "$case_dir/results"
+  (
+    results_dir="$case_dir/results"
+    mode="all"
+    h3_evidence_status="not_applicable"
+    h3_evidence_detail=""
+    h3_evidence_a4_status="not_applicable"
+    h3_evidence_a4_detail=""
+    h3_evidence_a5_status="not_applicable"
+    h3_evidence_a5_detail=""
+    h3_evidence_a6_status="not_applicable"
+    h3_evidence_a6_detail=""
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a3() { ok "a3: ok"; }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a4() {
+      h3_evidence_status="verified"
+      h3_evidence_detail="a4-verified"
+      ok "a4: ok"
+    }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a5() {
+      h3_evidence_status="verified"
+      h3_evidence_detail="a5-verified"
+      ok "a5: ok"
+    }
+    # shellcheck disable=SC2329 # invoked indirectly by run_mode_subprocess
+    run_a6() {
+      case "$a6_mode" in
+        crash) exit 9 ;;
+        missing_h3)
+          printf '{"schema_version":1,"mode":"a6","outcome":"pass","source_sha":"%s","started_at":"2026-12-30T03:00:00Z","pass":1,"fail":0,"cases":[{"name":"x","status":"pass","detail":""}]}\n' "$head_sha" >"$results_dir/a6-results.json"
+          write_results() { :; }
+          ;;
+        invalid_h3)
+          printf '{"schema_version":1,"mode":"a6","outcome":"pass","source_sha":"%s","started_at":"2026-12-30T03:00:00Z","h3_evidence":{"status":"bogus","detail":""},"pass":1,"fail":0,"cases":[{"name":"x","status":"pass","detail":""}]}\n' "$head_sha" >"$results_dir/a6-results.json"
+          write_results() { :; }
+          ;;
+        *)
+          h3_evidence_status="$a6_st"
+          h3_evidence_detail="a6-$a6_st"
+          ok "a6: ok"
+          ;;
+      esac
+    }
+    reset_counts
+    run_all_modes "2026-12-30T03:00:00Z" >/dev/null
+    write_results "2026-12-30T03:00:00Z" >/dev/null
+  )
+  local got_top="" got_a6="" got_fail=""
+  IFS=$'\t' read -r got_top got_a6 got_fail < <(python3 - "$case_dir/results/all-results.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = d["h3_evidence_by_mode"]
+print(f"{d['h3_evidence']['status']}\t{by['a6']['status']}\t{d['fail']}")
+PY
+)
+  assert_eq "all a4+a5+a6 h3 $label top" "$got_top" "$want_top"
+  assert_eq "all a4+a5+a6 h3 $label a6" "$got_a6" "$a6_st"
+  if [ "$a6_mode" != "normal" ]; then
+    assert_eq "all a4+a5+a6 h3 $label fail>0" "$([ "$got_fail" -gt 0 ] && echo yes || echo no)" "yes"
+  fi
+}
+run_all_a4_a5_a6_h3_case "all-verified" "verified" "verified" "normal"
+run_all_a4_a5_a6_h3_case "a6-unavail" "unavailable_no_h3_curl" "unavailable_no_h3_curl" "normal"
+run_all_a4_a5_a6_h3_case "a6-failed" "failed" "failed" "normal"
+run_all_a4_a5_a6_h3_case "a6-crashed" "failed" "failed" "crash"
+run_all_a4_a5_a6_h3_case "a6-missing" "failed" "failed" "missing_h3"
+run_all_a4_a5_a6_h3_case "a6-invalid" "failed" "failed" "invalid_h3"
 
 # a5_proxy_stat & a5_check_serialized_worker regressions (PR #991 review):
 # missing/truncated/invalid stats MUST fail nonzero and never silently return 0.
@@ -1613,6 +1697,351 @@ run_a5_h2_mock_case "ping_only_rst" "1" "h2_held_post_rst_stream"
 run_a5_h2_mock_case "ping_only_500" "1" "h2_held_post_bad_status:500"
 run_a5_h2_mock_case "ping_only_goaway" "1" "h2_held_post_goaway"
 run_a5_h2_mock_case "fresh_h2_old_cert" "1" "fresh_h2_fp_mismatch"
+
+# PR #992 review regressions: check_no_cert_presented ALPN/absent-SNI/leaked-cert/timeout,
+# check_mixed_alpn_negotiates, and a6 secret sample strictness.
+a6_helper_dir="$tmp/a6-helpers"
+mkdir -p "$a6_helper_dir"
+a6_mock_port="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+python3 - "$a6_mock_port" "$a6_helper_dir/mock.ready" <<'PY' &
+import socket, sys, time
+port, ready = int(sys.argv[1]), sys.argv[2]
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+open(ready, "w").write("ok\n")
+try:
+    while True:
+        c, _ = srv.accept()
+        c.close()
+except OSError:
+    pass
+PY
+a6_mock_pid=$!
+wait_file "$a6_helper_dir/mock.ready"
+
+# Fake openssl binary to deterministically test exit-code/cert-leak/ALPN edge cases.
+a6_fake_bin="$a6_helper_dir/bin"
+mkdir -p "$a6_fake_bin"
+cat >"$a6_fake_bin/openssl" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "s_client" ]; then
+  case "${A6_FAKE_OPENSSL_MODE:-}" in
+    timeout) exit 124 ;;
+    leak_nonzero)
+      echo "-----BEGIN CERTIFICATE-----"
+      echo "MIIBFAKE=="
+      echo "-----END CERTIFICATE-----"
+      echo "verify error:num=18:self signed certificate" >&2
+      exit 1
+      ;;
+    alert_acme_tls1)
+      # Require -alpn acme-tls/1 to be forwarded
+      echo "$*" | grep -q -- "-alpn acme-tls/1" || exit 2
+      echo "alert no application protocol" >&2
+      exit 1
+      ;;
+    alert_nosni)
+      # Require -noservername and NO -servername
+      echo "$*" | grep -q -- "-noservername" || exit 2
+      echo "$*" | grep -q -- "-servername" && exit 2
+      echo "tlsv1 alert unrecognized name" >&2
+      exit 1
+      ;;
+    mixed_h2_ok)
+      echo "ALPN protocol: h2"
+      exit 0
+      ;;
+    mixed_wrong_alpn)
+      echo "ALPN protocol: acme-tls/1"
+      exit 0
+      ;;
+  esac
+fi
+exec /opt/homebrew/bin/openssl "$@"
+EOF
+# Use real openssl path found on this system inside the fake wrapper.
+real_openssl_bin="$(command -v openssl)"
+sed -i.bak "s|/opt/homebrew/bin/openssl|${real_openssl_bin}|g" "$a6_fake_bin/openssl"
+chmod +x "$a6_fake_bin/openssl"
+
+reset_counts
+A6_FAKE_OPENSSL_MODE=timeout PATH="$a6_fake_bin:$PATH" \
+  check_no_cert_presented "a6 nc timeout" "$a6_mock_port" "alpha.a6.test" "$a6_helper_dir/t.out" "$a6_helper_dir/t.err" "acme-tls/1" "-tls1_3" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 nc timeout rc" "$rc" "1"
+
+reset_counts
+A6_FAKE_OPENSSL_MODE=leak_nonzero PATH="$a6_fake_bin:$PATH" \
+  check_no_cert_presented "a6 nc leak nonzero" "$a6_mock_port" "alpha.a6.test" "$a6_helper_dir/l.out" "$a6_helper_dir/l.err" "acme-tls/1" "-tls1_3" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 nc leak nonzero rc" "$rc" "1"
+
+reset_counts
+A6_FAKE_OPENSSL_MODE=alert_acme_tls1 PATH="$a6_fake_bin:$PATH" \
+  check_no_cert_presented "a6 nc alert acme-tls/1" "$a6_mock_port" "alpha.a6.test" "$a6_helper_dir/a.out" "$a6_helper_dir/a.err" "acme-tls/1" "-tls1_3" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 nc alert acme-tls/1 rc" "$rc" "0"
+
+reset_counts
+A6_FAKE_OPENSSL_MODE=alert_nosni PATH="$a6_fake_bin:$PATH" \
+  check_no_cert_presented "a6 nc alert nosni" "$a6_mock_port" "" "$a6_helper_dir/n.out" "$a6_helper_dir/n.err" "acme-tls/1" "-tls1_3" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 nc alert nosni rc" "$rc" "0"
+
+reset_counts
+A6_FAKE_OPENSSL_MODE=mixed_h2_ok PATH="$a6_fake_bin:$PATH" \
+  check_mixed_alpn_negotiates "a6 mixed h2 ok" "$a6_mock_port" "alpha.a6.test" "$a6_helper_dir/mock.ready" "h2" "h2,acme-tls/1" "" "$a6_helper_dir/m1.out" "$a6_helper_dir/m1.err" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 mixed h2 ok rc" "$rc" "0"
+
+reset_counts
+A6_FAKE_OPENSSL_MODE=mixed_wrong_alpn PATH="$a6_fake_bin:$PATH" \
+  check_mixed_alpn_negotiates "a6 mixed wrong alpn" "$a6_mock_port" "alpha.a6.test" "$a6_helper_dir/mock.ready" "h2" "h2,acme-tls/1" "" "$a6_helper_dir/m2.out" "$a6_helper_dir/m2.err" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 mixed wrong alpn rc" "$rc" "1"
+
+# Live mixed-ALPN fingerprint mismatch check against real TLS socket.
+python3 - "$a6_helper_dir" "$a6_mock_port" <<'PY'
+import subprocess, sys
+d = sys.argv[1]
+cfg = f"{d}/ext.cnf"
+open(cfg, "w").write("[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=alpha.a6.test\n[v3]\nsubjectAltName=DNS:alpha.a6.test\n")
+subprocess.check_call(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", f"{d}/k.pem", "-out", f"{d}/c.pem", "-days", "1", "-config", cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PY
+a6_real_fp="$(cert_fingerprint_sha256 "$a6_helper_dir/c.pem")"
+a6_tls_port="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+python3 - "$a6_tls_port" "$a6_helper_dir/c.pem" "$a6_helper_dir/k.pem" "$a6_helper_dir/tls.ready" <<'PY' &
+import socket, ssl, sys
+port, cert, key, ready = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.set_alpn_protocols(["h2", "http/1.1"])
+ctx.load_cert_chain(certfile=cert, keyfile=key)
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(8)
+open(ready, "w").write("ok\n")
+try:
+    while True:
+        c, _ = srv.accept()
+        try:
+            with ctx.wrap_socket(c, server_side=True) as tls:
+                tls.read(1)
+        except Exception:
+            pass
+except OSError:
+    pass
+PY
+a6_tls_pid=$!
+wait_file "$a6_helper_dir/tls.ready"
+reset_counts
+check_mixed_alpn_negotiates "a6 live mixed h2 matching fp" "$a6_tls_port" "alpha.a6.test" "$a6_helper_dir/c.pem" "h2" "h2,acme-tls/1" "$a6_real_fp" "$a6_helper_dir/ml1.out" "$a6_helper_dir/ml1.err" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 live mixed h2 matching fp rc" "$rc" "0"
+reset_counts
+check_mixed_alpn_negotiates "a6 live mixed h2 wrong fp" "$a6_tls_port" "alpha.a6.test" "$a6_helper_dir/c.pem" "h2" "h2,acme-tls/1" "00:11:22:33" "$a6_helper_dir/ml2.out" "$a6_helper_dir/ml2.err" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 live mixed h2 wrong fp rc" "$rc" "1"
+kill "$a6_tls_pid" "$a6_mock_pid" 2>/dev/null || true
+wait "$a6_tls_pid" "$a6_mock_pid" 2>/dev/null || true
+
+# Missing key sample and leaked challenge token must each fail check_logs_for_secrets.
+printf 'clean log line\n' >"$a6_helper_dir/clean.log"
+printf 'oops token=super-secret-a6-tok leaked\n' >"$a6_helper_dir/leaked.log"
+reset_counts
+check_logs_for_secrets "a6 missing key sample fails" \
+  "gamma leaf key=$(private_key_secret_sample "$a6_helper_dir/does-not-exist.key" || true)" \
+  -- "$a6_helper_dir/clean.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 missing key sample rc" "$rc" "1"
+reset_counts
+check_logs_for_secrets "a6 leaked token fails" \
+  "http01 token 1=super-secret-a6-tok" \
+  -- "$a6_helper_dir/leaked.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 leaked token rc" "$rc" "1"
+
+# RFC 8737 DER extension parser: valid critical extension passes, wrong SAN & non-critical fail.
+python3 - "$a6_helper_dir" <<'PY'
+import hashlib, subprocess, sys
+d = sys.argv[1]
+digest = hashlib.sha256(b"key-auth-sample").hexdigest()
+for name, san, crit in [
+    ("valid", "alpha.a6.test", "critical,"),
+    ("wrong_san", "beta.a6.test", "critical,"),
+    ("not_crit", "alpha.a6.test", ""),
+]:
+    cnf = f"{d}/r8737-{name}.cnf"
+    open(cnf, "w").write(
+        "[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n"
+        f"[dn]\nCN={san}\n"
+        f"[v3]\nsubjectAltName=DNS:{san}\n"
+        f"1.3.6.1.5.5.7.1.31={crit}DER:04:20:{digest}\n"
+    )
+    subprocess.check_call(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+         "-nodes", "-keyout", f"{d}/r8737-{name}.key", "-out", f"{d}/r8737-{name}.der",
+         "-outform", "DER", "-days", "1", "-config", cnf],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+PY
+got_digest="$(a6_verify_challenge_cert_der "$a6_helper_dir/r8737-valid.der" "alpha.a6.test" 2>/dev/null)" && rc=0 || rc=$?
+assert_eq "a6 r8737 valid rc" "$rc" "0"
+assert_eq "a6 r8737 valid digest len" "${#got_digest}" "64"
+a6_verify_challenge_cert_der "$a6_helper_dir/r8737-wrong_san.der" "alpha.a6.test" >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "a6 r8737 wrong san rc" "$rc" "1"
+a6_verify_challenge_cert_der "$a6_helper_dir/r8737-not_crit.der" "alpha.a6.test" >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "a6 r8737 non-critical rc" "$rc" "1"
+
+# Raw TLS-ALPN-01 token leak must fail independently of its SHA-256 acmeIdentifier hex digest.
+a6_raw_tok="raw-tls-alpn01-secret-token-value-1234567890"
+a6_raw_ka="${a6_raw_tok}.fakeThumbprintValueABCDEF"
+a6_raw_digest="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$a6_raw_ka")"
+printf 'diagnostic line token=%s\n' "$a6_raw_tok" >"$a6_helper_dir/leaked-alpn-raw.log"
+reset_counts
+check_logs_for_secrets "a6 digest-only misses raw token" \
+  "alpha acmeIdentifier=$a6_raw_digest" \
+  -- "$a6_helper_dir/leaked-alpn-raw.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 digest-only misses raw token rc" "$rc" "0"
+reset_counts
+check_logs_for_secrets "a6 raw tls-alpn-01 token leak fails" \
+  "alpha acmeIdentifier=$a6_raw_digest" \
+  "tls-alpn-01 token alpn 1=$a6_raw_tok" \
+  "tls-alpn-01 key_auth alpn 1=$a6_raw_ka" \
+  -- "$a6_helper_dir/leaked-alpn-raw.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 raw tls-alpn-01 token leak rc" "$rc" "1"
+
+# a6_fd_thread_counts must return positive numeric counts for a live PID and fail on a dead PID.
+a6_live_obs="$(a6_fd_thread_counts "$$" 2>/dev/null)" && rc=0 || rc=$?
+assert_eq "a6 fd_thread_counts live pid rc" "$rc" "0"
+IFS=$'\t' read -r a6_live_fd a6_live_thr <<<"$a6_live_obs"
+a6_live_valid=0
+[[ "$a6_live_fd" =~ ^[1-9][0-9]*$ ]] && [[ "$a6_live_thr" =~ ^[1-9][0-9]*$ ]] && a6_live_valid=1
+assert_eq "a6 fd_thread_counts live pid positive" "$a6_live_valid" "1"
+a6_dead_obs="$(a6_fd_thread_counts 999999 2>/dev/null)" && rc=0 || rc=$?
+assert_eq "a6 fd_thread_counts dead pid rc" "$rc" "1"
+assert_eq "a6 fd_thread_counts dead pid no synthetic zero" "$a6_dead_obs" ""
+
+# start_a5_ca_proxy captures selected tls-alpn-01 token into 0600 fixture and rewrites pending authz expires once.
+a6_proxy_dir="$a6_helper_dir/proxy-test"
+mkdir -p "$a6_proxy_dir/certs"
+cat >"$a6_proxy_dir/certs/ca.cnf" <<'CNF'
+[req]
+distinguished_name=dn
+x509_extensions=v3
+prompt=no
+[dn]
+CN=A6 Test Proxy CA
+[v3]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+CNF
+cat >"$a6_proxy_dir/certs/ext.cnf" <<'CNF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1
+CNF
+openssl ecparam -name prime256v1 -genkey -noout -out "$a6_proxy_dir/certs/ca.key" 2>/dev/null
+openssl req -x509 -new -key "$a6_proxy_dir/certs/ca.key" -sha256 -days 2 -config "$a6_proxy_dir/certs/ca.cnf" -out "$a6_proxy_dir/certs/ca.pem" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$a6_proxy_dir/certs/server.key" 2>/dev/null
+openssl req -new -key "$a6_proxy_dir/certs/server.key" -subj "/CN=127.0.0.1" -out "$a6_proxy_dir/certs/server.csr" 2>/dev/null
+openssl x509 -req -in "$a6_proxy_dir/certs/server.csr" -CA "$a6_proxy_dir/certs/ca.pem" -CAkey "$a6_proxy_dir/certs/ca.key" -CAcreateserial \
+  -days 2 -sha256 -extfile "$a6_proxy_dir/certs/ext.cnf" -out "$a6_proxy_dir/certs/server.pem" 2>/dev/null
+a6_up_port="$(free_port)"
+a6_px_port="$(free_port)"
+a6_px_ctrl="$a6_proxy_dir/ctrl.json"
+a6_px_stats="$a6_proxy_dir/stats.json"
+a6_px_log="$a6_proxy_dir/proxy.log"
+a6_px_tok="$a6_proxy_dir/tokens.tsv"
+: >"$a6_px_log"
+a5_write_json "$a6_px_ctrl" '{"mode":"passthrough","run_tag":"alpn","rewrite_authz_expires_host":"alpha.a6.test","rewrite_authz_expires_in_s":8,"rewrite_authz_expires_offset_s":100}'
+python3 - "$a6_up_port" "$a6_proxy_dir/certs/server.pem" "$a6_proxy_dir/certs/server.key" "$a6_proxy_dir/up.ready" <<'PY' &
+import http.server, json, ssl, sys
+port, cert, key, ready = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/dir":
+            body = json.dumps({"newOrder": f"https://127.0.0.1:{port}/new-order"}).encode()
+        elif self.path == "/authz/1":
+            body = json.dumps({
+                "identifier": {"type": "dns", "value": "alpha.a6.test"},
+                "status": "pending",
+                "expires": "2099-01-01T00:00:00Z",
+                "challenges": [
+                    {"type": "tls-alpn-01", "url": f"https://127.0.0.1:{port}/chal/1", "token": "mock-alpn-tok-xyz-123456"}
+                ],
+            }).encode()
+        else:
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        if ln: self.rfile.read(ln)
+        body = json.dumps({"type": "tls-alpn-01", "status": "processing", "url": f"https://127.0.0.1:{port}/chal/1", "token": "mock-alpn-tok-xyz-123456"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+open(ready, "w").write("ok\n")
+srv.serve_forever()
+PY
+a6_up_pid=$!
+wait_file "$a6_proxy_dir/up.ready"
+start_a5_ca_proxy "$a6_px_port" "$a6_up_port" "$a6_proxy_dir/certs/ca.pem" \
+  "$a6_proxy_dir/certs/server.pem" "$a6_proxy_dir/certs/server.key" \
+  "$a6_px_ctrl" "$a6_px_stats" "$a6_px_log" \
+  "$a6_proxy_dir/px.out" "$a6_proxy_dir/px.err" "$a6_px_tok"
+a6_px_pid="$a5_proxy_pid"
+for _ in $(seq 1 40); do
+  curl -s --cacert "$a6_proxy_dir/certs/ca.pem" --max-time 1 "https://127.0.0.1:${a6_px_port}/dir" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+a6_authz_1="$(curl -s --cacert "$a6_proxy_dir/certs/ca.pem" --max-time 2 "https://127.0.0.1:${a6_px_port}/authz/1")"
+a6_authz_2="$(curl -s --cacert "$a6_proxy_dir/certs/ca.pem" --max-time 2 "https://127.0.0.1:${a6_px_port}/authz/1")"
+curl -s --cacert "$a6_proxy_dir/certs/ca.pem" --max-time 2 -X POST -d '{}' "https://127.0.0.1:${a6_px_port}/chal/1" >/dev/null
+kill "$a6_px_pid" "$a6_up_pid" 2>/dev/null || true
+wait "$a6_px_pid" "$a6_up_pid" 2>/dev/null || true
+a6_px_check="$(python3 - "$a6_authz_1" "$a6_authz_2" "$a6_px_stats" "$a6_px_tok" <<'PY'
+import datetime, json, os, stat, sys
+a1 = json.loads(sys.argv[1])
+a2 = json.loads(sys.argv[2])
+st = json.load(open(sys.argv[3]))
+tok_path = sys.argv[4]
+exp1 = datetime.datetime.strptime(a1["expires"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+now = datetime.datetime.now(datetime.timezone.utc)
+delta = (exp1 - now).total_seconds()
+mode = stat.S_IMODE(os.stat(tok_path).st_mode)
+tok_txt = open(tok_path).read().strip()
+ok = (
+    95 <= delta <= 118
+    and a2["expires"] == "2099-01-01T00:00:00Z"
+    and st["rewritten_authz_expires"] == 1
+    and mode == 0o600
+    and tok_txt == "alpn\talpha.a6.test\ttls-alpn-01\tmock-alpn-tok-xyz-123456"
+)
+print("ok" if ok else f"fail delta={delta:.1f} a2={a2['expires']} rw={st['rewritten_authz_expires']} mode={oct(mode)} tok={tok_txt!r}")
+PY
+)"
+assert_eq "a6 proxy expiry rewrite once and 0600 token capture" "$a6_px_check" "ok"
 
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

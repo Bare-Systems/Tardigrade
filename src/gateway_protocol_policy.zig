@@ -1,15 +1,18 @@
 const http = @import("http.zig");
 const edge_config = @import("edge_config.zig");
+const build_options = @import("build_options");
 
 pub fn listenerPolicyFromConfig(cfg: *const edge_config.EdgeConfig) http.negotiated_dispatch.ListenerProtocolPolicy {
+    const challenge_policy = http.acme.groups.parseChallengePolicy(cfg.tls_acme_challenges) catch http.acme.groups.ChallengePolicy{};
+    const test_hook_active = build_options.acme_tls_alpn_test_hook_enabled and cfg.tls_acme_test_tls_alpn_challenge.len > 0;
     return .{
         .http1_enabled = cfg.http1_enabled,
         .http2_enabled = cfg.http2_enabled,
         .allow_http1_without_alpn = cfg.tls_http1_no_alpn_fallback,
-        // #939: TLS-ALPN-01 is a native TCP TLS handshake (RFC 8737 S3),
-        // never QUIC/H3 -- gated on the same flag that wires the registry
-        // and credential provider in `edge_gateway.zig`.
-        .acme_tls_alpn_enabled = cfg.tls_acme_enabled,
+        // #939/#940: TLS-ALPN-01 is a native TCP TLS handshake (RFC 8737 S3),
+        // never QUIC/H3 -- enabled only when ACME is on AND either the operator
+        // configured `tls-alpn-01` or the test-only seeding hook is active.
+        .acme_tls_alpn_enabled = cfg.tls_acme_enabled and (challenge_policy.tls_alpn01 or test_hook_active),
     };
 }
 

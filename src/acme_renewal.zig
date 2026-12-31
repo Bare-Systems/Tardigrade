@@ -128,6 +128,11 @@ pub const Worker = struct {
     issue: IssueOptions,
     store: *NativeCredentialStore,
     challenge_store: *ChallengeStore,
+    /// Borrowed TLS-ALPN-01 challenge registry (#932/#940), required when
+    /// `challenge_policy.tls_alpn01` is true.
+    tls_alpn_registry: ?*acme.tls_alpn_challenges.Registry = null,
+    /// Permitted ACME challenge types and preference order (#940).
+    challenge_policy: acme.groups.ChallengePolicy = acme.groups.ChallengePolicy.defaultHttp01(),
     published: *PublishedHosts,
     /// Builds a publication snapshot from the currently live config rather
     /// than the startup-only manual cert/SNI mapping, so a renewal that
@@ -667,6 +672,8 @@ fn saveSuccessRecord(worker: *Worker, group: acme.groups.Group, now: i64) !void 
 fn issueGroup(worker: *Worker, client: *acme.client.Client, group: acme.groups.Group) !void {
     var issued = try acme.orders.obtain(worker.allocator, client, worker.challenge_store, group.slice(), .{
         .cancel = .{ .ctx = &worker.cancel, .checkFn = cancelCheck },
+        .challenge_policy = worker.challenge_policy,
+        .tls_alpn_registry = worker.tls_alpn_registry,
     });
     defer issued.deinit(worker.allocator);
 
@@ -1712,6 +1719,136 @@ test "runLoop: a per-group retry-record write failure applies a bounded floor in
     thread.join();
     joined = true;
     try testing.expect(!stopped.load(.acquire));
+}
+
+test "multi-SNI TLS-ALPN-01 (#940): two independent groups issue distinct certs via the ALPN registry with zero residue" {
+    const allocator = testing.allocator;
+    var dirs = try TestDirs.init(allocator);
+    defer dirs.deinit(allocator);
+
+    var ca = acme.fake_ca.FakeCa.init(allocator);
+    defer ca.deinit();
+    const now = compat.unixTimestamp();
+    var test_ca = try acme.test_cert_builder.TestCa.init(allocator, now - 3600, now + 365 * 24 * 3600);
+    defer test_ca.deinit(allocator);
+    ca.issued_chain_factory = .{ .ctx = @ptrCast(&test_ca), .makeFn = issueTestLeafForCsr };
+    ca.script.authz.no_http01 = true;
+    ca.script.authz.include_tls_alpn01 = true;
+    ca.script.new_order.expires_override = "2099-01-01T00:00:00Z";
+
+    var store = NativeCredentialStore.init(allocator);
+    defer store.deinit();
+    var challenge_store = ChallengeStore.init(allocator);
+    defer challenge_store.deinit();
+    var tls_alpn_registry = acme.tls_alpn_challenges.Registry.init(allocator);
+    defer tls_alpn_registry.deinit();
+    var published = PublishedHosts.init(allocator);
+    defer published.deinit();
+    const trust_anchors = try testTrustAnchors(allocator);
+    defer trust_anchors.release();
+
+    const groups = try acme.groups.parse("a.example.test;b.example.test");
+    var worker = newTestWorker(allocator, &dirs, groups, &store, &challenge_store, &published, trust_anchors);
+    worker.challenge_policy = try acme.groups.parseChallengePolicy("tls-alpn-01");
+    worker.tls_alpn_registry = &tls_alpn_registry;
+
+    const scheduled = try tick(&worker);
+    try testing.expect(scheduled.due[0] and scheduled.due[1]);
+    try attemptDueGroupsWithDialer(&worker, scheduled, ca.dialer());
+
+    try testing.expectEqual(@as(usize, 2), ca.countRequests(.POST, "/new-order"));
+    try testing.expectEqual(@as(usize, 0), ca.countRequests(.POST, "/authz/1/http-01"));
+    try testing.expectEqual(@as(usize, 1), ca.countRequests(.POST, "/authz/1/tls-alpn-01"));
+    try testing.expectEqual(@as(usize, 1), ca.countRequests(.POST, "/authz/2/tls-alpn-01"));
+    try testing.expectEqual(@as(usize, 0), tls_alpn_registry.slots.items.len);
+    try testing.expectEqual(@as(u32, 0), tls_alpn_registry.liveIdentities());
+    try testing.expect(published.isPublished("a.example.test"));
+    try testing.expect(published.isPublished("b.example.test"));
+    try testing.expect(!published.isPublished("unknown.example.test"));
+
+    // Verify each group's persisted committed generation is isolated under its own groupId.
+    var state = try acme.state.StateDir.open(dirs.state_dir);
+    defer state.close();
+    var id_a_buf: [acme.groups.group_id_len]u8 = undefined;
+    var id_b_buf: [acme.groups.group_id_len]u8 = undefined;
+    const id_a = acme.groups.groupId(&id_a_buf, &.{"a.example.test"});
+    const id_b = acme.groups.groupId(&id_b_buf, &.{"b.example.test"});
+    try testing.expect(!std.mem.eql(u8, id_a, id_b));
+
+    var loaded_a = (try acme.activate.loadCommitted(allocator, &state, id_a, &.{"a.example.test"}, now)).?;
+    defer loaded_a.deinit(allocator);
+    var loaded_b = (try acme.activate.loadCommitted(allocator, &state, id_b, &.{"b.example.test"}, now)).?;
+    defer loaded_b.deinit(allocator);
+    try testing.expect(!std.mem.eql(u8, loaded_a.chain_pem, loaded_b.chain_pem));
+}
+
+test "multi-SNI TLS-ALPN-01 (#940): unpermitted challenge offer records protocol failure class and missing registry records resource" {
+    const allocator = testing.allocator;
+    var dirs = try TestDirs.init(allocator);
+    defer dirs.deinit(allocator);
+
+    var ca = acme.fake_ca.FakeCa.init(allocator);
+    defer ca.deinit();
+    ca.script.authz.no_http01 = false;
+    ca.script.authz.include_tls_alpn01 = false;
+    ca.script.new_order.expires_override = "2099-01-01T00:00:00Z";
+
+    var store = NativeCredentialStore.init(allocator);
+    defer store.deinit();
+    var challenge_store = ChallengeStore.init(allocator);
+    defer challenge_store.deinit();
+    var tls_alpn_registry = acme.tls_alpn_challenges.Registry.init(allocator);
+    defer tls_alpn_registry.deinit();
+    var published = PublishedHosts.init(allocator);
+    defer published.deinit();
+    const trust_anchors = try testTrustAnchors(allocator);
+    defer trust_anchors.release();
+
+    const groups = try acme.groups.parse("no-offer.example.test");
+    var worker = newTestWorker(allocator, &dirs, groups, &store, &challenge_store, &published, trust_anchors);
+    worker.challenge_policy = try acme.groups.parseChallengePolicy("tls-alpn-01");
+    worker.tls_alpn_registry = &tls_alpn_registry;
+
+    const scheduled = try tick(&worker);
+    try testing.expect(scheduled.due[0]);
+    try attemptDueGroupsWithDialer(&worker, scheduled, ca.dialer());
+
+    var id_buf: [acme.groups.group_id_len]u8 = undefined;
+    const gid = acme.groups.groupId(&id_buf, &.{"no-offer.example.test"});
+    {
+        var state = try acme.state.StateDir.open(dirs.state_dir);
+        defer state.close();
+        var groups_dir = try state.openOrCreateSubdir(acme.activate.groups_dir_name);
+        defer groups_dir.close();
+        var group_dir = try groups_dir.openOrCreateSubdir(gid);
+        defer group_dir.close();
+        const record = (try acme.renewal_state.load(allocator, &group_dir)).?;
+        try testing.expectEqual(@as(u32, 1), record.failures);
+        try testing.expectEqual(acme.client.FailureClass.protocol, record.last_failure_class.?);
+    }
+
+    _ = try tick(&worker);
+    var statuses: [1]GroupStatus = undefined;
+    worker.snapshotStatus(&statuses);
+    try testing.expectEqual(acme.client.FailureClass.protocol, statuses[0].last_failure_class.?);
+    try testing.expectEqual(@as(usize, 0), tls_alpn_registry.slots.items.len);
+    try testing.expect(!published.isPublished("no-offer.example.test"));
+
+    // Verify missing local registry wiring classifies as .resource, never .transport.
+    ca.script.authz.no_http01 = true;
+    ca.script.authz.include_tls_alpn01 = true;
+    worker.tls_alpn_registry = null;
+    try attemptDueGroupsWithDialer(&worker, scheduled, ca.dialer());
+    {
+        var state = try acme.state.StateDir.open(dirs.state_dir);
+        defer state.close();
+        var groups_dir = try state.openOrCreateSubdir(acme.activate.groups_dir_name);
+        defer groups_dir.close();
+        var group_dir = try groups_dir.openOrCreateSubdir(gid);
+        defer group_dir.close();
+        const record = (try acme.renewal_state.load(allocator, &group_dir)).?;
+        try testing.expectEqual(acme.client.FailureClass.resource, record.last_failure_class.?);
+    }
 }
 
 test {

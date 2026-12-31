@@ -4,6 +4,22 @@ All notable user-facing changes to Tardigrade are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **Experimental multi-SNI ACME TLS-ALPN-01 (`acme-tls/1`) integration (#940 / #836).**
+  Behind `-Dacme-experimental` (general TLS profile only; still off by default
+  in release builds until #837), `TARDIGRADE_TLS_ACME_CHALLENGES` now accepts
+  `http-01`, `tls-alpn-01`, or both comma-separated in preference order without
+  duplicates, enforcing strict no-fallback outside the configured policy.
+  `src/acme/groups.zig` adds `ChallengeType`/`ChallengePolicy` and
+  defense-in-depth duplicate rejection; `src/acme/orders.zig` and
+  `src/acme_renewal.zig` drive binding-scoped RFC 8737 challenge activation and
+  cleanup via the existing native TCP TLS registry (never UDP/H3);
+  `src/edge_gateway.zig` skips binding the HTTP-01 listener when only
+  `tls-alpn-01` is configured without `https_redirect`; and
+  `scripts/interop/run-acme-local-ca.sh a6` adds real Pebble TLS-ALPN-01
+  multi-SNI interoperability verification.
+
 ### Changed
 
 - GitHub Actions now cache the complete Zig 0.16.0 distribution separately

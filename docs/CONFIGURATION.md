@@ -744,7 +744,7 @@ TLS stream capacity. Defaults are deterministic from native stream queue capacit
 | `TARDIGRADE_TLS_ACME_AGREE_TOS` | bool | `false` | Operator accepts the CA's terms of service. Required `true` when enabled; rejected if set without the opt-in. | (unset) |
 | `TARDIGRADE_TLS_ACME_STATE_DIR` | path | `""` | Durable ACME state root (alias: `TARDIGRADE_TLS_ACME_CERT_DIR`). Required when enabled. | (unset) |
 | `TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH` | path | `""` | Trust anchors for the ACME directory server only (empty = system bundle). Rejected if set without the opt-in. | (unset) |
-| `TARDIGRADE_TLS_ACME_CHALLENGES` | CSV | `http-01` | Only `http-01` is accepted. | (unset) |
+| `TARDIGRADE_TLS_ACME_CHALLENGES` | CSV | `http-01` | Experimental (`-Dacme-experimental`, general profile only): `http-01`, `tls-alpn-01`, or both comma-separated in preference order (`http-01,tls-alpn-01`, `tls-alpn-01,http-01`). Duplicates, uppercase, empty entries, and unsupported types (such as `dns-01`) are rejected. `tls-alpn-01` is native TCP TLS only (never UDP/HTTP/3). Single-mode configs never fall back to the other challenge type. | `TARDIGRADE_TLS_ACME_CHALLENGES=tls-alpn-01` |
 | `TARDIGRADE_TLS_ACME_EAB_KID`, `TARDIGRADE_TLS_ACME_EAB_HMAC_KEY_PATH` | | unset | Reserved for external account binding; setting either is a config error. | (unset) |
 | `TARDIGRADE_TLS_ACME_CERT_DIR` | path | `""` | Alias of `TARDIGRADE_TLS_ACME_STATE_DIR` (state directory). | `TARDIGRADE_TLS_ACME_CERT_DIR=/var/lib/tardigrade/acme` |
 | `TARDIGRADE_TLS_ACME_DIRECTORY_URL` | URL | `https://acme-v02.api.letsencrypt.org/directory` | ACME directory URL. | `TARDIGRADE_TLS_ACME_DIRECTORY_URL=https://acme-staging-v02.api.letsencrypt.org/directory` |
@@ -752,7 +752,7 @@ TLS stream capacity. Defaults are deterministic from native stream queue capacit
 | `TARDIGRADE_TLS_ACME_EMAIL` | email | `""` | ACME account email. | `TARDIGRADE_TLS_ACME_EMAIL=ops@example.com` |
 | `TARDIGRADE_TLS_ACME_ACCOUNT_KEY_PATH` | path | `""` | Optional pre-provisioned PEM P-256 account key (must exist, `0600`, owned by the runtime user); read only, never created. Empty uses `account.key` in the state directory. | `TARDIGRADE_TLS_ACME_ACCOUNT_KEY_PATH=/var/lib/tardigrade/acme/account.key` |
 | `TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY` | u32 days | `30` | Renewal trigger window. | `TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY=21` |
-| `TARDIGRADE_TLS_ACME_HTTP01_LISTEN` | `host:port` | `0.0.0.0:80` | Dedicated bounded HTTP-01 challenge listener (#881, docs/ACME_AUTOMATIC_HTTPS.md §8.0); must differ from the main listener. Startup-fixed (a reload that changes it is rejected). Bound before the privilege drop like the main listener, but not reachable yet: `tardi run` still refuses every ACME-enabled config. | `TARDIGRADE_TLS_ACME_HTTP01_LISTEN=127.0.0.1:8080` |
+| `TARDIGRADE_TLS_ACME_HTTP01_LISTEN` | `host:port` | `0.0.0.0:80` | Dedicated bounded HTTP-01 challenge listener (#881, docs/ACME_AUTOMATIC_HTTPS.md §8.0). Required to differ from the main listener whenever `http-01` or `TARDIGRADE_TLS_HTTPS_REDIRECT` is enabled; not bound in `tls-alpn-01`-only mode with redirect disabled. Startup-fixed (a reload that changes it is rejected). | `TARDIGRADE_TLS_ACME_HTTP01_LISTEN=127.0.0.1:8080` |
 
 ### HTTP/3 And QUIC
 

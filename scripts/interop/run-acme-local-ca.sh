@@ -111,12 +111,15 @@ a3_tardi_pid=""
 a3_tap_pid=""
 a4_issuer_pid=""
 a5_proxy_pid=""
+a6_tls_bridge_pid=""
 h3_evidence_status="not_applicable"
 h3_evidence_detail=""
 h3_evidence_a4_status="not_applicable"
 h3_evidence_a4_detail=""
 h3_evidence_a5_status="not_applicable"
 h3_evidence_a5_detail=""
+h3_evidence_a6_status="not_applicable"
+h3_evidence_a6_detail=""
 reset_cleanup_globals() {
   a3_work=""
   a3_pebble_name=""
@@ -125,12 +128,15 @@ reset_cleanup_globals() {
   a3_tap_pid=""
   a4_issuer_pid=""
   a5_proxy_pid=""
+  a6_tls_bridge_pid=""
   h3_evidence_status="not_applicable"
   h3_evidence_detail=""
   h3_evidence_a4_status="not_applicable"
   h3_evidence_a4_detail=""
   h3_evidence_a5_status="not_applicable"
   h3_evidence_a5_detail=""
+  h3_evidence_a6_status="not_applicable"
+  h3_evidence_a6_detail=""
 }
 set_mode_h3_evidence() {
   local submode="$1" status="$2" detail="$3"
@@ -145,6 +151,10 @@ set_mode_h3_evidence() {
       h3_evidence_a5_status="$status"
       h3_evidence_a5_detail="$detail"
       ;;
+    a6)
+      h3_evidence_a6_status="$status"
+      h3_evidence_a6_detail="$detail"
+      ;;
   esac
 }
 cleanup() {
@@ -152,6 +162,7 @@ cleanup() {
   [ -n "${a3_tardi_pid:-}" ] && kill "$a3_tardi_pid" 2>/dev/null
   [ -n "${a3_tap_pid:-}" ] && kill "$a3_tap_pid" 2>/dev/null
   [ -n "${a5_proxy_pid:-}" ] && kill "$a5_proxy_pid" 2>/dev/null
+  [ -n "${a6_tls_bridge_pid:-}" ] && kill "$a6_tls_bridge_pid" 2>/dev/null
   [ -n "${a3_extract_name:-}" ] && docker rm -f "$a3_extract_name" >/dev/null 2>&1
   [ -n "${a3_pebble_name:-}" ] && docker rm -f "$a3_pebble_name" >/dev/null 2>&1
   wait 2>/dev/null
@@ -165,7 +176,7 @@ cleanup() {
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         base="${entry##*/}"
         case "$base" in
-          build.log | a3.conf | a4.conf | a5.conf) ;;
+          build.log | a3.conf | a4.conf | a5.conf | a6.conf) ;;
           *) rm -rf -- "$entry" ;;
         esac
       done
@@ -217,9 +228,9 @@ write_results() {
   local top_h3_detail="$h3_evidence_detail"
   if [ "$mode" = "all" ]; then
     local combined_h3=""
-    combined_h3="$(python3 - "$h3_evidence_a4_status" "$h3_evidence_a4_detail" "$h3_evidence_a5_status" "$h3_evidence_a5_detail" <<'PY'
+    combined_h3="$(python3 - "$h3_evidence_a4_status" "$h3_evidence_a4_detail" "$h3_evidence_a5_status" "$h3_evidence_a5_detail" "$h3_evidence_a6_status" "$h3_evidence_a6_detail" <<'PY'
 import json, sys
-a4_s, a4_d, a5_s, a5_d = sys.argv[1:5]
+a4_s, a4_d, a5_s, a5_d, a6_s, a6_d = sys.argv[1:7]
 priority = (
     "failed",
     "missing_required",
@@ -227,15 +238,16 @@ priority = (
     "unavailable_no_h3_curl",
     "not_applicable",
 )
+statuses = (a4_s, a5_s, a6_s)
 status = "verified"
 for cand in priority:
-    if cand in (a4_s, a5_s):
+    if cand in statuses:
         status = cand
         break
-if a4_s == a5_s and a4_d == a5_d:
+if a4_s == a5_s == a6_s and a4_d == a5_d == a6_d:
     detail = a4_d
 else:
-    detail = f"a4={a4_s} ({a4_d}); a5={a5_s} ({a5_d})"
+    detail = f"a4={a4_s} ({a4_d}); a5={a5_s} ({a5_d}); a6={a6_s} ({a6_d})"
 print(json.dumps({"status": status, "detail": detail}))
 PY
 )"
@@ -260,9 +272,12 @@ PY
       printf '    "a4": {"status": %s, "detail": %s},\n' \
         "$(printf '%s' "$h3_evidence_a4_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
         "$(printf '%s' "$h3_evidence_a4_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
-      printf '    "a5": {"status": %s, "detail": %s}\n' \
+      printf '    "a5": {"status": %s, "detail": %s},\n' \
         "$(printf '%s' "$h3_evidence_a5_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
         "$(printf '%s' "$h3_evidence_a5_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+      printf '    "a6": {"status": %s, "detail": %s}\n' \
+        "$(printf '%s' "$h3_evidence_a6_status" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+        "$(printf '%s' "$h3_evidence_a6_detail" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
       printf '  },\n'
     fi
     printf '  "pass": %d,\n' "$pass"
@@ -1742,12 +1757,20 @@ PY
   return 1
 }
 
-# Verify a TCP connection succeeds and a TLS handshake for a given SNI
+# Verify a TCP connection succeeds and a TLS handshake for a given SNI/ALPN
 # explicitly fails closed without presenting a certificate (rejects closed
 # port, timeout, signal termination, exec error, grep error, and ambiguous
-# silence). Value-free diagnostics only.
+# silence). Empty `sni` uses `-noservername`. Pass an explicit empty `alpn`
+# (6th arg set to "") to omit `-alpn`; omitting the 6th arg defaults to
+# `http/1.1` for backward compatibility. Value-free diagnostics only.
+# Usage: check_no_cert_presented <name> <port> <sni> <out> <err> [alpn] [proto_flag]
 check_no_cert_presented() {
   local check_name="$1" port="$2" sni="$3" out_file="$4" err_file="$5"
+  local alpn="http/1.1"
+  if [ "$#" -ge 6 ]; then
+    alpn="$6"
+  fi
+  local proto_flag="${7:-}"
   if ! python3 - "$port" <<'PY' 2>/dev/null
 import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3)
@@ -1757,9 +1780,15 @@ PY
     bad "$check_name" "tcp_connect_failed"
     return 1
   fi
+  local -a sni_args=(-noservername)
+  [ -n "$sni" ] && sni_args=(-servername "$sni")
+  local -a alpn_args=()
+  [ -n "$alpn" ] && alpn_args=(-alpn "$alpn")
+  local -a proto_args=()
+  [ -n "$proto_flag" ] && proto_args=("$proto_flag")
   local s_rc=0
-  with_timeout 8 openssl s_client -connect "127.0.0.1:${port}" -servername "$sni" \
-    -alpn http/1.1 </dev/null >"$out_file" 2>"$err_file" || s_rc=$?
+  with_timeout 8 openssl s_client "${proto_args[@]+"${proto_args[@]}"}" -connect "127.0.0.1:${port}" "${sni_args[@]}" \
+    "${alpn_args[@]+"${alpn_args[@]}"}" </dev/null >"$out_file" 2>"$err_file" || s_rc=$?
   if [ "$s_rc" -eq 124 ]; then
     bad "$check_name" "openssl_timeout (rc=$s_rc)"
     return 1
@@ -1796,6 +1825,57 @@ PY
   fi
   bad "$check_name" "rejection_scan_error (rc=$s_rc)"
   return 1
+}
+
+# Verify a mixed-ALPN ClientHello negotiates the expected ordinary ALPN,
+# passes chain + hostname verification, and serves the expected leaf
+# fingerprint (never a temporary challenge certificate).
+# Usage: check_mixed_alpn_negotiates <name> <port> <sni> <ca_file> <want_alpn> <offer_alpn> <want_fp> <out> <err>
+check_mixed_alpn_negotiates() {
+  local check_name="$1" port="$2" sni="$3" ca_file="$4" want_alpn="$5" offer_alpn="$6" want_fp="$7" out_file="$8" err_file="$9"
+  if ! python3 - "$port" <<'PY' 2>/dev/null
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3)
+s.close()
+PY
+  then
+    bad "$check_name" "tcp_connect_failed"
+    return 1
+  fi
+  local s_rc=0
+  with_timeout 8 openssl s_client -tls1_3 -connect "127.0.0.1:${port}" \
+    -servername "$sni" -alpn "$offer_alpn" \
+    -CAfile "$ca_file" -verify_hostname "$sni" -verify_return_error \
+    </dev/null >"$out_file" 2>"$err_file" || s_rc=$?
+  if [ "$s_rc" -eq 124 ]; then
+    bad "$check_name" "openssl_timeout (rc=$s_rc)"
+    return 1
+  fi
+  if [ "$s_rc" -eq 126 ] || [ "$s_rc" -eq 127 ] || [ "$s_rc" -ge 128 ]; then
+    bad "$check_name" "openssl_exec_or_signal (rc=$s_rc)"
+    return 1
+  fi
+  if [ "$s_rc" -ne 0 ]; then
+    bad "$check_name" "handshake_failed (rc=$s_rc)"
+    return 1
+  fi
+  if ! grep -q "^ALPN protocol: ${want_alpn}$" "$out_file" 2>/dev/null; then
+    local got_alpn=""
+    got_alpn="$(awk -F': ' '/^ALPN protocol: /{print $2; exit}' "$out_file" 2>/dev/null || echo "")"
+    bad "$check_name" "unexpected_alpn (got=${got_alpn:-none} want=${want_alpn})"
+    return 1
+  fi
+  if [ -n "$want_fp" ]; then
+    local got_fp="" want_norm=""
+    want_norm="$(printf '%s' "$want_fp" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+    got_fp="$(openssl x509 -in "$out_file" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+    if [ -z "$got_fp" ] || [ "$got_fp" != "$want_norm" ]; then
+      bad "$check_name" "unexpected_leaf_fingerprint"
+      return 1
+    fi
+  fi
+  ok "$check_name"
+  return 0
 }
 
 # Verify a rejected startup/config validation exited with the expected normal
@@ -3734,6 +3814,11 @@ PY
   fi
 
   # Capture stage 1 /status/metrics (gen1 live).
+  # Sample gen1 leaf keys before any later rotation can prune older generations.
+  local gen1_a_key_sample="" gen1_b_key_sample=""
+  gen1_a_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid1/generations/$gen1_a/leaf.key" || true)"
+  gen1_b_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid2/generations/$gen1_b/leaf.key" || true)"
+
   local metrics_code=""
   metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
     --max-time 5 -o "$work/metrics-gen1.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
@@ -4320,10 +4405,13 @@ PY
 }
 
 ensure_tardi_a5_bin() {
-  local work="$1"
+  local work="$1" label="${2:-a5}"
   local bin="${TARDI_A5_BIN:-$tardi}"
   local need_build=0
-  if [ -n "${TARDI_A5_BIN:-}" ]; then
+  if [ "$label" = "a6" ] && [ -n "${TARDI_A6_BIN:-}" ]; then
+    bin="$TARDI_A6_BIN"
+    need_build=0
+  elif [ -n "${TARDI_A5_BIN:-}" ]; then
     need_build=0
   elif [ -n "${TARDI_BIN:-}" ]; then
     need_build=0
@@ -4336,12 +4424,12 @@ ensure_tardi_a5_bin() {
       build_cmd=("$root/scripts/zig-build")
     fi
     if ! (cd "$root" && with_timeout 180 "${build_cmd[@]}" -Dacme-experimental -Dacme-renewal-test-hook) >"$work/build.log" 2>&1; then
-      bad "a5: prerequisites" "bounded experimental+renewal-hook build failed or timed out; $(log_summary build_log "$work/build.log")"
+      bad "$label: prerequisites" "bounded experimental+renewal-hook build failed or timed out; $(log_summary build_log "$work/build.log")"
       return 1
     fi
   fi
   if [ ! -x "$bin" ]; then
-    bad "a5: prerequisites" "gateway binary not found/executable at $bin -- build with: ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook"
+    bad "$label: prerequisites" "gateway binary not found/executable at $bin -- build with: ./scripts/zig-build -Dacme-experimental -Dacme-renewal-test-hook"
     return 1
   fi
   local head_sha version_out
@@ -4350,11 +4438,11 @@ ensure_tardi_a5_bin() {
   case "$version_out" in
     *"commit=${head_sha}"*"acme-experimental=true"*"acme-renewal-test-hook=true"*) ;;
     *)
-      bad "a5: prerequisites" "gateway binary does not prove it was built from commit=${head_sha} with -Dacme-experimental -Dacme-renewal-test-hook (version output length=${#version_out})"
+      bad "$label: prerequisites" "gateway binary does not prove it was built from commit=${head_sha} with -Dacme-experimental -Dacme-renewal-test-hook (version output length=${#version_out})"
       return 1
       ;;
   esac
-  ok "a5: the gateway binary under test is independently confirmed built from this commit with -Dacme-experimental -Dacme-renewal-test-hook"
+  ok "$label: the gateway binary under test is independently confirmed built from this commit with -Dacme-experimental -Dacme-renewal-test-hook"
   return 0
 }
 
@@ -4379,10 +4467,11 @@ start_a5_ca_proxy() {
   local listen_port="$1" upstream_port="$2" upstream_ca="$3"
   local server_cert="$4" server_key="$5"
   local ctrl_path="$6" stats_path="$7" log_path="$8" out_path="$9" err_path="${10}"
+  local token_log_path="${11:-}"
   python3 - "$listen_port" "$upstream_port" "$upstream_ca" \
-    "$server_cert" "$server_key" "$ctrl_path" "$stats_path" "$log_path" \
+    "$server_cert" "$server_key" "$ctrl_path" "$stats_path" "$log_path" "$token_log_path" \
     >"$out_path" 2>"$err_path" <<'PY' &
-import base64, http.client, json, os, socket, ssl, sys, threading, urllib.parse
+import base64, datetime, http.client, json, os, socket, ssl, sys, threading, urllib.parse
 
 (
     listen_port,
@@ -4393,7 +4482,8 @@ import base64, http.client, json, os, socket, ssl, sys, threading, urllib.parse
     ctrl_path,
     stats_path,
     log_path,
-) = sys.argv[1:9]
+    token_log_path,
+) = sys.argv[1:10]
 listen_port = int(listen_port)
 upstream_port = int(upstream_port)
 
@@ -4403,11 +4493,35 @@ stats = {
     "new_order_posts": 0,
     "rate_limited_posts": 0,
     "outage_attempts": 0,
+    "corrupt_cert_responses": 0,
+    "rewritten_authz_expires": 0,
+    "last_rewritten_expires_epoch": 0,
+    "last_rewritten_expires_real_epoch": 0,
+    "challenge_ack_total": 0,
+    "challenge_acks": {},
     "active_new_orders": 0,
     "max_concurrent_new_orders": 0,
     "new_order_path": "",
 }
+challenge_url_map = {}
+rewritten_authz_paths = set()
 nonce_seq = {"n": 0}
+
+
+def append_token_sample(run_tag, host, ch_type, token):
+    if not token_log_path or not token or not ch_type or not host:
+        return
+    tag = str(run_tag or "default").replace("\t", "_").replace("\n", "_")
+    h = str(host).replace("\t", "_").replace("\n", "_")
+    t = str(ch_type).replace("\t", "_").replace("\n", "_")
+    tok = str(token).replace("\t", "").replace("\n", "")
+    line = f"{tag}\t{h}\t{t}\t{tok}\n".encode("utf-8")
+    fd = os.open(token_log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line)
+    finally:
+        os.close(fd)
 
 
 def write_stats():
@@ -4537,6 +4651,12 @@ def handle_client(raw_sock):
                 stats["active_new_orders"] += 1
                 if stats["active_new_orders"] > stats["max_concurrent_new_orders"]:
                     stats["max_concurrent_new_orders"] = stats["active_new_orders"]
+            if method == "POST" and path in challenge_url_map:
+                c_host, c_type, c_token = challenge_url_map[path]
+                c_key = f"{c_host}:{c_type}"
+                stats["challenge_ack_total"] += 1
+                stats["challenge_acks"][c_key] = stats["challenge_acks"].get(c_key, 0) + 1
+                append_token_sample(ctrl.get("run_tag", "default"), c_host, c_type, c_token)
             write_stats()
 
         if is_new_order and mode == "rate_limit":
@@ -4590,6 +4710,93 @@ def handle_client(raw_sock):
                 except Exception:
                     pass
             resp_body = resp_body.replace(old_prefix, new_prefix)
+            ctype = ""
+            for k, v in resp_headers:
+                if k.lower() == "content-type":
+                    ctype = v.lower()
+                    break
+            if mode == "corrupt_cert" and resp.status == 200 and (
+                "application/pem-certificate-chain" in ctype or "application/pkix-cert" in ctype
+            ):
+                resp_body = (
+                    b"-----BEGIN CERTIFICATE-----\n"
+                    b"INVALID-CORRUPT-A6-TEST-CERT\n"
+                    b"-----END CERTIFICATE-----\n"
+                )
+                with lock:
+                    stats["corrupt_cert_responses"] += 1
+                    write_stats()
+                    log_line(f"{method} {path} 200 corrupt_cert_injected")
+            elif resp.status == 200 and "application/json" in ctype and b'"challenges"' in resp_body:
+                try:
+                    authz_obj = json.loads(resp_body.decode("utf-8"))
+                    ident = authz_obj.get("identifier") if isinstance(authz_obj, dict) else None
+                    chals = authz_obj.get("challenges") if isinstance(authz_obj, dict) else None
+                    host_val = ident.get("value", "") if isinstance(ident, dict) else ""
+                    if isinstance(host_val, str) and host_val and isinstance(chals, list):
+                        strip_map = ctrl.get("strip_challenges_by_host") or {}
+                        strip_types = strip_map.get(host_val, [])
+                        if isinstance(strip_types, str):
+                            strip_types = [strip_types]
+                        strip_set = set(strip_types)
+                        filtered = []
+                        authz_mutated = False
+                        did_rewrite = False
+                        exp_in_s = ctrl.get("rewrite_authz_expires_in_s", 0)
+                        exp_host = str(ctrl.get("rewrite_authz_expires_host", "")).lower()
+                        exp_offset_s = ctrl.get("rewrite_authz_expires_offset_s", 0)
+                        with lock:
+                            for ch in chals:
+                                if not isinstance(ch, dict):
+                                    filtered.append(ch)
+                                    continue
+                                ch_type = ch.get("type", "")
+                                ch_url = ch.get("url", "")
+                                ch_token = ch.get("token", "")
+                                if isinstance(ch_url, str) and ch_url:
+                                    ch_path = urllib.parse.urlparse(ch_url).path
+                                    if ch_path and isinstance(ch_type, str):
+                                        challenge_url_map[ch_path] = (
+                                            host_val,
+                                            ch_type,
+                                            ch_token if isinstance(ch_token, str) else "",
+                                        )
+                                if ch_type in strip_set:
+                                    continue
+                                filtered.append(ch)
+                            if (
+                                isinstance(exp_in_s, int)
+                                and not isinstance(exp_in_s, bool)
+                                and exp_in_s > 0
+                                and authz_obj.get("status") == "pending"
+                                and path not in rewritten_authz_paths
+                                and (not exp_host or host_val.lower() == exp_host)
+                            ):
+                                off_s = exp_offset_s if isinstance(exp_offset_s, int) and not isinstance(exp_offset_s, bool) else 0
+                                real_target = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=exp_in_s)
+                                target = real_target + datetime.timedelta(seconds=off_s)
+                                authz_obj["expires"] = target.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                rewritten_authz_paths.add(path)
+                                stats["rewritten_authz_expires"] += 1
+                                stats["last_rewritten_expires_epoch"] = int(target.timestamp())
+                                stats["last_rewritten_expires_real_epoch"] = int(real_target.timestamp())
+                                write_stats()
+                                authz_mutated = True
+                                did_rewrite = True
+                        if len(filtered) != len(chals):
+                            authz_obj["challenges"] = filtered
+                            authz_mutated = True
+                        if authz_mutated:
+                            resp_body = json.dumps(authz_obj).encode("utf-8")
+                            with lock:
+                                notes = []
+                                if len(filtered) != len(chals):
+                                    notes.append(f"stripped_challenges={','.join(sorted(strip_set))}")
+                                if did_rewrite:
+                                    notes.append(f"rewritten_expires_in_s={exp_in_s}")
+                                log_line(f"{method} {path} 200 {' '.join(notes)}")
+                except Exception:
+                    pass
             with lock:
                 log_line(f"{method} {path} {resp.status}")
             send_http_response(tls_conn, resp.status, resp.reason or "OK", resp_headers, resp_body)
@@ -5529,6 +5736,11 @@ CONF
 
   local now_real=""
   now_real="$(date +%s)"
+  # Sample gen1 leaf keys before any later rotation can prune older generations.
+  local gen1_a_key_sample="" gen1_b_key_sample=""
+  gen1_a_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid1/generations/$gen1_a/leaf.key" || true)"
+  gen1_b_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid2/generations/$gen1_b/leaf.key" || true)"
+
   local metrics_code=""
   metrics_code="$(curl -s --cacert "$work/pebble-issuing-root.pem" --resolve "${h1}:${main_port}:127.0.0.1" \
     --max-time 5 -o "$work/metrics-a.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
@@ -5897,7 +6109,1502 @@ CONF
     "${a5_secrets[@]}" \
     -- "${all_a5_logs[@]}"
 }
-run_a6() { skip_mode "a6: TLS-ALPN-01 interoperability" "not available: #938/#939/#940 (RFC 8737 challenge certs and ClientHello selector) have not landed yet"; }
+# Raw TCP forwarder in front of the real shipping TLS listener so Pebble inside
+# Docker can negotiate TLS 1.3 + SNI + exclusive acme-tls/1 directly against
+# `tardi run` on Linux Docker bridges without mutating any TLS bytes.
+# Reads only enough of the initial TLS ClientHello record to inspect SNI for
+# bounded hold/drop barriers, then forwards the exact unmodified bytes.
+start_a6_tcp_bridge() {
+  local listen_host="$1" listen_port="$2" backend_port_file="$3" ctrl_file="$4" stats_file="$5" log_out="$6" log_err="$7"
+  python3 - "$listen_host" "$listen_port" "$backend_port_file" "$ctrl_file" "$stats_file" >"$log_out" 2>"$log_err" <<'PY' &
+import json, os, socket, struct, sys, threading, time
+
+listen_host, listen_port, backend_port_file, ctrl_file, stats_file = (
+    sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+)
+
+lock = threading.Lock()
+cond = threading.Condition(lock)
+round_states = {}
+stats = {
+    "total_connections": 0,
+    "held_connections": 0,
+    "dropped_connections": 0,
+    "active_connections": 0,
+    "max_concurrent_connections": 0,
+    "last_sni": "",
+}
+
+
+def atomic_write(path, content):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+def write_stats():
+    atomic_write(stats_file, json.dumps(stats))
+
+
+def read_ctrl():
+    try:
+        with open(ctrl_file) as f:
+            return json.load(f)
+    except Exception:
+        return {"mode": "pass", "round": 0}
+
+
+def parse_client_hello_sni(data):
+    try:
+        if len(data) < 5 or data[0] != 0x16:
+            return ""
+        rec_len = struct.unpack("!H", data[3:5])[0]
+        hs = data[5 : 5 + rec_len]
+        if len(hs) < 42 or hs[0] != 0x01:
+            return ""
+        pos = 4 + 2 + 32  # type+len + legacy_version + random
+        sid_len = hs[pos]
+        pos += 1 + sid_len
+        if pos + 2 > len(hs):
+            return ""
+        cs_len = struct.unpack("!H", hs[pos : pos + 2])[0]
+        pos += 2 + cs_len
+        if pos + 1 > len(hs):
+            return ""
+        cm_len = hs[pos]
+        pos += 1 + cm_len
+        if pos + 2 > len(hs):
+            return ""
+        ext_total = struct.unpack("!H", hs[pos : pos + 2])[0]
+        pos += 2
+        end = min(len(hs), pos + ext_total)
+        while pos + 4 <= end:
+            ext_type, ext_len = struct.unpack("!HH", hs[pos : pos + 4])
+            pos += 4
+            ext_data = hs[pos : pos + ext_len]
+            pos += ext_len
+            if ext_type == 0x0000 and len(ext_data) >= 5:
+                list_len = struct.unpack("!H", ext_data[0:2])[0]
+                ep = 2
+                eend = min(len(ext_data), 2 + list_len)
+                while ep + 3 <= eend:
+                    name_type = ext_data[ep]
+                    name_len = struct.unpack("!H", ext_data[ep + 1 : ep + 3])[0]
+                    ep += 3
+                    if name_type == 0 and ep + name_len <= eend:
+                        return ext_data[ep : ep + name_len].decode("ascii", errors="ignore").lower()
+                    ep += name_len
+    except Exception:
+        pass
+    return ""
+
+
+def read_initial_record(client):
+    client.settimeout(3.0)
+    buf = b""
+    try:
+        while len(buf) < 5:
+            chunk = client.recv(5 - len(buf))
+            if not chunk:
+                return buf
+            buf += chunk
+        if buf[0] == 0x16:
+            rec_len = struct.unpack("!H", buf[3:5])[0]
+            if 0 < rec_len <= 16384:
+                want = 5 + rec_len
+                while len(buf) < want:
+                    chunk = client.recv(min(4096, want - len(buf)))
+                    if not chunk:
+                        break
+                    buf += chunk
+    except OSError:
+        pass
+    finally:
+        client.settimeout(None)
+    return buf
+
+
+def wait_hold_barrier(ctrl, sni):
+    rnd = ctrl.get("round", 0)
+    ready_p = ctrl.get("ready_path", "")
+    release_p = ctrl.get("release_path", "")
+    timeout_p = ctrl.get("timeout_path", "")
+    timeout_s = float(ctrl.get("hold_timeout_s", 20.0))
+    with cond:
+        st = round_states.get(rnd)
+        if st is None:
+            st = {"phase": "holding", "deadline": time.monotonic() + timeout_s}
+            round_states[rnd] = st
+            stats["held_connections"] += 1
+            write_stats()
+            if ready_p:
+                atomic_write(ready_p, json.dumps({"host": sni, "round": rnd}))
+            cond.notify_all()
+        if st["phase"] == "released":
+            return True
+        if st["phase"] == "timed_out":
+            return False
+        while st["phase"] == "holding":
+            remaining = st["deadline"] - time.monotonic()
+            if remaining <= 0:
+                st["phase"] = "timed_out"
+                if timeout_p:
+                    atomic_write(timeout_p, "hold_timeout\n")
+                cond.notify_all()
+                return False
+            if release_p and os.path.exists(release_p):
+                st["phase"] = "released"
+                cond.notify_all()
+                return True
+            cond.wait(timeout=min(0.02, remaining))
+        return st["phase"] == "released"
+
+
+def pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def handle(client):
+    backend = None
+    with lock:
+        stats["total_connections"] += 1
+        stats["active_connections"] += 1
+        if stats["active_connections"] > stats["max_concurrent_connections"]:
+            stats["max_concurrent_connections"] = stats["active_connections"]
+        write_stats()
+    try:
+        initial = read_initial_record(client)
+        sni = parse_client_hello_sni(initial)
+        if sni:
+            with lock:
+                stats["last_sni"] = sni
+                write_stats()
+        ctrl = read_ctrl()
+        mode = ctrl.get("mode", "pass")
+        hold_host = str(ctrl.get("hold_host", "")).lower()
+        if mode == "drop" and (not hold_host or sni == hold_host):
+            with lock:
+                stats["dropped_connections"] += 1
+                write_stats()
+            return
+        if mode == "hold" and (not hold_host or sni == hold_host):
+            if not wait_hold_barrier(ctrl, sni):
+                with lock:
+                    stats["dropped_connections"] += 1
+                    write_stats()
+                return
+        with open(backend_port_file, "r") as f:
+            bport = int(f.read().strip())
+        backend = socket.create_connection(("127.0.0.1", bport), timeout=5)
+        if initial:
+            backend.sendall(initial)
+        t1 = threading.Thread(target=pipe, args=(client, backend), daemon=True)
+        t2 = threading.Thread(target=pipe, args=(backend, client), daemon=True)
+        t1.start(); t2.start()
+        t1.join(timeout=20); t2.join(timeout=20)
+    except OSError:
+        pass
+    finally:
+        with lock:
+            stats["active_connections"] = max(0, stats["active_connections"] - 1)
+            write_stats()
+        for s in (client, backend):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+write_stats()
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((listen_host, listen_port))
+srv.listen(64)
+srv.settimeout(0.5)
+while True:
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+PY
+  a6_tls_bridge_pid=$!
+}
+
+a6_group_id() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+names = sorted(n.strip() for n in sys.argv[1].split(",") if n.strip())
+print(hashlib.sha256(",".join(names).encode("utf-8")).hexdigest()[:32])
+PY
+}
+
+a6_wait_for_cert() {
+  local state_dir="$1" gid="$2" timeout_s="${3:-45}"
+  local cur_file="$state_dir/groups/$gid/current"
+  local deadline=$((SECONDS + timeout_s))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -s "$cur_file" ]; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+a6_wait_for_gen_change() {
+  local state_dir="$1" gid="$2" old_gen="$3" timeout_s="${4:-60}"
+  local cur_file="$state_dir/groups/$gid/current"
+  local deadline=$((SECONDS + timeout_s))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -s "$cur_file" ]; then
+      local cur_gen=""
+      cur_gen="$(read_current_generation_id "$cur_file" 2>/dev/null || echo "")"
+      if [ -n "$cur_gen" ] && [ "$cur_gen" != "$old_gen" ]; then
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+a6_wait_for_file() {
+  local path="$1" timeout_s="${2:-45}"
+  local deadline=$((SECONDS + timeout_s))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -s "$path" ]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+a6_proxy_challenge_ack_count() {
+  local stats_path="$1" key="$2"
+  python3 - "$stats_path" "$key" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    acks = d.get("challenge_acks", {})
+    v = acks.get(sys.argv[2], 0)
+    print(v if isinstance(v, int) and not isinstance(v, bool) else 0)
+except Exception:
+    print(0)
+PY
+}
+
+# Parse a DER-encoded X.509 certificate's extensions and verify RFC 8737:
+#   - exact single DNS SAN == expected_host
+#   - id-pe-acmeIdentifier (1.3.6.1.5.5.7.1.31) present, CRITICAL, DER OCTET STRING len 32
+# Prints the 64-char lowercase hex SHA-256 acmeIdentifier digest on stdout.
+a6_verify_challenge_cert_der() {
+  local der_path="$1" expected_host="$2"
+  python3 - "$der_path" "$expected_host" <<'PY'
+import sys
+
+der_path, want_host = sys.argv[1], sys.argv[2].lower()
+data = open(der_path, "rb").read()
+
+def read_tlv(buf, pos):
+    if pos >= len(buf):
+        raise ValueError("eof")
+    tag = buf[pos]
+    pos += 1
+    if pos >= len(buf):
+        raise ValueError("len_eof")
+    lb = buf[pos]
+    pos += 1
+    if lb & 0x80:
+        nbytes = lb & 0x7F
+        if nbytes == 0 or pos + nbytes > len(buf):
+            raise ValueError("bad_len")
+        length = int.from_bytes(buf[pos : pos + nbytes], "big")
+        pos += nbytes
+    else:
+        length = lb
+    end = pos + length
+    if end > len(buf):
+        raise ValueError("trunc")
+    return tag, pos, end, buf[pos:end]
+
+def decode_oid(raw):
+    if not raw:
+        raise ValueError("empty_oid")
+    out = [raw[0] // 40, raw[0] % 40]
+    val = 0
+    for b in raw[1:]:
+        val = (val << 7) | (b & 0x7F)
+        if not (b & 0x80):
+            out.append(val)
+            val = 0
+    return ".".join(str(x) for x in out)
+
+# Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+tag, p, end, _ = read_tlv(data, 0)
+assert tag == 0x30, "not_seq"
+tag, tp, tend, _ = read_tlv(data, p)
+assert tag == 0x30, "tbs_not_seq"
+
+pos = tp
+extensions_raw = None
+while pos < tend:
+    t, vp, vend, v = read_tlv(data, pos)
+    if t == 0xA3:  # [3] EXPLICIT Extensions
+        et, _, _, ev = read_tlv(v, 0)
+        assert et == 0x30, "exts_not_seq"
+        extensions_raw = ev
+    pos = vend
+assert extensions_raw is not None, "no_extensions"
+
+san_dns = []
+acme_id_found = False
+acme_id_critical = False
+acme_id_hex = ""
+epos = 0
+while epos < len(extensions_raw):
+    et, vp, vend, ev = read_tlv(extensions_raw, epos)
+    epos = vend
+    assert et == 0x30, "ext_not_seq"
+    p2 = 0
+    ot, _, p2, oid_raw = read_tlv(ev, p2)
+    assert ot == 0x06, "oid_tag"
+    oid = decode_oid(oid_raw)
+    critical = False
+    nt, _, p2_next, nv = read_tlv(ev, p2)
+    if nt == 0x01:  # BOOLEAN critical
+        critical = (len(nv) == 1 and nv[0] != 0)
+        p2 = p2_next
+        nt, _, p2_next, nv = read_tlv(ev, p2)
+    assert nt == 0x04, "extnValue_not_octet_string"
+    if oid == "2.5.29.17":  # subjectAltName
+        gt, _, _, gv = read_tlv(nv, 0)
+        assert gt == 0x30, "san_not_seq"
+        sp = 0
+        while sp < len(gv):
+            gnt, _, sp, gnv = read_tlv(gv, sp)
+            if gnt == 0x82:  # dNSName
+                san_dns.append(gnv.decode("ascii").lower())
+            else:
+                raise AssertionError(f"unexpected_san_type_{gnt:#x}")
+    elif oid == "1.3.6.1.5.5.7.1.31":  # id-pe-acmeIdentifier
+        assert not acme_id_found, "duplicate_acme_id"
+        acme_id_found = True
+        acme_id_critical = critical
+        at, _, _, av = read_tlv(nv, 0)
+        assert at == 0x04 and len(av) == 32, f"bad_acme_id_octet_len_{len(av)}"
+        acme_id_hex = av.hex()
+
+assert san_dns == [want_host], f"san_mismatch:{san_dns}"
+assert acme_id_found, "missing_acme_id"
+assert acme_id_critical, "acme_id_not_critical"
+print(acme_id_hex)
+PY
+}
+
+# Fetch the live RFC 8737 challenge cert over exclusive acme-tls/1, validate
+# ALPN, single DNS SAN, and critical 32-byte acmeIdentifier extension.
+# Writes PEM to cert_pem_out, prints "<fp_hex>\t<acme_id_hex>" on stdout.
+a6_probe_active_challenge_cert() {
+  local port="$1" host="$2" out_prefix="$3"
+  local s_rc=0
+  with_timeout 6 openssl s_client -tls1_3 -connect "127.0.0.1:${port}" \
+    -servername "$host" -alpn acme-tls/1 \
+    </dev/null >"${out_prefix}.raw" 2>"${out_prefix}.err" || s_rc=$?
+  # Note: self-signed challenge cert returns nonzero verify status unless we
+  # check ALPN + cert extraction explicitly; reject timeout/exec/signal.
+  if [ "$s_rc" -eq 124 ] || [ "$s_rc" -eq 126 ] || [ "$s_rc" -eq 127 ] || [ "$s_rc" -ge 128 ]; then
+    return 1
+  fi
+  grep -q "^ALPN protocol: acme-tls/1$" "${out_prefix}.raw" 2>/dev/null || return 1
+  openssl x509 -in "${out_prefix}.raw" -out "${out_prefix}.pem" 2>/dev/null || return 1
+  openssl x509 -in "${out_prefix}.pem" -outform DER -out "${out_prefix}.der" 2>/dev/null || return 1
+  local acme_id_hex="" fp_hex=""
+  acme_id_hex="$(a6_verify_challenge_cert_der "${out_prefix}.der" "$host" 2>/dev/null)" || return 1
+  fp_hex="$(openssl x509 -in "${out_prefix}.pem" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+  [ -n "$fp_hex" ] && [ -n "$acme_id_hex" ] || return 1
+  printf '%s\t%s\n' "$fp_hex" "$acme_id_hex"
+}
+
+a6_fd_thread_counts() {
+  local pid="$1"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local fds="" threads=""
+  if [ -d "/proc/$pid/fd" ]; then
+    fds="$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d '[:space:]')" || return 1
+    threads="$(awk '/^Threads:/{print $2}' "/proc/$pid/status" 2>/dev/null)" || return 1
+  else
+    local lsof_out="" ps_out=""
+    lsof_out="$(lsof -n -P -p "$pid" 2>/dev/null)" || return 1
+    ps_out="$(ps -M -p "$pid" 2>/dev/null)" || return 1
+    fds="$(printf '%s\n' "$lsof_out" | tail -n +2 | wc -l | tr -d '[:space:]')" || return 1
+    threads="$(printf '%s\n' "$ps_out" | tail -n +2 | wc -l | tr -d '[:space:]')" || return 1
+  fi
+  [[ "$fds" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$threads" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\t%s\n' "$fds" "$threads"
+}
+
+a6_wait_tardi_serving_sni() {
+  local port="$1" host="$2" ca_pem="$3" want_fp="$4" max_tries="${5:-100}"
+  local want_hex=""
+  want_hex="$(printf '%s' "$want_fp" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+  local k=0 code=""
+  while [ "$k" -lt "$max_tries" ]; do
+    code="$(curl -s --cacert "$ca_pem" --resolve "${host}:${port}:127.0.0.1" \
+      --max-time 2 -o /dev/null -w '%{http_code}' "https://${host}:${port}/healthz" 2>/dev/null || echo "")"
+    if [ "$code" = "200" ]; then
+      if [ -z "$want_hex" ]; then
+        return 0
+      fi
+      local got_hex=""
+      got_hex="$(openssl s_client -tls1_3 -alpn http/1.1 -connect "127.0.0.1:${port}" -servername "$host" -CAfile "$ca_pem" </dev/null 2>/dev/null \
+        | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')"
+      if [ "$got_hex" = "$want_hex" ]; then
+        return 0
+      fi
+    fi
+    kill -0 "$a3_tardi_pid" 2>/dev/null || return 1
+    k=$((k + 1)); sleep 0.25
+  done
+  return 1
+}
+
+# A6 (#940 / parent #836): multi-SNI managed identities + real independent-CA
+# TLS-ALPN-01 (`acme-tls/1`) validation against the shipping `tardi run` binary.
+run_a6() {
+  local cmd
+  for cmd in docker openssl curl python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      set_mode_h3_evidence "a6" "failed" "prerequisite missing: $cmd"
+      bad "a6: prerequisites" "$cmd not found"
+      return
+    fi
+  done
+
+  local work
+  work="$(mktemp -d "${TMPDIR:-/tmp}/tardi-acme-a6.XXXXXX")"
+  a3_work="$work"
+  if ! ensure_tardi_a5_bin "$work" "a6"; then
+    set_mode_h3_evidence "a6" "failed" "gateway binary verification failed"
+    return
+  fi
+  local tardi_bin="${TARDI_A6_BIN:-${TARDI_A5_BIN:-$tardi}}"
+
+  local h3_curl="" h3_enabled_env="false" h3_failed=0
+  if h3_curl="$(find_h3_curl 2>/dev/null)"; then
+    h3_enabled_env="true"
+    set_mode_h3_evidence "a6" "enabled_pending" "HTTP/3-capable curl detected"
+  elif [ "${ACME_REQUIRE_H3:-0}" = "1" ]; then
+    set_mode_h3_evidence "a6" "missing_required" "ACME_REQUIRE_H3=1 but no HTTP/3-capable curl installed"
+    bad "a6: HTTP/3 capability requirement" "ACME_REQUIRE_H3=1 but no HTTP/3-capable curl installed"
+  else
+    set_mode_h3_evidence "a6" "unavailable_no_h3_curl" "no HTTP/3-capable curl installed; lease ownership covered by unit tests"
+  fi
+
+  local h1="alpha.a6.test" h2="beta.a6.test" h_http="gamma.a6.test" h_unknown="unknown.a6.test"
+  local gid1 gid2 gid_http
+  gid1="$(a6_group_id "$h1")"
+  gid2="$(a6_group_id "$h2")"
+  gid_http="$(a6_group_id "$h_http")"
+  if [ "$gid1" = "$gid2" ]; then
+    bad "a6: distinct group ids" "alpha and beta hashed to the same group id"
+    return
+  fi
+  ok "a6: managed groups compute distinct SHA-256 group ids"
+
+  local pebble_name="tardi-acme-pebble-a6-$$"
+  a3_pebble_name="$pebble_name"
+
+  local bridge_host="127.0.0.1"
+  local -a pebble_add_host_args=(
+    "--add-host" "${h1}:host-gateway"
+    "--add-host" "${h2}:host-gateway"
+    "--add-host" "${h_http}:host-gateway"
+  )
+  if [ "$(uname -s)" = "Linux" ]; then
+    local docker_gw=""
+    docker_gw="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || echo "")"
+    if [ -z "$docker_gw" ]; then
+      bad "a6: prerequisites" "could not determine Docker bridge gateway IP on Linux"
+      return
+    fi
+    bridge_host="$docker_gw"
+    pebble_add_host_args=(
+      "--add-host" "${h1}:${docker_gw}"
+      "--add-host" "${h2}:${docker_gw}"
+      "--add-host" "${h_http}:${docker_gw}"
+    )
+  fi
+
+  local extract_cid
+  a3_extract_name="tardi-acme-extract-a6-$$"
+  extract_cid="$(docker create --name "$a3_extract_name" "$pebble_image" 2>"$work/pebble-pull.log")"
+  if [ -z "$extract_cid" ]; then
+    bad "a6: pebble image" "docker create failed: $(cat "$work/pebble-pull.log")"
+    return
+  fi
+  docker cp "$extract_cid:/test" "$work/pebble-root" >/dev/null 2>&1
+  docker rm -f "$a3_extract_name" >/dev/null 2>&1
+  a3_extract_name=""
+  if [ ! -f "$work/pebble-root/config/pebble-config.json" ]; then
+    bad "a6: pebble image" "could not extract test/config/pebble-config.json from $pebble_image"
+    return
+  fi
+
+  local tls_tap_port http01_port http01_tardi_port pebble_dir_port pebble_mgmt_port proxy_port main_port quic_port
+  tls_tap_port="$(free_port)"
+  http01_port="$(free_port)"
+  http01_tardi_port="$(free_port)"
+  pebble_dir_port="$(free_port)"
+  pebble_mgmt_port="$(free_port)"
+  proxy_port="$(free_port)"
+  main_port="$(free_port)"
+  quic_port="$(free_udp_port)"
+
+  python3 - "$work/pebble-root/config/pebble-config.json" "$http01_port" "$tls_tap_port" <<'PY'
+import json, sys
+path, http_port, tls_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+with open(path) as f:
+    cfg = json.load(f)
+cfg["pebble"]["httpPort"] = http_port
+cfg["pebble"]["tlsPort"] = tls_port
+# Pin to Pebble's 90-day default profile so renewal clock offsets are deterministic (matches a5).
+profiles = cfg["pebble"].get("profiles")
+if isinstance(profiles, dict) and "default" in profiles:
+    cfg["pebble"]["profiles"] = {"default": profiles["default"]}
+with open(path, "w") as f:
+    json.dump(cfg, f)
+PY
+
+  local minica="$work/pebble-root/certs/pebble.minica.pem"
+
+  # --- Config validation checks via `tardi check` -------------------------
+  mkdir -p "$work/state-check"
+  chmod 0700 "$work/state-check"
+  local conf="$work/a6.conf"
+  cat >"$conf" <<CONF
+pid $work/a6.pid;
+location = /healthz {
+    return 200 "acme-a6-ok";
+}
+CONF
+  local check_out="$work/check.out" check_rc=0
+  local bad_policy
+  for bad_policy in "dns-01" "tls-alpn-01,tls-alpn-01" "TLS-ALPN-01" "http-01," ""; do
+    check_rc=0
+    TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+    TARDIGRADE_LISTEN_PORT="$main_port" \
+    TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+    TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$work/state-check" \
+    TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+    TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+    TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+    TARDIGRADE_TLS_ACME_CHALLENGES="$bad_policy" \
+      with_timeout 10 "$tardi_bin" check -c "$conf" >"$check_out" 2>&1 || check_rc=$?
+    check_config_rejected "a6: tardi check rejects invalid challenge policy '${bad_policy:-empty}'" "$check_rc" "$check_out" "TARDIGRADE_TLS_ACME_CHALLENGES" 2 || true
+  done
+
+  check_rc=0
+  TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+  TARDIGRADE_LISTEN_PORT="$main_port" \
+  TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+  TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+  TARDIGRADE_TLS_ACME_STATE_DIR="$work/state-check" \
+  TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+  TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+  TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+  TARDIGRADE_TLS_ACME_CHALLENGES="tls-alpn-01" \
+  TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${main_port}" \
+    with_timeout 10 "$tardi_bin" check -c "$conf" >"$check_out" 2>&1 || check_rc=$?
+  if [ "$check_rc" -eq 0 ]; then
+    ok "a6: tardi check accepts multi-SNI tls-alpn-01 without binding port 80"
+  else
+    bad "a6: tardi check accepts multi-SNI tls-alpn-01 without binding port 80" "rc=$check_rc $(log_summary check_out "$check_out")"
+  fi
+
+  local good_policy
+  for good_policy in "http-01,tls-alpn-01" "tls-alpn-01,http-01"; do
+    check_rc=0
+    TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+    TARDIGRADE_LISTEN_PORT="$main_port" \
+    TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+    TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$work/state-check" \
+    TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+    TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+    TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+    TARDIGRADE_TLS_ACME_CHALLENGES="$good_policy" \
+    TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
+      with_timeout 10 "$tardi_bin" check -c "$conf" >"$check_out" 2>&1 || check_rc=$?
+    if [ "$check_rc" -eq 0 ]; then
+      ok "a6: tardi check accepts dual-mode policy '${good_policy}'"
+    else
+      bad "a6: tardi check accepts dual-mode policy '${good_policy}'" "rc=$check_rc $(log_summary check_out "$check_out")"
+    fi
+  done
+
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$work/manual.key" -out "$work/manual.crt" -days 1 -subj "/CN=${h1}" >/dev/null 2>&1
+  check_rc=0
+  TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+  TARDIGRADE_LISTEN_PORT="$main_port" \
+  TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+  TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+  TARDIGRADE_TLS_ACME_STATE_DIR="$work/state-check" \
+  TARDIGRADE_TLS_ACME_DOMAINS="${h1};${h2}" \
+  TARDIGRADE_TLS_ACME_DIRECTORY_URL="https://127.0.0.1:${pebble_dir_port}/dir" \
+  TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$minica" \
+  TARDIGRADE_TLS_ACME_CHALLENGES="tls-alpn-01" \
+  TARDIGRADE_TLS_SNI_CERTS="${h1}:$work/manual.crt:$work/manual.key" \
+    with_timeout 10 "$tardi_bin" check -c "$conf" >"$check_out" 2>&1 || check_rc=$?
+  check_config_rejected "a6: tardi check rejects manual SNI overlap with ACME group" "$check_rc" "$check_out" "TARDIGRADE_TLS_SNI_CERTS" 2 || true
+
+  # --- Start raw TLS bridge + HTTP-01 tap + CA proxy + Pebble -------------
+  local backend_port_file="$work/tls-backend-port"
+  local bridge_ctrl="$work/bridge-ctrl.json" bridge_stats="$work/bridge-stats.json"
+  printf '%s\n' "$main_port" >"$backend_port_file"
+  a5_write_json "$bridge_ctrl" '{"mode":"pass","round":0}'
+  start_a6_tcp_bridge "$bridge_host" "$tls_tap_port" "$backend_port_file" "$bridge_ctrl" "$bridge_stats" "$work/tls-bridge.out" "$work/tls-bridge.err"
+  local bw=0 bridge_up=0
+  while [ "$bw" -lt 40 ]; do
+    if python3 -c "import socket; socket.create_connection(('${bridge_host}', ${tls_tap_port}), timeout=0.2).close()" 2>/dev/null; then
+      bridge_up=1; break
+    fi
+    kill -0 "$a6_tls_bridge_pid" 2>/dev/null || break
+    bw=$((bw + 1)); sleep 0.25
+  done
+  if [ "$bridge_up" -ne 1 ]; then
+    bad "a6: prerequisites" "TLS-ALPN-01 TCP bridge failed to start on ${bridge_host}:${tls_tap_port}"
+    return
+  fi
+
+  local http_tap_ctrl="$work/http-tap-ctrl.json" http_tap_log="$work/http-tap.log"
+  : >"$http_tap_log"
+  a5_write_json "$http_tap_ctrl" '{"mode":"pass","round":0}'
+  start_a5_http01_tap \
+    "$bridge_host" "$http01_port" "$http01_tardi_port" \
+    "$http_tap_ctrl" "$http_tap_log" "$h2" \
+    "$work/http-tap.out" "$work/http-tap.err"
+
+  if ! docker run -d --name "$pebble_name" \
+    -p "127.0.0.1:${pebble_dir_port}:14000" \
+    -p "127.0.0.1:${pebble_mgmt_port}:15000" \
+    "${pebble_add_host_args[@]}" \
+    -v "$work/pebble-root:/test:ro" \
+    -e PEBBLE_VA_NOSLEEP=1 \
+    -e PEBBLE_AUTHZREUSE=0 \
+    -e PEBBLE_WFE_NONCEREJECT=0 \
+    "$pebble_image" -config /test/config/pebble-config.json \
+    >"$work/pebble-run.log" 2>&1; then
+    bad "a6: pebble startup" "docker run failed: $(cat "$work/pebble-run.log")"
+    return
+  fi
+
+  local i=0 pebble_ready=0
+  while [ "$i" -lt 60 ]; do
+    if curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_dir_port}/dir" >"$work/pebble-dir.json" 2>/dev/null \
+      && grep -q '"newOrder"' "$work/pebble-dir.json"; then
+      pebble_ready=1; break
+    fi
+    docker inspect -f '{{.State.Running}}' "$pebble_name" 2>/dev/null | grep -q true || break
+    i=$((i + 1)); sleep 0.25
+  done
+  if [ "$pebble_ready" -ne 1 ]; then
+    docker logs "$pebble_name" >"$work/pebble-startup.log" 2>&1 || true
+    bad "a6: independent CA ready" "Pebble never served ACME directory; $(log_summary pebble_startup "$work/pebble-startup.log")"
+    return
+  fi
+  ok "a6: independent Pebble CA process is up with TLS-ALPN-01 tlsPort configured"
+
+  curl -s --cacert "$minica" --max-time 2 "https://127.0.0.1:${pebble_mgmt_port}/roots/0" -o "$work/pebble-issuing-root.pem" 2>/dev/null
+  if ! openssl x509 -in "$work/pebble-issuing-root.pem" -noout 2>/dev/null; then
+    bad "a6: fetched Pebble issuing root" "GET /roots/0 did not return a parseable certificate"
+    return
+  fi
+  local issuing_root="$work/pebble-issuing-root.pem"
+
+  local proxy_certs="$work/proxy-certs"
+  if ! generate_a5_proxy_certs "$proxy_certs"; then
+    bad "a6: prerequisites" "failed to generate CA fault-injection proxy certs"
+    return
+  fi
+  local proxy_ctrl="$work/proxy-ctrl.json" proxy_stats="$work/proxy-stats.json" proxy_log="$work/proxy.log"
+  local a6_token_file="$work/private-acme-tokens.tsv"
+  : >"$proxy_log"
+  : >"$a6_token_file"
+  chmod 0600 "$a6_token_file"
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"alpn"}'
+  start_a5_ca_proxy \
+    "$proxy_port" "$pebble_dir_port" "$minica" \
+    "$proxy_certs/server.pem" "$proxy_certs/server.key" \
+    "$proxy_ctrl" "$proxy_stats" "$proxy_log" \
+    "$work/proxy.out" "$work/proxy.err" "$a6_token_file"
+  local pw=0 proxy_up=0
+  while [ "$pw" -lt 40 ]; do
+    if curl -s --cacert "$proxy_certs/ca.pem" --max-time 2 "https://127.0.0.1:${proxy_port}/dir" >/dev/null 2>&1; then
+      proxy_up=1; break
+    fi
+    pw=$((pw + 1)); sleep 0.25
+  done
+  if [ "$proxy_up" -ne 1 ]; then
+    bad "a6: prerequisites" "CA proxy failed to start on 127.0.0.1:${proxy_port}"
+    return
+  fi
+  local dir_url="https://127.0.0.1:${proxy_port}/dir"
+  local clock_file="$work/acme-clock-offset"
+  local offset_due="5270400"
+  a5_set_clock_offset "$clock_file" "0"
+
+  local -a all_a6_logs=()
+  local -a a6_acme_id_digests=()
+
+  start_tardi_a6() {
+    local tag="$1" sdir="$2" domains="$3" challenges="$4" redirect="${5:-false}" extra_h3="${6:-false}"
+    local err_log="$work/tardi-${tag}.log" out_log="$work/tardi-${tag}.out"
+    TARDIGRADE_LISTEN_HOST=127.0.0.1 \
+    TARDIGRADE_LISTEN_PORT="$main_port" \
+    TARDIGRADE_ERROR_LOG_PATH="$err_log" \
+    TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
+    TARDIGRADE_TLS_ACME_AGREE_TOS=true \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$sdir" \
+    TARDIGRADE_TLS_ACME_DOMAINS="$domains" \
+    TARDIGRADE_TLS_ACME_DIRECTORY_URL="$dir_url" \
+    TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$proxy_certs/ca.pem" \
+    TARDIGRADE_TLS_ACME_CHALLENGES="$challenges" \
+    TARDIGRADE_TLS_ACME_HTTP01_LISTEN="127.0.0.1:${http01_tardi_port}" \
+    TARDIGRADE_TLS_HTTPS_REDIRECT="$redirect" \
+    TARDIGRADE_TLS_ACME_RENEW_DAYS_BEFORE_EXPIRY=30 \
+    TARDIGRADE_METRICS_PATH="/status/metrics" \
+    TARDIGRADE_HTTP2_ENABLED=true \
+    TARDIGRADE_HTTP3_ENABLED="$extra_h3" \
+    TARDIGRADE_QUIC_PORT="$quic_port" \
+    TARDIGRADE_ACME_TEST_CLOCK_OFFSET_FILE="$clock_file" \
+    TARDIGRADE_ACME_TEST_MAX_WAKE_SECONDS=1 \
+      "$tardi_bin" run -c "$conf" >"$out_log" 2>&1 &
+    a3_tardi_pid=$!
+    all_a6_logs+=("$err_log" "$out_log")
+  }
+
+  stop_tardi_a6() {
+    if [ -n "${a3_tardi_pid:-}" ]; then
+      kill -TERM "$a3_tardi_pid" 2>/dev/null || true
+      wait "$a3_tardi_pid" 2>/dev/null || true
+      a3_tardi_pid=""
+    fi
+  }
+
+  # --- Phase 1: Multi-SNI TLS-ALPN-01 issuance WITH active-challenge probes --
+  local state_dir="$work/state"
+  mkdir -p "$state_dir"
+  chmod 0700 "$state_dir"
+  a5_write_json "$bridge_ctrl" "{\"mode\":\"hold\",\"round\":1,\"hold_host\":\"$h1\",\"ready_path\":\"$work/b1-ready\",\"release_path\":\"$work/b1-release\",\"timeout_path\":\"$work/b1-timeout\",\"hold_timeout_s\":25}"
+  start_tardi_a6 "alpn-1" "$state_dir" "${h1};${h2}" "tls-alpn-01" "false" "$h3_enabled_env"
+
+  if a6_wait_for_file "$work/b1-ready" 45; then
+    ok "a6: bridge held Pebble's active TLS-ALPN-01 validation connection for alpha.a6.test"
+  else
+    bad "a6: bridge held Pebble's active TLS-ALPN-01 validation connection for alpha.a6.test" "timed out waiting for active challenge; $(log_summary tardi_log "$work/tardi-alpn-1.log")"
+    return
+  fi
+
+  local active1_res="" active1_fp="" active1_id=""
+  if active1_res="$(a6_probe_active_challenge_cert "$main_port" "$h1" "$work/active1-alpha")"; then
+    IFS=$'\t' read -r active1_fp active1_id <<<"$active1_res"
+    a6_acme_id_digests+=("alpha gen1 acmeIdentifier=$active1_id")
+    ok "a6: active TLS-ALPN-01 challenge serves exact alpha.a6.test SAN and critical 32-byte acmeIdentifier"
+  else
+    bad "a6: active TLS-ALPN-01 challenge serves exact alpha.a6.test SAN and critical 32-byte acmeIdentifier" "challenge cert probe or RFC 8737 validation failed"
+  fi
+
+  # Negative isolation probes WHILE alpha.a6.test's challenge is live in the registry.
+  check_no_cert_presented "a6: active challenge rejects wrong SNI beta.a6.test with acme-tls/1" "$main_port" "$h2" "$work/act-neg-beta.out" "$work/act-neg-beta.err" "acme-tls/1" "-tls1_3" || true
+  check_no_cert_presented "a6: active challenge rejects unknown SNI with acme-tls/1" "$main_port" "$h_unknown" "$work/act-neg-unk.out" "$work/act-neg-unk.err" "acme-tls/1" "-tls1_3" || true
+  check_no_cert_presented "a6: active challenge rejects absent SNI with acme-tls/1" "$main_port" "" "$work/act-neg-nosni.out" "$work/act-neg-nosni.err" "acme-tls/1" "-tls1_3" || true
+  check_no_cert_presented "a6: active challenge hides temp cert on mixed ALPN (h2,acme-tls/1)" "$main_port" "$h1" "$work/act-neg-mixed.out" "$work/act-neg-mixed.err" "h2,acme-tls/1" "-tls1_3" || true
+  check_no_cert_presented "a6: active challenge hides temp cert on ordinary http/1.1" "$main_port" "$h1" "$work/act-neg-h1.out" "$work/act-neg-h1.err" "http/1.1" "-tls1_3" || true
+  check_no_cert_presented "a6: active challenge hides temp cert on ordinary h2" "$main_port" "$h1" "$work/act-neg-h2.out" "$work/act-neg-h2.err" "h2" "-tls1_3" || true
+  check_no_cert_presented "a6: active challenge hides temp cert when ALPN is absent" "$main_port" "$h1" "$work/act-neg-noalpn.out" "$work/act-neg-noalpn.err" "" "-tls1_3" || true
+
+  # Bounded simultaneous probes during the active challenge with strict
+  # baseline, in-flight peak, and post-settle FD/thread/time observations.
+  local pre_obs="" pre_fds=0 pre_thr=0 pre_ok=0
+  if pre_obs="$(a6_fd_thread_counts "$a3_tardi_pid")"; then
+    IFS=$'\t' read -r pre_fds pre_thr <<<"$pre_obs"
+    pre_ok=1
+  fi
+  local peak_fds="$pre_fds" peak_thr="$pre_thr" peak_samples=0 sample_err=0
+  local storm_start_ms storm_end_ms storm_elapsed_ms
+  storm_start_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
+  local -a storm_pids=()
+  local storm_dir="$work/storm"
+  mkdir -p "$storm_dir"
+  local sp
+  for sp in 1 2 3 4; do
+    (
+      res="$(a6_probe_active_challenge_cert "$main_port" "$h1" "$storm_dir/ok-$sp")" || exit 1
+      IFS=$'\t' read -r _sfp sid <<<"$res"
+      [ "$sid" = "$active1_id" ] || exit 1
+    ) &
+    storm_pids+=($!)
+  done
+  for sp in 1 2; do
+    (
+      check_no_cert_presented "storm-neg-beta-$sp" "$main_port" "$h2" "$storm_dir/neg-beta-$sp.out" "$storm_dir/neg-beta-$sp.err" "acme-tls/1" "-tls1_3" >/dev/null
+    ) &
+    storm_pids+=($!)
+  done
+  (
+    check_no_cert_presented "storm-neg-nosni" "$main_port" "" "$storm_dir/neg-nosni.out" "$storm_dir/neg-nosni.err" "acme-tls/1" "-tls1_3" >/dev/null
+  ) &
+  storm_pids+=($!)
+  (
+    check_no_cert_presented "storm-neg-h2" "$main_port" "$h1" "$storm_dir/neg-h2.out" "$storm_dir/neg-h2.err" "h2" "-tls1_3" >/dev/null
+  ) &
+  storm_pids+=($!)
+  # Sample peak FD/thread usage while probes are in flight (always take at least one sample).
+  local s_obs="" s_fds=0 s_thr=0 any_alive=1 spid
+  while :; do
+    if s_obs="$(a6_fd_thread_counts "$a3_tardi_pid")"; then
+      IFS=$'\t' read -r s_fds s_thr <<<"$s_obs"
+      peak_samples=$((peak_samples + 1))
+      [ "$s_fds" -gt "$peak_fds" ] && peak_fds="$s_fds"
+      [ "$s_thr" -gt "$peak_thr" ] && peak_thr="$s_thr"
+    else
+      sample_err=$((sample_err + 1))
+    fi
+    any_alive=0
+    for spid in "${storm_pids[@]}"; do
+      if kill -0 "$spid" 2>/dev/null; then
+        any_alive=1
+        break
+      fi
+    done
+    [ "$any_alive" -eq 1 ] || break
+    sleep 0.02
+  done
+  local storm_fail=0
+  for spid in "${storm_pids[@]}"; do
+    wait "$spid" || storm_fail=$((storm_fail + 1))
+  done
+  storm_end_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
+  storm_elapsed_ms=$((storm_end_ms - storm_start_ms))
+  # Bounded settle interval before final post-storm reading.
+  sleep 0.5
+  local post_obs="" post_fds=0 post_thr=0 post_ok=0
+  if post_obs="$(a6_fd_thread_counts "$a3_tardi_pid")"; then
+    IFS=$'\t' read -r post_fds post_thr <<<"$post_obs"
+    post_ok=1
+  fi
+  local peak_fd_delta=$((peak_fds - pre_fds)) peak_thr_delta=$((peak_thr - pre_thr))
+  local post_fd_delta=$((post_fds - pre_fds)) post_thr_delta=$((post_thr - pre_thr))
+  local storm_metrics="elapsed=${storm_elapsed_ms}ms samples=${peak_samples} pre_fd=${pre_fds} peak_fd=${peak_fds} post_fd=${post_fds} (peak_d=${peak_fd_delta} post_d=${post_fd_delta}) pre_thr=${pre_thr} peak_thr=${peak_thr} post_thr=${post_thr} (peak_d=${peak_thr_delta} post_d=${post_thr_delta})"
+  if [ "$pre_ok" -eq 1 ] && [ "$post_ok" -eq 1 ] && [ "$peak_samples" -ge 1 ] && [ "$sample_err" -eq 0 ] \
+    && [ "$storm_fail" -eq 0 ] && [ "$storm_elapsed_ms" -lt 15000 ] \
+    && [ "$peak_fd_delta" -le 32 ] && [ "$post_fd_delta" -le 32 ] \
+    && [ "$peak_thr_delta" -le 8 ] && [ "$post_thr_delta" -le 8 ]; then
+    ok "a6: bounded simultaneous active-challenge probes passed (${storm_metrics})"
+  else
+    bad "a6: bounded simultaneous active-challenge probes passed" "failures=$storm_fail pre_ok=$pre_ok post_ok=$post_ok sample_err=$sample_err ${storm_metrics}"
+  fi
+
+  # Release Pebble so alpha and beta complete gen1 issuance.
+  printf 'go\n' >"$work/b1-release"
+  if a6_wait_for_cert "$state_dir" "$gid1" 45 && a6_wait_for_cert "$state_dir" "$gid2" 45; then
+    ok "a6: Pebble validated and issued both independent SNI groups via TLS-ALPN-01 (gen1)"
+  else
+    bad "a6: Pebble validated and issued both independent SNI groups via TLS-ALPN-01 (gen1)" "timed out waiting for committed generations; $(log_summary tardi_log "$work/tardi-alpn-1.log")"
+    return
+  fi
+  a5_write_json "$bridge_ctrl" '{"mode":"pass","round":0}'
+
+  local gen1_a gen1_b fp1_a fp1_b
+  gen1_a="$(read_current_generation_id "$state_dir/groups/$gid1/current")"
+  gen1_b="$(read_current_generation_id "$state_dir/groups/$gid2/current")"
+  fp1_a="$(cert_fingerprint_sha256 "$state_dir/groups/$gid1/generations/$gen1_a/chain.pem")"
+  fp1_b="$(cert_fingerprint_sha256 "$state_dir/groups/$gid2/generations/$gen1_b/chain.pem")"
+  if [ -n "$fp1_a" ] && [ -n "$fp1_b" ] && [ "$fp1_a" != "$fp1_b" ]; then
+    ok "a6: both managed groups have distinct committed gen1 TLS certificates"
+  else
+    bad "a6: both managed groups have distinct committed gen1 TLS certificates" "fingerprints missing or identical"
+  fi
+  if [ -n "$active1_fp" ] && [ "$active1_fp" != "$(printf '%s' "$fp1_a" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')" ]; then
+    ok "a6: alpha gen1 committed leaf differs from temporary challenge certificate"
+  else
+    bad "a6: alpha gen1 committed leaf differs from temporary challenge certificate" "temporary cert fingerprint matched or missing"
+  fi
+
+  verify_sni_chain_and_identity "a6: alpha.a6.test serves its exact gen1 TLS 1.3 leaf and chain" "$main_port" "$h1" "$issuing_root" "$fp1_a" "$state_dir/groups/$gid1/generations/$gen1_a/chain.pem" "$work/alpha-v1" "$h1" || true
+  verify_sni_chain_and_identity "a6: beta.a6.test serves its exact gen1 TLS 1.3 leaf and chain" "$main_port" "$h2" "$issuing_root" "$fp1_b" "$state_dir/groups/$gid2/generations/$gen1_b/chain.pem" "$work/beta-v1" "$h2" || true
+  check_tls13_alpn_healthz "a6: alpha.a6.test gen1 H1 live healthz" "$main_port" "$h1" "http/1.1" "$issuing_root" "acme-a6-ok" "$work/alpha-h1" || true
+  check_tls13_alpn_healthz "a6: alpha.a6.test gen1 H2 live healthz" "$main_port" "$h1" "h2" "$issuing_root" "acme-a6-ok" "$work/alpha-h2" || true
+  check_tls13_alpn_healthz "a6: beta.a6.test gen1 H1 live healthz" "$main_port" "$h2" "http/1.1" "$issuing_root" "acme-a6-ok" "$work/beta-h1" || true
+  check_tls13_alpn_healthz "a6: beta.a6.test gen1 H2 live healthz" "$main_port" "$h2" "h2" "$issuing_root" "acme-a6-ok" "$work/beta-h2" || true
+
+  if [ -n "$h3_curl" ]; then
+    check_h3_identity_healthz "a6: alpha.a6.test gen1 live HTTP/3 normal handshake regression" "$h3_curl" "$quic_port" "$h1" "$issuing_root" "acme-a6-ok" "$fp1_a" "$work/alpha-h3-v1" || h3_failed=1
+    check_h3_identity_healthz "a6: beta.a6.test gen1 live HTTP/3 normal handshake regression" "$h3_curl" "$quic_port" "$h2" "$issuing_root" "acme-a6-ok" "$fp1_b" "$work/beta-h3-v1" || h3_failed=1
+  fi
+
+  # Post-issuance negative probes (strict TLS rejection + zero cert presented).
+  check_no_cert_presented "a6: unknown SNI fails closed with no fallback cert" "$main_port" "$h_unknown" "$work/unknown-sni.out" "$work/unknown-sni.err" || true
+  local alpn_probe_host
+  for alpn_probe_host in "$h1" "$h2" "$h_unknown"; do
+    check_no_cert_presented "a6: post-issuance exclusive acme-tls/1 rejected for ${alpn_probe_host}" "$main_port" "$alpn_probe_host" "$work/post-alpn-${alpn_probe_host}.out" "$work/post-alpn-${alpn_probe_host}.err" "acme-tls/1" "-tls1_3" || true
+  done
+  check_no_cert_presented "a6: post-issuance exclusive acme-tls/1 rejected with absent SNI" "$main_port" "" "$work/post-alpn-nosni.out" "$work/post-alpn-nosni.err" "acme-tls/1" "-tls1_3" || true
+
+  # Mixed ALPN negotiates ordinary h2 and serves the committed gen1 leaf.
+  check_mixed_alpn_negotiates "a6: mixed ALPN (h2,acme-tls/1) negotiates ordinary h2 with alpha gen1 cert" "$main_port" "$h1" "$issuing_root" "h2" "h2,acme-tls/1" "$fp1_a" "$work/mixed-alpn-a.out" "$work/mixed-alpn-a.err" || true
+  check_mixed_alpn_negotiates "a6: mixed ALPN (h2,acme-tls/1) negotiates ordinary h2 with beta gen1 cert" "$main_port" "$h2" "$issuing_root" "h2" "h2,acme-tls/1" "$fp1_b" "$work/mixed-alpn-b.out" "$work/mixed-alpn-b.err" || true
+
+  check_state_dir_permissions "a6: alpha state directory permissions are strict 0700/0600" "$state_dir" "$state_dir/groups/$gid1/current" || true
+  check_state_dir_permissions "a6: beta state directory permissions are strict 0700/0600" "$state_dir" "$state_dir/groups/$gid2/current" || true
+  verify_leaf_and_account_keys "a6: alpha gen1 leaf and account keys are valid distinct P-256 keys" "$work/alpha-v1-0.pem" "$state_dir/groups/$gid1/current" "$state_dir/account.key" || true
+  verify_leaf_and_account_keys "a6: beta gen1 leaf and account keys are valid distinct P-256 keys" "$work/beta-v1-0.pem" "$state_dir/groups/$gid2/current" "$state_dir/account.key" || true
+
+  # Sample gen1 leaf keys before any later rotation can prune older generations.
+  local gen1_a_key_sample="" gen1_b_key_sample=""
+  gen1_a_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid1/generations/$gen1_a/leaf.key" || true)"
+  gen1_b_key_sample="$(private_key_secret_sample "$state_dir/groups/$gid2/generations/$gen1_b/leaf.key" || true)"
+
+  local metrics_code=""
+  metrics_code="$(curl -s --cacert "$issuing_root" --resolve "${h1}:${main_port}:127.0.0.1" \
+    --max-time 5 -o "$work/metrics-gen1.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+  [ -f "$work/metrics-gen1.txt" ] && all_a6_logs+=("$work/metrics-gen1.txt")
+  check_http_status "a6: /status/metrics reachable after gen1" "$metrics_code" "200" "gen1 metrics"
+
+  # --- Phase 2: Actual rotation gen1 -> gen2 for BOTH hosts ---------------
+  a5_write_json "$bridge_ctrl" "{\"mode\":\"hold\",\"round\":2,\"hold_host\":\"$h1\",\"ready_path\":\"$work/b2-ready\",\"release_path\":\"$work/b2-release\",\"timeout_path\":\"$work/b2-timeout\",\"hold_timeout_s\":25}"
+  a5_set_clock_offset "$clock_file" "$offset_due"
+
+  if a6_wait_for_file "$work/b2-ready" 45; then
+    ok "a6: renewal bridge held Pebble's active TLS-ALPN-01 validation for alpha.a6.test (gen2)"
+  else
+    bad "a6: renewal bridge held Pebble's active TLS-ALPN-01 validation for alpha.a6.test (gen2)" "timed out waiting for renewal challenge"
+    set_mode_h3_evidence "a6" "failed" "a6 timed out waiting for gen2 renewal challenge"
+    return
+  fi
+
+  local active2_res="" active2_fp="" active2_id=""
+  if active2_res="$(a6_probe_active_challenge_cert "$main_port" "$h1" "$work/active2-alpha")" \
+    && IFS=$'\t' read -r active2_fp active2_id <<<"$active2_res" \
+    && [ -n "$active2_id" ] && [ "$active2_id" != "$active1_id" ] \
+    && [ "$active2_fp" != "$(printf '%s' "$fp1_a" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')" ]; then
+    a6_acme_id_digests+=("alpha gen2 acmeIdentifier=$active2_id")
+    ok "a6: renewal active challenge presents fresh RFC 8737 cert distinct from gen1"
+  else
+    bad "a6: renewal active challenge presents fresh RFC 8737 cert distinct from gen1" "challenge cert missing or reused"
+  fi
+
+  # While alpha's renewal challenge is active, ordinary HTTPS MUST keep serving gen1 leaves!
+  verify_sni_chain_and_identity "a6: during alpha renewal, alpha ordinary HTTPS still serves gen1 leaf" "$main_port" "$h1" "$issuing_root" "$fp1_a" "$state_dir/groups/$gid1/generations/$gen1_a/chain.pem" "$work/alpha-during-ren" "$h1" || true
+  verify_sni_chain_and_identity "a6: during alpha renewal, beta ordinary HTTPS still serves gen1 leaf" "$main_port" "$h2" "$issuing_root" "$fp1_b" "$state_dir/groups/$gid2/generations/$gen1_b/chain.pem" "$work/beta-during-ren" "$h2" || true
+  check_mixed_alpn_negotiates "a6: during alpha renewal, mixed ALPN (h2,acme-tls/1) still serves alpha gen1 leaf" "$main_port" "$h1" "$issuing_root" "h2" "h2,acme-tls/1" "$fp1_a" "$work/mixed-ren-a.out" "$work/mixed-ren-a.err" || true
+  check_no_cert_presented "a6: during alpha renewal, beta acme-tls/1 fails closed" "$main_port" "$h2" "$work/ren-neg-beta.out" "$work/ren-neg-beta.err" "acme-tls/1" "-tls1_3" || true
+  check_no_cert_presented "a6: during alpha renewal, absent SNI acme-tls/1 fails closed" "$main_port" "" "$work/ren-neg-nosni.out" "$work/ren-neg-nosni.err" "acme-tls/1" "-tls1_3" || true
+  local active_metrics_code=""
+  active_metrics_code="$(curl -s --cacert "$issuing_root" --resolve "${h1}:${main_port}:127.0.0.1" \
+    --max-time 5 -o "$work/metrics-active.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+  [ -f "$work/metrics-active.txt" ] && all_a6_logs+=("$work/metrics-active.txt")
+  check_http_status "a6: /status/metrics reachable during active TLS-ALPN-01 challenge" "$active_metrics_code" "200" "active challenge metrics"
+
+  # Arm a hold on beta BEFORE releasing alpha so we can reset clock_file=0
+  # while beta is in flight, preventing a spurious gen3 rotation during gen2 verification.
+  a5_write_json "$bridge_ctrl" "{\"mode\":\"hold\",\"round\":22,\"hold_host\":\"$h2\",\"ready_path\":\"$work/b2b-ready\",\"release_path\":\"$work/b2b-release\",\"timeout_path\":\"$work/b2b-timeout\",\"hold_timeout_s\":25}"
+  printf 'go\n' >"$work/b2-release"
+  if a6_wait_for_file "$work/b2b-ready" 45; then
+    a5_set_clock_offset "$clock_file" "0"
+    printf 'go\n' >"$work/b2b-release"
+  else
+    a5_set_clock_offset "$clock_file" "0"
+    printf 'go\n' >"$work/b2b-release"
+  fi
+  a5_write_json "$bridge_ctrl" '{"mode":"pass","round":0}'
+  local gen2_ok=0
+  if a6_wait_for_gen_change "$state_dir" "$gid1" "$gen1_a" 60 \
+    && a6_wait_for_gen_change "$state_dir" "$gid2" "$gen1_b" 60; then
+    gen2_ok=1
+    ok "a6: both managed groups rotated gen1 -> gen2 via real Pebble TLS-ALPN-01"
+  else
+    local g2_cur_a="" g2_cur_b="" g2_fa="" g2_fb="" g2_ca="" g2_cb="" g2_to=""
+    g2_cur_a="$(read_current_generation_id "$state_dir/groups/$gid1/current" 2>/dev/null || echo "")"
+    g2_cur_b="$(read_current_generation_id "$state_dir/groups/$gid2/current" 2>/dev/null || echo "")"
+    g2_fa="$(a5_renewal_json_field "$state_dir/groups/$gid1/renewal.json" failures)"
+    g2_fb="$(a5_renewal_json_field "$state_dir/groups/$gid2/renewal.json" failures)"
+    g2_ca="$(a5_renewal_json_field "$state_dir/groups/$gid1/renewal.json" last_failure_class)"
+    g2_cb="$(a5_renewal_json_field "$state_dir/groups/$gid2/renewal.json" last_failure_class)"
+    [ -e "$work/b2-timeout" ] && g2_to="b2_timeout=1"
+    bad "a6: both managed groups rotated gen1 -> gen2 via real Pebble TLS-ALPN-01" "timed out cur_a=${g2_cur_a}(old=${gen1_a},f=${g2_fa:-0},c=${g2_ca:-none}) cur_b=${g2_cur_b}(old=${gen1_b},f=${g2_fb:-0},c=${g2_cb:-none}) ${g2_to} $(log_summary tardi_log "$work/tardi-alpn-1.log")"
+    [ "$h3_failed" -eq 0 ] && set_mode_h3_evidence "a6" "failed" "a6 exited before gen2 H3 checks completed"
+  fi
+  [ "$gen2_ok" -eq 1 ] || return
+
+  local gen2_a gen2_b fp2_a fp2_b
+  gen2_a="$(read_current_generation_id "$state_dir/groups/$gid1/current")"
+  gen2_b="$(read_current_generation_id "$state_dir/groups/$gid2/current")"
+  fp2_a="$(cert_fingerprint_sha256 "$state_dir/groups/$gid1/generations/$gen2_a/chain.pem")"
+  fp2_b="$(cert_fingerprint_sha256 "$state_dir/groups/$gid2/generations/$gen2_b/chain.pem")"
+  check_cert_fingerprint_differs "a6: alpha gen2 fingerprint differs from gen1" "$fp1_a" "$fp2_a"
+  check_cert_fingerprint_differs "a6: beta gen2 fingerprint differs from gen1" "$fp1_b" "$fp2_b"
+  check_cert_fingerprint_differs "a6: alpha gen2 and beta gen2 fingerprints differ" "$fp2_a" "$fp2_b"
+
+  verify_sni_chain_and_identity "a6: alpha.a6.test serves its exact gen2 TLS 1.3 leaf and chain" "$main_port" "$h1" "$issuing_root" "$fp2_a" "$state_dir/groups/$gid1/generations/$gen2_a/chain.pem" "$work/alpha-v2" "$h1" || true
+  verify_sni_chain_and_identity "a6: beta.a6.test serves its exact gen2 TLS 1.3 leaf and chain" "$main_port" "$h2" "$issuing_root" "$fp2_b" "$state_dir/groups/$gid2/generations/$gen2_b/chain.pem" "$work/beta-v2" "$h2" || true
+  check_tls13_alpn_healthz "a6: alpha.a6.test gen2 H1 live healthz" "$main_port" "$h1" "http/1.1" "$issuing_root" "acme-a6-ok" "$work/alpha-v2-h1" || true
+  check_tls13_alpn_healthz "a6: alpha.a6.test gen2 H2 live healthz" "$main_port" "$h1" "h2" "$issuing_root" "acme-a6-ok" "$work/alpha-v2-h2" || true
+  check_tls13_alpn_healthz "a6: beta.a6.test gen2 H1 live healthz" "$main_port" "$h2" "http/1.1" "$issuing_root" "acme-a6-ok" "$work/beta-v2-h1" || true
+  check_tls13_alpn_healthz "a6: beta.a6.test gen2 H2 live healthz" "$main_port" "$h2" "h2" "$issuing_root" "acme-a6-ok" "$work/beta-v2-h2" || true
+  if [ -n "$h3_curl" ]; then
+    check_h3_identity_healthz "a6: alpha.a6.test gen2 live HTTP/3 normal handshake regression" "$h3_curl" "$quic_port" "$h1" "$issuing_root" "acme-a6-ok" "$fp2_a" "$work/alpha-h3-v2" || h3_failed=1
+    check_h3_identity_healthz "a6: beta.a6.test gen2 live HTTP/3 normal handshake regression" "$h3_curl" "$quic_port" "$h2" "$issuing_root" "acme-a6-ok" "$fp2_b" "$work/beta-h3-v2" || h3_failed=1
+    if [ "$h3_failed" -eq 0 ]; then
+      set_mode_h3_evidence "a6" "verified" "live HTTP/3 handshakes verified gen1 and gen2 for alpha.a6.test and beta.a6.test"
+    else
+      set_mode_h3_evidence "a6" "failed" "one or more live HTTP/3 probes failed"
+    fi
+  fi
+  a5_check_serialized_worker "a6: single serialized worker enforced across multi-SNI rotation" "$proxy_stats" || true
+  stop_tardi_a6
+
+  # --- Phase 3a: Fault — invalid/corrupt issued cert ----------------------
+  rm -f "$state_dir/groups/$gid1/renewal.json" "$state_dir/groups/$gid2/renewal.json"
+  local cc_before=0 cc_after=0
+  cc_before="$(a5_proxy_stat "$proxy_stats" corrupt_cert_responses 2>/dev/null || echo 0)"
+  a5_write_json "$proxy_ctrl" '{"mode":"corrupt_cert","retry_after":900,"run_tag":"alpn"}'
+  a5_set_clock_offset "$clock_file" "$offset_due"
+  start_tardi_a6 "corrupt-cert" "$state_dir" "${h1};${h2}" "tls-alpn-01" "false" "false"
+  local cc_wait=0 f_a=0 f_b=0
+  while [ "$cc_wait" -lt 100 ]; do
+    cc_after="$(a5_proxy_stat "$proxy_stats" corrupt_cert_responses 2>/dev/null || echo 0)"
+    f_a="$(a5_renewal_json_field "$state_dir/groups/$gid1/renewal.json" failures)"
+    f_b="$(a5_renewal_json_field "$state_dir/groups/$gid2/renewal.json" failures)"
+    if [ "$cc_after" -ge $((cc_before + 2)) ] && [ "${f_a:-0}" -ge 1 ] && [ "${f_b:-0}" -ge 1 ]; then
+      break
+    fi
+    cc_wait=$((cc_wait + 1)); sleep 0.25
+  done
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"alpn"}'
+  a5_set_clock_offset "$clock_file" "0"
+  local cc_cur_a cc_cur_b
+  cc_cur_a="$(read_current_generation_id "$state_dir/groups/$gid1/current")"
+  cc_cur_b="$(read_current_generation_id "$state_dir/groups/$gid2/current")"
+  if [ "$cc_after" -ge $((cc_before + 2)) ] && [ "${f_a:-0}" -ge 1 ] && [ "${f_b:-0}" -ge 1 ] \
+    && [ "$cc_cur_a" = "$gen2_a" ] && [ "$cc_cur_b" = "$gen2_b" ] \
+    && a6_wait_tardi_serving_sni "$main_port" "$h1" "$issuing_root" "$fp2_a" 20 \
+    && a6_wait_tardi_serving_sni "$main_port" "$h2" "$issuing_root" "$fp2_b" 20; then
+    ok "a6: corrupt issued cert rejected for both hosts; gen2 pointers and live fingerprints preserved"
+  else
+    bad "a6: corrupt issued cert rejected for both hosts; gen2 pointers and live fingerprints preserved" "cc_before=$cc_before cc_after=$cc_after f_a=${f_a:-0} f_b=${f_b:-0} cur_a=$cc_cur_a cur_b=$cc_cur_b"
+  fi
+  stop_tardi_a6
+
+  # --- Phase 3b: Fault — partial persistence failure ----------------------
+  if [ "$(id -u)" -ne 0 ]; then
+    rm -f "$state_dir/groups/$gid1/renewal.json" "$state_dir/groups/$gid2/renewal.json"
+    chmod 500 "$state_dir/groups/$gid1/generations" "$state_dir/groups/$gid2/generations"
+    a5_set_clock_offset "$clock_file" "$offset_due"
+    start_tardi_a6 "persist-fail" "$state_dir" "${h1};${h2}" "tls-alpn-01" "false" "false"
+    local pf_wait=0 pf_a=0 pf_b=0 pc_a="" pc_b=""
+    while [ "$pf_wait" -lt 100 ]; do
+      pf_a="$(a5_renewal_json_field "$state_dir/groups/$gid1/renewal.json" failures)"
+      pf_b="$(a5_renewal_json_field "$state_dir/groups/$gid2/renewal.json" failures)"
+      pc_a="$(a5_renewal_json_field "$state_dir/groups/$gid1/renewal.json" last_failure_class)"
+      pc_b="$(a5_renewal_json_field "$state_dir/groups/$gid2/renewal.json" last_failure_class)"
+      if [ "${pf_a:-0}" -ge 1 ] && [ "${pf_b:-0}" -ge 1 ]; then
+        break
+      fi
+      pf_wait=$((pf_wait + 1)); sleep 0.25
+    done
+    a5_set_clock_offset "$clock_file" "0"
+    chmod 700 "$state_dir/groups/$gid1/generations" "$state_dir/groups/$gid2/generations"
+    local pf_cur_a pf_cur_b
+    pf_cur_a="$(read_current_generation_id "$state_dir/groups/$gid1/current")"
+    pf_cur_b="$(read_current_generation_id "$state_dir/groups/$gid2/current")"
+    if [ "${pf_a:-0}" -ge 1 ] && [ "${pf_b:-0}" -ge 1 ] \
+      && [ "$pc_a" = "persistence" ] && [ "$pc_b" = "persistence" ] \
+      && [ "$pf_cur_a" = "$gen2_a" ] && [ "$pf_cur_b" = "$gen2_b" ] \
+      && [ ! -e "$state_dir/groups/$gid1/current.tmp" ] && [ ! -e "$state_dir/groups/$gid2/current.tmp" ] \
+      && a6_wait_tardi_serving_sni "$main_port" "$h1" "$issuing_root" "$fp2_a" 20 \
+      && a6_wait_tardi_serving_sni "$main_port" "$h2" "$issuing_root" "$fp2_b" 20; then
+      ok "a6: partial persistence failure preserves gen2 pointers and live fingerprints for both hosts"
+    else
+      local pf_errs=""
+      pf_errs="$(grep -oE 'class=[a-z]+, error=[A-Za-z0-9_]+' "$work/tardi-persist-fail.log" 2>/dev/null | tr '\n' ' ' || true)"
+      bad "a6: partial persistence failure preserves gen2 pointers and live fingerprints for both hosts" "pf_a=${pf_a:-0} ($pc_a) pf_b=${pf_b:-0} ($pc_b) cur_a=$pf_cur_a cur_b=$pf_cur_b errs=[${pf_errs}]"
+    fi
+    stop_tardi_a6
+  else
+    bad "a6: partial persistence failure preserves gen2 pointers and live fingerprints for both hosts" "missing required non-root execution (running as uid=0 bypasses chmod 500 generations/)"
+  fi
+
+  # --- Phase 3c: Fault — validation drop/revocation cleanup ---------------
+  rm -f "$state_dir/groups/$gid1/renewal.json" "$state_dir/groups/$gid2/renewal.json"
+  local dr_before=0 dr_after=0
+  dr_before="$(a5_proxy_stat "$bridge_stats" dropped_connections 2>/dev/null || echo 0)"
+  a5_write_json "$bridge_ctrl" '{"mode":"drop","round":3,"hold_host":""}'
+  a5_set_clock_offset "$clock_file" "$offset_due"
+  start_tardi_a6 "drop-val" "$state_dir" "${h1};${h2}" "tls-alpn-01" "false" "false"
+  local dr_wait=0 dr_f_a=0 dr_f_b=0
+  while [ "$dr_wait" -lt 80 ]; do
+    dr_after="$(a5_proxy_stat "$bridge_stats" dropped_connections 2>/dev/null || echo 0)"
+    dr_f_a="$(a5_renewal_json_field "$state_dir/groups/$gid1/renewal.json" failures)"
+    dr_f_b="$(a5_renewal_json_field "$state_dir/groups/$gid2/renewal.json" failures)"
+    if [ "$dr_after" -gt "$dr_before" ] && [ "${dr_f_a:-0}" -ge 1 ] && [ "${dr_f_b:-0}" -ge 1 ]; then
+      break
+    fi
+    dr_wait=$((dr_wait + 1)); sleep 0.25
+  done
+  a5_write_json "$bridge_ctrl" '{"mode":"pass","round":0}'
+  a5_set_clock_offset "$clock_file" "0"
+  check_no_cert_presented "a6: failed/dropped TLS-ALPN-01 validation leaves no selectable challenge cert" "$main_port" "$h1" "$work/drop-neg.out" "$work/drop-neg.err" "acme-tls/1" "-tls1_3" || true
+  if [ "$dr_after" -gt "$dr_before" ] && [ "${dr_f_a:-0}" -ge 1 ] && [ "${dr_f_b:-0}" -ge 1 ] \
+    && [ "$(read_current_generation_id "$state_dir/groups/$gid1/current")" = "$gen2_a" ] \
+    && [ "$(read_current_generation_id "$state_dir/groups/$gid2/current")" = "$gen2_b" ]; then
+    ok "a6: failed TLS-ALPN-01 validation records failure and preserves both gen2 identities"
+  else
+    bad "a6: failed TLS-ALPN-01 validation records failure and preserves both gen2 identities" "dr_before=$dr_before dr_after=$dr_after f_a=${dr_f_a:-0} f_b=${dr_f_b:-0} cur_a=$(read_current_generation_id "$state_dir/groups/$gid1/current") cur_b=$(read_current_generation_id "$state_dir/groups/$gid2/current")"
+  fi
+
+  # --- Phase 3d: SIGHUP reload preserves both gen2 identities -------------
+  local pre_hup_sz=0
+  pre_hup_sz="$(wc -c <"$work/tardi-drop-val.log" | tr -d '[:space:]')"
+  kill -HUP "$a3_tardi_pid" 2>/dev/null || true
+  local hup_wait=0 hup_seen=0
+  while [ "$hup_wait" -lt 60 ]; do
+    if tail -c "+$((pre_hup_sz + 1))" "$work/tardi-drop-val.log" 2>/dev/null | grep -q "configuration hot-reload applied"; then
+      hup_seen=1; break
+    fi
+    hup_wait=$((hup_wait + 1)); sleep 0.1
+  done
+  if [ "$hup_seen" -eq 1 ] \
+    && a6_wait_tardi_serving_sni "$main_port" "$h1" "$issuing_root" "$fp2_a" 20 \
+    && a6_wait_tardi_serving_sni "$main_port" "$h2" "$issuing_root" "$fp2_b" 20; then
+    ok "a6: SIGHUP reload preserves both gen2 SNI identities with no cross-host substitution"
+  else
+    bad "a6: SIGHUP reload preserves both gen2 SNI identities with no cross-host substitution" "hup_seen=$hup_seen $(log_summary tardi_log "$work/tardi-drop-val.log")"
+  fi
+  stop_tardi_a6
+
+  # --- Phase 3e: SIGTERM cancellation mid-active TLS-ALPN-01 challenge ----
+  rm -f "$state_dir/groups/$gid1/renewal.json" "$state_dir/groups/$gid2/renewal.json"
+  a5_write_json "$bridge_ctrl" "{\"mode\":\"hold\",\"round\":4,\"hold_host\":\"$h1\",\"ready_path\":\"$work/b4-ready\",\"release_path\":\"$work/b4-release\",\"timeout_path\":\"$work/b4-timeout\",\"hold_timeout_s\":25}"
+  a5_set_clock_offset "$clock_file" "$offset_due"
+  start_tardi_a6 "cancel-active" "$state_dir" "${h1};${h2}" "tls-alpn-01" "false" "false"
+  local cancel_ready=0 cancel_live=0
+  if a6_wait_for_file "$work/b4-ready" 45; then
+    cancel_ready=1
+    if a6_probe_active_challenge_cert "$main_port" "$h1" "$work/cancel-alpha" >/dev/null; then
+      cancel_live=1
+    fi
+  fi
+  local cancel_pid="$a3_tardi_pid" cancel_rc=0 cancel_status=""
+  a5_stop_pid_within_deadline "$cancel_pid" 5 "0" >/dev/null || cancel_rc=$?
+  cancel_status="$a5_shutdown_status"
+  a3_tardi_pid=""
+  printf 'go\n' >"$work/b4-release"
+  a5_write_json "$bridge_ctrl" '{"mode":"pass","round":0}'
+  a5_set_clock_offset "$clock_file" "0"
+  if [ "$cancel_ready" -eq 1 ] && [ "$cancel_live" -eq 1 ] && [ "$cancel_rc" -eq 0 ] \
+    && [ "$(read_current_generation_id "$state_dir/groups/$gid1/current")" = "$gen2_a" ] \
+    && [ "$(read_current_generation_id "$state_dir/groups/$gid2/current")" = "$gen2_b" ] \
+    && [ ! -e "$state_dir/groups/$gid1/current.tmp" ] && [ ! -e "$state_dir/groups/$gid2/current.tmp" ]; then
+    ok "a6: SIGTERM during active TLS-ALPN-01 challenge shuts down cleanly (<5s) with gen2 intact"
+  else
+    bad "a6: SIGTERM during active TLS-ALPN-01 challenge shuts down cleanly (<5s) with gen2 intact" "ready=$cancel_ready live=$cancel_live rc=$cancel_rc $cancel_status"
+  fi
+
+  # --- Phase 3e-expiry: Pending authz expires while held at shipping listener
+  # Uses a fresh state_expiry dir with clock_offset=0 so orders.zig, the
+  # TLS-ALPN registry expires_at, RFC 8737 notBefore/notAfter, and Pebble's
+  # own wall clock all agree on real UTC time.
+  local state_expiry="$work/state-expiry"
+  mkdir -p "$state_expiry"
+  chmod 0700 "$state_expiry"
+  local exp_rw_before=0 exp_rw_after=0
+  exp_rw_before="$(a5_proxy_stat "$proxy_stats" rewritten_authz_expires 2>/dev/null || echo 0)"
+  a5_write_json "$proxy_ctrl" "{\"mode\":\"passthrough\",\"retry_after\":900,\"run_tag\":\"expiry\",\"rewrite_authz_expires_host\":\"$h1\",\"rewrite_authz_expires_in_s\":8,\"rewrite_authz_expires_offset_s\":0,\"strip_challenges_by_host\":{\"$h2\":[\"http-01\",\"tls-alpn-01\"]}}"
+  a5_write_json "$bridge_ctrl" "{\"mode\":\"hold\",\"round\":5,\"hold_host\":\"$h1\",\"ready_path\":\"$work/b5-ready\",\"release_path\":\"$work/b5-release\",\"timeout_path\":\"$work/b5-timeout\",\"hold_timeout_s\":24}"
+  a5_set_clock_offset "$clock_file" "0"
+  start_tardi_a6 "expiry" "$state_expiry" "${h1};${h2}" "tls-alpn-01" "false" "false"
+  local exp_ready=0 exp_live=0 exp_res="" exp_fp="" exp_id=""
+  if a6_wait_for_file "$work/b5-ready" 45; then
+    exp_ready=1
+    if exp_res="$(a6_probe_active_challenge_cert "$main_port" "$h1" "$work/expiry-initial")"; then
+      IFS=$'\t' read -r exp_fp exp_id <<<"$exp_res"
+      a6_acme_id_digests+=("alpha expiry acmeIdentifier=$exp_id")
+      if [ -n "$exp_fp" ] && [ "$exp_fp" != "$(printf '%s' "$fp2_a" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')" ]; then
+        exp_live=1
+      fi
+    fi
+  fi
+  if [ "$exp_ready" -eq 1 ] && [ "$exp_live" -eq 1 ]; then
+    ok "a6: expiry test confirms exclusive acme-tls/1 challenge cert is initially selectable"
+    check_no_cert_presented "a6: expiry test hides temp cert on ordinary h2 while held" "$main_port" "$h1" "$work/exp-neg-h2.out" "$work/exp-neg-h2.err" "h2" "-tls1_3" || true
+    check_no_cert_presented "a6: expiry test rejects wrong SNI beta.a6.test with acme-tls/1" "$main_port" "$h2" "$work/exp-neg-beta.out" "$work/exp-neg-beta.err" "acme-tls/1" "-tls1_3" || true
+    local exp_real_epoch=0 now_epoch=0 exp_wait_s=10
+    exp_real_epoch="$(a5_proxy_stat "$proxy_stats" last_rewritten_expires_real_epoch 2>/dev/null || echo 0)"
+    now_epoch="$(date +%s)"
+    if [ "$exp_real_epoch" -gt "$now_epoch" ]; then
+      exp_wait_s=$((exp_real_epoch - now_epoch + 2))
+      [ "$exp_wait_s" -gt 16 ] && exp_wait_s=16
+      [ "$exp_wait_s" -lt 2 ] && exp_wait_s=2
+    fi
+    sleep "$exp_wait_s"
+    check_no_cert_presented "a6: expired active TLS-ALPN-01 challenge becomes unselectable while held" "$main_port" "$h1" "$work/expiry-after.out" "$work/expiry-after.err" "acme-tls/1" "-tls1_3" || true
+  else
+    bad "a6: expiry test confirms exclusive acme-tls/1 challenge cert is initially selectable" "ready=$exp_ready live=$exp_live $(log_summary tardi_log "$work/tardi-expiry.log")"
+  fi
+  a5_set_clock_offset "$clock_file" "0"
+  printf 'go\n' >"$work/b5-release"
+  a5_write_json "$bridge_ctrl" '{"mode":"pass","round":0}'
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"alpn"}'
+  local exp_wait=0 exp_f_a=0 exp_cls_a=""
+  while [ "$exp_wait" -lt 40 ]; do
+    exp_f_a="$(a5_renewal_json_field "$state_expiry/groups/$gid1/renewal.json" failures)"
+    exp_cls_a="$(a5_renewal_json_field "$state_expiry/groups/$gid1/renewal.json" last_failure_class)"
+    [ "${exp_f_a:-0}" -ge 1 ] && break
+    exp_wait=$((exp_wait + 1)); sleep 0.25
+  done
+  exp_rw_after="$(a5_proxy_stat "$proxy_stats" rewritten_authz_expires 2>/dev/null || echo 0)"
+  if [ "$exp_rw_after" -gt "$exp_rw_before" ] && [ "${exp_f_a:-0}" -ge 1 ] \
+    && [ ! -e "$state_expiry/groups/$gid1/current" ] \
+    && [ "$(read_current_generation_id "$state_dir/groups/$gid1/current")" = "$gen2_a" ] \
+    && [ "$(read_current_generation_id "$state_dir/groups/$gid2/current")" = "$gen2_b" ]; then
+    ok "a6: expired TLS-ALPN-01 authz records failure (class=${exp_cls_a:-unknown}), commits nothing, and keeps gen2 intact"
+  else
+    bad "a6: expired TLS-ALPN-01 authz records failure, commits nothing, and keeps gen2 intact" "rw_before=$exp_rw_before rw_after=$exp_rw_after f_a=${exp_f_a:-0} cls=${exp_cls_a:-none} exp_cur=$([ -e "$state_expiry/groups/$gid1/current" ] && echo present || echo absent) cur_a=$(read_current_generation_id "$state_dir/groups/$gid1/current") cur_b=$(read_current_generation_id "$state_dir/groups/$gid2/current")"
+  fi
+  stop_tardi_a6
+
+  # --- Phase 3f: Offline restart recovery (CA in outage mode) -------------
+  a5_write_json "$proxy_ctrl" '{"mode":"outage","run_tag":"alpn"}'
+  start_tardi_a6 "offline-restart" "$state_dir" "${h1};${h2}" "tls-alpn-01" "false" "false"
+  if a6_wait_tardi_serving_sni "$main_port" "$h1" "$issuing_root" "$fp2_a" 80 \
+    && a6_wait_tardi_serving_sni "$main_port" "$h2" "$issuing_root" "$fp2_b" 80; then
+    ok "a6: offline restart during CA outage serves both gen2 identities unchanged"
+  else
+    bad "a6: offline restart during CA outage serves both gen2 identities unchanged" "restarted gateway did not serve both gen2 certs"
+  fi
+  check_no_cert_presented "a6: offline restart has no orphaned challenge cert after cancellation" "$main_port" "$h1" "$work/post-cancel-alpn.out" "$work/post-cancel-alpn.err" "acme-tls/1" "-tls1_3" || true
+  stop_tardi_a6
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"alpn"}'
+
+  # --- Phase 4a: Single-process dual-mode (http-01,tls-alpn-01) -----------
+  local state_dual1="$work/state-dual1"
+  mkdir -p "$state_dual1"
+  chmod 0700 "$state_dual1"
+  local d1_a_alpn_b d1_b_http_b d1_a_http_b d1_b_alpn_b
+  d1_a_alpn_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:tls-alpn-01")"
+  d1_b_http_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:http-01")"
+  d1_a_http_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:http-01")"
+  d1_b_alpn_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:tls-alpn-01")"
+  a5_write_json "$proxy_ctrl" "{\"mode\":\"passthrough\",\"run_tag\":\"dual1\",\"strip_challenges_by_host\":{\"$h1\":[\"http-01\"]}}"
+  a5_write_json "$http_tap_ctrl" "{\"mode\":\"hold\",\"round\":1,\"ready_path\":\"$work/d1-ready\",\"release_path\":\"$work/d1-release\",\"timeout_path\":\"$work/d1-timeout\",\"hold_timeout_s\":20}"
+  start_tardi_a6 "dual-1" "$state_dual1" "${h1};${h2}" "http-01,tls-alpn-01" "true" "false"
+
+  local d1_ready=0 d1_host="" d1_path=""
+  if a6_wait_for_file "$work/d1-ready" 45; then
+    d1_ready=1
+    IFS=$'\t' read -r d1_host d1_path <"$work/d1-ready"
+    local d1_good_code d1_wrong_host_code d1_wrong_tok_code d1_pre_redir_code
+    d1_good_code="$(curl -s --max-time 2 -o "$work/d1-good.body" -w '%{http_code}' -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}${d1_path}" || echo "")"
+    d1_wrong_host_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${h1}" "http://127.0.0.1:${http01_tardi_port}${d1_path}" || echo "")"
+    d1_wrong_tok_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}/.well-known/acme-challenge/nonexistent-token-a6" || echo "")"
+    d1_pre_redir_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}/some/page" || echo "")"
+    if [ "$d1_host" = "$h2" ] && [ "$d1_good_code" = "200" ] && [ "$d1_wrong_host_code" = "404" ] && [ "$d1_wrong_tok_code" = "404" ] && [ "$d1_pre_redir_code" = "404" ]; then
+      ok "a6: dual-mode active HTTP-01 isolates host/token and defers redirect until publication"
+    else
+      bad "a6: dual-mode active HTTP-01 isolates host/token and defers redirect until publication" "host=$d1_host good=$d1_good_code wrong_host=$d1_wrong_host_code wrong_tok=$d1_wrong_tok_code pre_redir=$d1_pre_redir_code"
+    fi
+    printf 'go\n' >"$work/d1-release"
+  else
+    bad "a6: dual-mode active HTTP-01 isolates host/token and defers redirect until publication" "timed out waiting for beta HTTP-01 hold"
+  fi
+  a5_write_json "$http_tap_ctrl" '{"mode":"pass","round":0}'
+
+  if [ "$d1_ready" -eq 1 ] && a6_wait_for_cert "$state_dual1" "$gid1" 45 && a6_wait_for_cert "$state_dual1" "$gid2" 45; then
+    local d1_a_alpn_a d1_b_http_a d1_a_http_a d1_b_alpn_a
+    d1_a_alpn_a="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:tls-alpn-01")"
+    d1_b_http_a="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:http-01")"
+    d1_a_http_a="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:http-01")"
+    d1_b_alpn_a="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:tls-alpn-01")"
+    if [ "$((d1_a_alpn_a - d1_a_alpn_b))" -ge 1 ] && [ "$((d1_b_http_a - d1_b_http_b))" -ge 1 ] \
+      && [ "$((d1_a_http_a - d1_a_http_b))" -eq 0 ] && [ "$((d1_b_alpn_a - d1_b_alpn_b))" -eq 0 ]; then
+      ok "a6: single-process dual-mode (http-01,tls-alpn-01) issued alpha via tls-alpn-01 and beta via http-01"
+    else
+      bad "a6: single-process dual-mode (http-01,tls-alpn-01) issued alpha via tls-alpn-01 and beta via http-01" "deltas a_alpn=$((d1_a_alpn_a - d1_a_alpn_b)) b_http=$((d1_b_http_a - d1_b_http_b)) a_http=$((d1_a_http_a - d1_a_http_b)) b_alpn=$((d1_b_alpn_a - d1_b_alpn_b))"
+    fi
+    local d1_redir_code d1_redir_loc
+    d1_redir_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}/some/page" || echo "")"
+    d1_redir_loc="$(curl -s -D - -o /dev/null -H "Host: ${h2}" "http://127.0.0.1:${http01_tardi_port}/some/page" | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r\n')"
+    check_https_redirect "a6: dual-mode ordinary HTTP request redirects after publication" "$d1_redir_code" "$d1_redir_loc" "https://${h2}:${main_port}/some/page" || true
+  else
+    bad "a6: single-process dual-mode (http-01,tls-alpn-01) issuance" "timed out waiting for dual-mode certificates"
+  fi
+  local d1_gen_a="" d1_gen_b=""
+  d1_gen_a="$(read_current_generation_id "$state_dual1/groups/$gid1/current" 2>/dev/null || echo "")"
+  d1_gen_b="$(read_current_generation_id "$state_dual1/groups/$gid2/current" 2>/dev/null || echo "")"
+  stop_tardi_a6
+
+  # --- Phase 4b: Reverse dual-mode preference (tls-alpn-01,http-01) -------
+  local state_dual2="$work/state-dual2"
+  mkdir -p "$state_dual2"
+  chmod 0700 "$state_dual2"
+  local d2_a_alpn_b d2_b_http_b d2_a_http_b d2_b_alpn_b
+  d2_a_alpn_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:tls-alpn-01")"
+  d2_b_http_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:http-01")"
+  d2_a_http_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:http-01")"
+  d2_b_alpn_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:tls-alpn-01")"
+  a5_write_json "$proxy_ctrl" "{\"mode\":\"passthrough\",\"run_tag\":\"dual2\",\"strip_challenges_by_host\":{\"$h2\":[\"tls-alpn-01\"]}}"
+  start_tardi_a6 "dual-2" "$state_dual2" "${h1};${h2}" "tls-alpn-01,http-01" "false" "false"
+
+  if a6_wait_for_cert "$state_dual2" "$gid1" 45 && a6_wait_for_cert "$state_dual2" "$gid2" 45; then
+    local d2_a_alpn_a d2_b_http_a d2_a_http_a d2_b_alpn_a
+    d2_a_alpn_a="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:tls-alpn-01")"
+    d2_b_http_a="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:http-01")"
+    d2_a_http_a="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:http-01")"
+    d2_b_alpn_a="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:tls-alpn-01")"
+    if [ "$((d2_a_alpn_a - d2_a_alpn_b))" -ge 1 ] && [ "$((d2_b_http_a - d2_b_http_b))" -ge 1 ] \
+      && [ "$((d2_a_http_a - d2_a_http_b))" -eq 0 ] && [ "$((d2_b_alpn_a - d2_b_alpn_b))" -eq 0 ]; then
+      ok "a6: reverse dual-mode (tls-alpn-01,http-01) prefers tls-alpn-01 for alpha and uses http-01 for beta"
+    else
+      bad "a6: reverse dual-mode (tls-alpn-01,http-01) prefers tls-alpn-01 for alpha and uses http-01 for beta" "deltas a_alpn=$((d2_a_alpn_a - d2_a_alpn_b)) b_http=$((d2_b_http_a - d2_b_http_b)) a_http=$((d2_a_http_a - d2_a_http_b)) b_alpn=$((d2_b_alpn_a - d2_b_alpn_b))"
+    fi
+  else
+    bad "a6: reverse dual-mode (tls-alpn-01,http-01) issuance" "timed out waiting for certificates"
+  fi
+  local d2_gen_a="" d2_gen_b=""
+  d2_gen_a="$(read_current_generation_id "$state_dual2/groups/$gid1/current" 2>/dev/null || echo "")"
+  d2_gen_b="$(read_current_generation_id "$state_dual2/groups/$gid2/current" 2>/dev/null || echo "")"
+  stop_tardi_a6
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"http01"}'
+
+  # --- Phase 5: Separate HTTP-01-only regression + redirect exemption -----
+  local state_http01="$work/state-http01"
+  mkdir -p "$state_http01"
+  chmod 0700 "$state_http01"
+  start_tardi_a6 "http01-only" "$state_http01" "$h_http" "http-01" "true" "false"
+  if a6_wait_for_cert "$state_http01" "$gid_http" 45; then
+    ok "a6: HTTP-01-only regression remains functional with HTTPS redirect enabled"
+  else
+    bad "a6: HTTP-01-only regression remains functional with HTTPS redirect enabled" "timed out waiting for gamma.a6.test certificate; $(log_summary tardi_log "$work/tardi-http01-only.log")"
+  fi
+  local redir_code redir_loc
+  redir_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${h_http}" "http://127.0.0.1:${http01_tardi_port}/some/page" || echo "")"
+  redir_loc="$(curl -s -D - -o /dev/null -H "Host: ${h_http}" "http://127.0.0.1:${http01_tardi_port}/some/page" | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r\n')"
+  check_https_redirect "a6: ordinary HTTP request redirects to HTTPS" "$redir_code" "$redir_loc" "https://${h_http}:${main_port}/some/page" || true
+  local gamma_gen=""
+  gamma_gen="$(read_current_generation_id "$state_http01/groups/$gid_http/current" 2>/dev/null || echo "")"
+  stop_tardi_a6
+
+  # --- Phase 6: Strict secret-redaction scan across ALL logs & metrics ----
+  local -a a6_secrets=(
+    "alpn account key=$(private_key_secret_sample "$state_dir/account.key" || true)"
+    "alpha gen1 leaf key=$gen1_a_key_sample"
+    "beta gen1 leaf key=$gen1_b_key_sample"
+    "alpha gen2 leaf key=$(private_key_secret_sample "$state_dir/groups/$gid1/generations/$gen2_a/leaf.key" || true)"
+    "beta gen2 leaf key=$(private_key_secret_sample "$state_dir/groups/$gid2/generations/$gen2_b/leaf.key" || true)"
+    "expiry account key=$(private_key_secret_sample "$state_expiry/account.key" || true)"
+    "dual1 account key=$(private_key_secret_sample "$state_dual1/account.key" || true)"
+    "dual1 alpha leaf key=$(private_key_secret_sample "$state_dual1/groups/$gid1/generations/$d1_gen_a/leaf.key" || true)"
+    "dual1 beta leaf key=$(private_key_secret_sample "$state_dual1/groups/$gid2/generations/$d1_gen_b/leaf.key" || true)"
+    "dual2 account key=$(private_key_secret_sample "$state_dual2/account.key" || true)"
+    "dual2 alpha leaf key=$(private_key_secret_sample "$state_dual2/groups/$gid1/generations/$d2_gen_a/leaf.key" || true)"
+    "dual2 beta leaf key=$(private_key_secret_sample "$state_dual2/groups/$gid2/generations/$d2_gen_b/leaf.key" || true)"
+    "http01 account key=$(private_key_secret_sample "$state_http01/account.key" || true)"
+    "gamma leaf key=$(private_key_secret_sample "$state_http01/groups/$gid_http/generations/$gamma_gen/leaf.key" || true)"
+  )
+  local dentry
+  for dentry in "${a6_acme_id_digests[@]+"${a6_acme_id_digests[@]}"}"; do
+    a6_secrets+=("$dentry")
+  done
+  local thumb_alpn="" thumb_exp="" thumb_d1="" thumb_d2="" thumb_h=""
+  thumb_alpn="$(compute_es256_jwk_thumbprint "$state_dir/account.key" 2>/dev/null || echo "")"
+  thumb_exp="$(compute_es256_jwk_thumbprint "$state_expiry/account.key" 2>/dev/null || echo "")"
+  thumb_d1="$(compute_es256_jwk_thumbprint "$state_dual1/account.key" 2>/dev/null || echo "")"
+  thumb_d2="$(compute_es256_jwk_thumbprint "$state_dual2/account.key" 2>/dev/null || echo "")"
+  thumb_h="$(compute_es256_jwk_thumbprint "$state_http01/account.key" 2>/dev/null || echo "")"
+  local alpn_tok_count=0 alpn_a_n=0 alpn_b_n=0 d1_a_n=0 d2_a_n=0
+  if [ -r "$a6_token_file" ]; then
+    while IFS=$'\t' read -r rtag thost ttype ttok; do
+      [ -n "$ttok" ] || continue
+      if [ "$ttype" = "tls-alpn-01" ]; then
+        alpn_tok_count=$((alpn_tok_count + 1))
+        local rthumb=""
+        case "$rtag" in
+          alpn)
+            rthumb="$thumb_alpn"
+            [ "$thost" = "$h1" ] && alpn_a_n=$((alpn_a_n + 1))
+            [ "$thost" = "$h2" ] && alpn_b_n=$((alpn_b_n + 1))
+            ;;
+          expiry)
+            rthumb="$thumb_exp"
+            ;;
+          dual1)
+            rthumb="$thumb_d1"
+            [ "$thost" = "$h1" ] && d1_a_n=$((d1_a_n + 1))
+            ;;
+          dual2)
+            rthumb="$thumb_d2"
+            [ "$thost" = "$h1" ] && d2_a_n=$((d2_a_n + 1))
+            ;;
+          http01)
+            rthumb="$thumb_h"
+            ;;
+        esac
+        a6_secrets+=("tls-alpn-01 token ${rtag} ${alpn_tok_count}=$ttok")
+        a6_secrets+=("tls-alpn-01 key_auth ${rtag} ${alpn_tok_count}=${rthumb:+${ttok}.${rthumb}}")
+      fi
+    done < <(sort -u "$a6_token_file")
+  fi
+  [ "$alpn_a_n" -ge 1 ] || a6_secrets+=("tls-alpn-01 captured alpn alpha tokens=")
+  [ "$alpn_b_n" -ge 1 ] || a6_secrets+=("tls-alpn-01 captured alpn beta tokens=")
+  [ "$d1_a_n" -ge 1 ] || a6_secrets+=("tls-alpn-01 captured dual1 alpha tokens=")
+  [ "$d2_a_n" -ge 1 ] || a6_secrets+=("tls-alpn-01 captured dual2 alpha tokens=")
+  local tok_count=0
+  if [ -r "$http_tap_log" ]; then
+    while IFS=$'\t' read -r thost tpath _tstat; do
+      case "$tpath" in
+        /.well-known/acme-challenge/*)
+          local tok="${tpath##*/}"
+          [ -n "$tok" ] || continue
+          tok_count=$((tok_count + 1))
+          a6_secrets+=("http01 token $tok_count=$tok")
+          [ "$thost" = "$h2" ] && a6_secrets+=("dual1 beta key_auth $tok_count=${thumb_d1:+${tok}.${thumb_d1}}")
+          [ "$thost" = "$h2" ] && a6_secrets+=("dual2 beta key_auth $tok_count=${thumb_d2:+${tok}.${thumb_d2}}")
+          [ "$thost" = "$h_http" ] && a6_secrets+=("gamma key_auth $tok_count=${thumb_h:+${tok}.${thumb_h}}")
+          ;;
+      esac
+    done < <(sort -u "$http_tap_log")
+  fi
+  if [ "$tok_count" -eq 0 ]; then
+    a6_secrets+=("http01 captured tokens=")
+  fi
+  check_logs_for_secrets \
+    "a6: all gateway logs and metrics leak no keys, tokens, key authorizations, or acmeIdentifier digests" \
+    "${a6_secrets[@]}" \
+    -- "${all_a6_logs[@]}"
+}
 
 # Isolated subshell entrypoint for run_mode_subprocess so parent-shell
 # variables (mode, pass, fail, result_rows) stay untouched across submodes.
@@ -5929,7 +7636,7 @@ run_mode_subprocess() {
   # crashes before writing results can never cause stale passes to be ingested.
   if [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
     if ! rm -f -- "$sub_json" 2>/dev/null || [ -e "$sub_json" ] || [ -L "$sub_json" ]; then
-      if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+      if [ "$submode" = "a4" ] || [ "$submode" = "a5" ] || [ "$submode" = "a6" ]; then
         set_mode_h3_evidence "$submode" "failed" "$submode submode results could not be cleared before launch"
       fi
       bad "$submode: mode aggregation" "failed to remove stale submode results JSON before launch"
@@ -5938,7 +7645,7 @@ run_mode_subprocess() {
   fi
   if [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
     if ! rm -f -- "$sub_junit" 2>/dev/null || [ -e "$sub_junit" ] || [ -L "$sub_junit" ]; then
-      if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+      if [ "$submode" = "a4" ] || [ "$submode" = "a5" ] || [ "$submode" = "a6" ]; then
         set_mode_h3_evidence "$submode" "failed" "$submode submode results could not be cleared before launch"
       fi
       bad "$submode: mode aggregation" "failed to remove stale submode results JUnit before launch"
@@ -5949,7 +7656,7 @@ run_mode_subprocess() {
   (run_mode_isolated "$submode" "$started_at") || sub_rc=$?
 
   if [ -L "$sub_json" ] || [ ! -f "$sub_json" ] || [ ! -r "$sub_json" ]; then
-    if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+    if [ "$submode" = "a4" ] || [ "$submode" = "a5" ] || [ "$submode" = "a6" ]; then
       set_mode_h3_evidence "$submode" "failed" "$submode submode results missing or invalid"
     fi
     bad "$submode: mode execution" "subprocess exited without fresh regular results JSON (rc=$sub_rc)"
@@ -5988,7 +7695,7 @@ if data.get("started_at") != want_started:
     print("ERR:started_at_mismatch", file=sys.stderr)
     sys.exit(1)
 h3_present = "h3_evidence" in data
-if want_mode in ("a4", "a5") and not h3_present:
+if want_mode in ("a4", "a5", "a6") and not h3_present:
     print("ERR:missing_h3_evidence", file=sys.stderr)
     sys.exit(1)
 if h3_present:
@@ -6004,7 +7711,7 @@ if h3_present:
     if not isinstance(h3_detail, str):
         print("ERR:invalid_h3_detail", file=sys.stderr)
         sys.exit(1)
-    if want_mode in ("a4", "a5"):
+    if want_mode in ("a4", "a5", "a6"):
         with open(h3_out_path, "w") as hf:
             json.dump({"status": h3_status, "detail": h3_detail}, hf)
 cases = data.get("cases")
@@ -6052,13 +7759,13 @@ PY
 )" || parse_rc=$?
   if [ "$parse_rc" -ne 0 ] || [ -z "$row_lines" ]; then
     rm -f -- "$h3_meta_tmp"
-    if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+    if [ "$submode" = "a4" ] || [ "$submode" = "a5" ] || [ "$submode" = "a6" ]; then
       set_mode_h3_evidence "$submode" "failed" "$submode submode results failed validation"
     fi
     bad "$submode: mode aggregation" "submode results JSON failed freshness/consistency validation"
     return 1
   fi
-  if [ "$submode" = "a4" ] || [ "$submode" = "a5" ]; then
+  if [ "$submode" = "a4" ] || [ "$submode" = "a5" ] || [ "$submode" = "a6" ]; then
     local parsed_h3_status="" parsed_h3_detail="" h3_read_rc=0
     parsed_h3_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$h3_meta_tmp" 2>/dev/null)" || h3_read_rc=$?
     if [ "$h3_read_rc" -eq 0 ]; then

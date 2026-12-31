@@ -532,29 +532,38 @@ pub fn run(cfg: *edge_config.EdgeConfig) !void {
     var published_hosts: ?acme_activation.PublishedHosts = null;
     defer if (published_hosts) |*p| p.deinit();
 
+    const acme_challenge_policy = if (cfg.tls_acme_enabled)
+        try http.acme.groups.parseChallengePolicy(cfg.tls_acme_challenges)
+    else
+        http.acme.groups.ChallengePolicy.defaultHttp01();
+    const acme_tls_alpn_hook_active = build_options.acme_tls_alpn_test_hook_enabled and cfg.tls_acme_test_tls_alpn_challenge.len > 0;
+    const acme_tls_alpn_enabled = cfg.tls_acme_enabled and (acme_challenge_policy.tls_alpn01 or acme_tls_alpn_hook_active);
+
     var acme_http01_listener: http.acme_http01_listener.Listener = undefined;
     var acme_http01_listener_active = false;
     defer if (acme_http01_listener_active) acme_http01_listener.deinit();
     if (cfg.tls_acme_enabled) {
         published_hosts = acme_activation.PublishedHosts.init(state_allocator);
-        const http01_addr = try edge_config.parseAcmeHttp01Listen(cfg.tls_acme_http01_listen);
-        acme_http01_listener.start(state_allocator, http01_addr.host, http01_addr.port, .{
-            .managed_hosts = cfg.tls_acme_domains,
-            .store = &state.acme_challenge_store.?,
-            // §8.0: "per-IP accept cap shared with existing accept limits"
-            // (#897 review) -- the same configured bound as the main
-            // listener's per-IP cap, enforced independently in this
-            // listener's own small bounded pool.
-            .max_connections_per_ip = cfg.max_connections_per_ip,
-            .https_redirect = if (cfg.tls_https_redirect) .{
-                .published = .{ .ctx = &published_hosts.?, .isPublishedFn = acmePublishedHostCheck },
-                .https_port = cfg.listen_port,
-            } else null,
-        }) catch |err| {
-            state.logger.err(null, "failed to bind ACME HTTP-01 challenge listener on {s}:{d}: {}", .{ http01_addr.host, http01_addr.port, err });
-            return err;
-        };
-        acme_http01_listener_active = true;
+        if (acme_challenge_policy.http01 or cfg.tls_https_redirect) {
+            const http01_addr = try edge_config.parseAcmeHttp01Listen(cfg.tls_acme_http01_listen);
+            acme_http01_listener.start(state_allocator, http01_addr.host, http01_addr.port, .{
+                .managed_hosts = cfg.tls_acme_domains,
+                .store = &state.acme_challenge_store.?,
+                // §8.0: "per-IP accept cap shared with existing accept limits"
+                // (#897 review) -- the same configured bound as the main
+                // listener's per-IP cap, enforced independently in this
+                // listener's own small bounded pool.
+                .max_connections_per_ip = cfg.max_connections_per_ip,
+                .https_redirect = if (cfg.tls_https_redirect) .{
+                    .published = .{ .ctx = &published_hosts.?, .isPublishedFn = acmePublishedHostCheck },
+                    .https_port = cfg.listen_port,
+                } else null,
+            }) catch |err| {
+                state.logger.err(null, "failed to bind ACME HTTP-01 challenge listener on {s}:{d}: {}", .{ http01_addr.host, http01_addr.port, err });
+                return err;
+            };
+            acme_http01_listener_active = true;
+        }
     }
 
     // #884 (design §9.3 "model a: preloaded owner"): the ACME CA trust
@@ -728,7 +737,7 @@ pub fn run(cfg: *edge_config.EdgeConfig) !void {
             }
             native_tls_provider = native_credentials.?.provider();
             h3_credential_provider = native_credentials.?.provider();
-            if (cfg.tls_acme_enabled) {
+            if (acme_tls_alpn_enabled) {
                 acme_tls_alpn_registry = http.acme.tls_alpn_challenges.Registry.init(state_allocator);
                 acme_tls_alpn_registry_present = true;
                 acme_tls_alpn_provider = http.acme.tls_alpn_credential.Provider.init(
@@ -738,7 +747,7 @@ pub fn run(cfg: *edge_config.EdgeConfig) !void {
                     native_credentials.?.entropy_source.entropy(),
                 );
                 native_tls_provider = acme_tls_alpn_provider.credentialProvider();
-                if (build_options.acme_tls_alpn_test_hook_enabled and cfg.tls_acme_test_tls_alpn_challenge.len > 0) {
+                if (acme_tls_alpn_hook_active) {
                     seedAcmeTlsAlpnTestChallenge(&acme_tls_alpn_registry, cfg.tls_acme_test_tls_alpn_challenge) catch |err| {
                         state.logger.err(null, "TARDIGRADE_ACME_TEST_TLS_ALPN_CHALLENGE rejected at startup ({s}); refusing to start", .{@errorName(err)});
                         return err;
@@ -802,6 +811,8 @@ pub fn run(cfg: *edge_config.EdgeConfig) !void {
             },
             .store = &native_credentials.?,
             .challenge_store = &state.acme_challenge_store.?,
+            .tls_alpn_registry = if (acme_tls_alpn_registry_present) &acme_tls_alpn_registry else null,
+            .challenge_policy = acme_challenge_policy,
             .published = &published_hosts.?,
             .prepare_current_credentials = prepareCurrentAcmeCredentials,
             .credential_config_ctx = &config_store,

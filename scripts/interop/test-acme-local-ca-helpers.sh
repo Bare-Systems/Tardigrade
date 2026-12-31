@@ -1900,5 +1900,148 @@ assert_eq "a6 r8737 wrong san rc" "$rc" "1"
 a6_verify_challenge_cert_der "$a6_helper_dir/r8737-not_crit.der" "alpha.a6.test" >/dev/null 2>&1 && rc=0 || rc=$?
 assert_eq "a6 r8737 non-critical rc" "$rc" "1"
 
+# Raw TLS-ALPN-01 token leak must fail independently of its SHA-256 acmeIdentifier hex digest.
+a6_raw_tok="raw-tls-alpn01-secret-token-value-1234567890"
+a6_raw_ka="${a6_raw_tok}.fakeThumbprintValueABCDEF"
+a6_raw_digest="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$a6_raw_ka")"
+printf 'diagnostic line token=%s\n' "$a6_raw_tok" >"$a6_helper_dir/leaked-alpn-raw.log"
+reset_counts
+check_logs_for_secrets "a6 digest-only misses raw token" \
+  "alpha acmeIdentifier=$a6_raw_digest" \
+  -- "$a6_helper_dir/leaked-alpn-raw.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 digest-only misses raw token rc" "$rc" "0"
+reset_counts
+check_logs_for_secrets "a6 raw tls-alpn-01 token leak fails" \
+  "alpha acmeIdentifier=$a6_raw_digest" \
+  "tls-alpn-01 token alpn 1=$a6_raw_tok" \
+  "tls-alpn-01 key_auth alpn 1=$a6_raw_ka" \
+  -- "$a6_helper_dir/leaked-alpn-raw.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a6 raw tls-alpn-01 token leak rc" "$rc" "1"
+
+# a6_fd_thread_counts must return positive numeric counts for a live PID and fail on a dead PID.
+a6_live_obs="$(a6_fd_thread_counts "$$" 2>/dev/null)" && rc=0 || rc=$?
+assert_eq "a6 fd_thread_counts live pid rc" "$rc" "0"
+IFS=$'\t' read -r a6_live_fd a6_live_thr <<<"$a6_live_obs"
+a6_live_valid=0
+[[ "$a6_live_fd" =~ ^[1-9][0-9]*$ ]] && [[ "$a6_live_thr" =~ ^[1-9][0-9]*$ ]] && a6_live_valid=1
+assert_eq "a6 fd_thread_counts live pid positive" "$a6_live_valid" "1"
+a6_dead_obs="$(a6_fd_thread_counts 999999 2>/dev/null)" && rc=0 || rc=$?
+assert_eq "a6 fd_thread_counts dead pid rc" "$rc" "1"
+assert_eq "a6 fd_thread_counts dead pid no synthetic zero" "$a6_dead_obs" ""
+
+# start_a5_ca_proxy captures selected tls-alpn-01 token into 0600 fixture and rewrites pending authz expires once.
+a6_proxy_dir="$a6_helper_dir/proxy-test"
+mkdir -p "$a6_proxy_dir/certs"
+cat >"$a6_proxy_dir/certs/ca.cnf" <<'CNF'
+[req]
+distinguished_name=dn
+x509_extensions=v3
+prompt=no
+[dn]
+CN=A6 Test Proxy CA
+[v3]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+CNF
+cat >"$a6_proxy_dir/certs/ext.cnf" <<'CNF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1
+CNF
+openssl ecparam -name prime256v1 -genkey -noout -out "$a6_proxy_dir/certs/ca.key" 2>/dev/null
+openssl req -x509 -new -key "$a6_proxy_dir/certs/ca.key" -sha256 -days 2 -config "$a6_proxy_dir/certs/ca.cnf" -out "$a6_proxy_dir/certs/ca.pem" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$a6_proxy_dir/certs/server.key" 2>/dev/null
+openssl req -new -key "$a6_proxy_dir/certs/server.key" -subj "/CN=127.0.0.1" -out "$a6_proxy_dir/certs/server.csr" 2>/dev/null
+openssl x509 -req -in "$a6_proxy_dir/certs/server.csr" -CA "$a6_proxy_dir/certs/ca.pem" -CAkey "$a6_proxy_dir/certs/ca.key" -CAcreateserial \
+  -days 2 -sha256 -extfile "$a6_proxy_dir/certs/ext.cnf" -out "$a6_proxy_dir/certs/server.pem" 2>/dev/null
+a6_up_port="$(free_port)"
+a6_px_port="$(free_port)"
+a6_px_ctrl="$a6_proxy_dir/ctrl.json"
+a6_px_stats="$a6_proxy_dir/stats.json"
+a6_px_log="$a6_proxy_dir/proxy.log"
+a6_px_tok="$a6_proxy_dir/tokens.tsv"
+: >"$a6_px_log"
+a5_write_json "$a6_px_ctrl" '{"mode":"passthrough","run_tag":"alpn","rewrite_authz_expires_host":"alpha.a6.test","rewrite_authz_expires_in_s":8,"rewrite_authz_expires_offset_s":100}'
+python3 - "$a6_up_port" "$a6_proxy_dir/certs/server.pem" "$a6_proxy_dir/certs/server.key" "$a6_proxy_dir/up.ready" <<'PY' &
+import http.server, json, ssl, sys
+port, cert, key, ready = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/dir":
+            body = json.dumps({"newOrder": f"https://127.0.0.1:{port}/new-order"}).encode()
+        elif self.path == "/authz/1":
+            body = json.dumps({
+                "identifier": {"type": "dns", "value": "alpha.a6.test"},
+                "status": "pending",
+                "expires": "2099-01-01T00:00:00Z",
+                "challenges": [
+                    {"type": "tls-alpn-01", "url": f"https://127.0.0.1:{port}/chal/1", "token": "mock-alpn-tok-xyz-123456"}
+                ],
+            }).encode()
+        else:
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        if ln: self.rfile.read(ln)
+        body = json.dumps({"type": "tls-alpn-01", "status": "processing", "url": f"https://127.0.0.1:{port}/chal/1", "token": "mock-alpn-tok-xyz-123456"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+open(ready, "w").write("ok\n")
+srv.serve_forever()
+PY
+a6_up_pid=$!
+wait_file "$a6_proxy_dir/up.ready"
+start_a5_ca_proxy "$a6_px_port" "$a6_up_port" "$a6_proxy_dir/certs/ca.pem" \
+  "$a6_proxy_dir/certs/server.pem" "$a6_proxy_dir/certs/server.key" \
+  "$a6_px_ctrl" "$a6_px_stats" "$a6_px_log" \
+  "$a6_proxy_dir/px.out" "$a6_proxy_dir/px.err" "$a6_px_tok"
+a6_px_pid="$a5_proxy_pid"
+for _ in $(seq 1 40); do
+  curl -s --cacert "$a6_proxy_dir/certs/ca.pem" --max-time 1 "https://127.0.0.1:${a6_px_port}/dir" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+a6_authz_1="$(curl -s --cacert "$a6_proxy_dir/certs/ca.pem" --max-time 2 "https://127.0.0.1:${a6_px_port}/authz/1")"
+a6_authz_2="$(curl -s --cacert "$a6_proxy_dir/certs/ca.pem" --max-time 2 "https://127.0.0.1:${a6_px_port}/authz/1")"
+curl -s --cacert "$a6_proxy_dir/certs/ca.pem" --max-time 2 -X POST -d '{}' "https://127.0.0.1:${a6_px_port}/chal/1" >/dev/null
+kill "$a6_px_pid" "$a6_up_pid" 2>/dev/null || true
+wait "$a6_px_pid" "$a6_up_pid" 2>/dev/null || true
+a6_px_check="$(python3 - "$a6_authz_1" "$a6_authz_2" "$a6_px_stats" "$a6_px_tok" <<'PY'
+import datetime, json, os, stat, sys
+a1 = json.loads(sys.argv[1])
+a2 = json.loads(sys.argv[2])
+st = json.load(open(sys.argv[3]))
+tok_path = sys.argv[4]
+exp1 = datetime.datetime.strptime(a1["expires"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+now = datetime.datetime.now(datetime.timezone.utc)
+delta = (exp1 - now).total_seconds()
+mode = stat.S_IMODE(os.stat(tok_path).st_mode)
+tok_txt = open(tok_path).read().strip()
+ok = (
+    95 <= delta <= 118
+    and a2["expires"] == "2099-01-01T00:00:00Z"
+    and st["rewritten_authz_expires"] == 1
+    and mode == 0o600
+    and tok_txt == "alpn\talpha.a6.test\ttls-alpn-01\tmock-alpn-tok-xyz-123456"
+)
+print("ok" if ok else f"fail delta={delta:.1f} a2={a2['expires']} rw={st['rewritten_authz_expires']} mode={oct(mode)} tok={tok_txt!r}")
+PY
+)"
+assert_eq "a6 proxy expiry rewrite once and 0600 token capture" "$a6_px_check" "ok"
+
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

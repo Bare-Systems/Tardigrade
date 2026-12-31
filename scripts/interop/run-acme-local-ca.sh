@@ -4467,10 +4467,11 @@ start_a5_ca_proxy() {
   local listen_port="$1" upstream_port="$2" upstream_ca="$3"
   local server_cert="$4" server_key="$5"
   local ctrl_path="$6" stats_path="$7" log_path="$8" out_path="$9" err_path="${10}"
+  local token_log_path="${11:-}"
   python3 - "$listen_port" "$upstream_port" "$upstream_ca" \
-    "$server_cert" "$server_key" "$ctrl_path" "$stats_path" "$log_path" \
+    "$server_cert" "$server_key" "$ctrl_path" "$stats_path" "$log_path" "$token_log_path" \
     >"$out_path" 2>"$err_path" <<'PY' &
-import base64, http.client, json, os, socket, ssl, sys, threading, urllib.parse
+import base64, datetime, http.client, json, os, socket, ssl, sys, threading, urllib.parse
 
 (
     listen_port,
@@ -4481,7 +4482,8 @@ import base64, http.client, json, os, socket, ssl, sys, threading, urllib.parse
     ctrl_path,
     stats_path,
     log_path,
-) = sys.argv[1:9]
+    token_log_path,
+) = sys.argv[1:10]
 listen_port = int(listen_port)
 upstream_port = int(upstream_port)
 
@@ -4492,6 +4494,9 @@ stats = {
     "rate_limited_posts": 0,
     "outage_attempts": 0,
     "corrupt_cert_responses": 0,
+    "rewritten_authz_expires": 0,
+    "last_rewritten_expires_epoch": 0,
+    "last_rewritten_expires_real_epoch": 0,
     "challenge_ack_total": 0,
     "challenge_acks": {},
     "active_new_orders": 0,
@@ -4499,7 +4504,24 @@ stats = {
     "new_order_path": "",
 }
 challenge_url_map = {}
+rewritten_authz_paths = set()
 nonce_seq = {"n": 0}
+
+
+def append_token_sample(run_tag, host, ch_type, token):
+    if not token_log_path or not token or not ch_type or not host:
+        return
+    tag = str(run_tag or "default").replace("\t", "_").replace("\n", "_")
+    h = str(host).replace("\t", "_").replace("\n", "_")
+    t = str(ch_type).replace("\t", "_").replace("\n", "_")
+    tok = str(token).replace("\t", "").replace("\n", "")
+    line = f"{tag}\t{h}\t{t}\t{tok}\n".encode("utf-8")
+    fd = os.open(token_log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line)
+    finally:
+        os.close(fd)
 
 
 def write_stats():
@@ -4630,10 +4652,11 @@ def handle_client(raw_sock):
                 if stats["active_new_orders"] > stats["max_concurrent_new_orders"]:
                     stats["max_concurrent_new_orders"] = stats["active_new_orders"]
             if method == "POST" and path in challenge_url_map:
-                c_host, c_type = challenge_url_map[path]
+                c_host, c_type, c_token = challenge_url_map[path]
                 c_key = f"{c_host}:{c_type}"
                 stats["challenge_ack_total"] += 1
                 stats["challenge_acks"][c_key] = stats["challenge_acks"].get(c_key, 0) + 1
+                append_token_sample(ctrl.get("run_tag", "default"), c_host, c_type, c_token)
             write_stats()
 
         if is_new_order and mode == "rate_limit":
@@ -4717,6 +4740,11 @@ def handle_client(raw_sock):
                             strip_types = [strip_types]
                         strip_set = set(strip_types)
                         filtered = []
+                        authz_mutated = False
+                        did_rewrite = False
+                        exp_in_s = ctrl.get("rewrite_authz_expires_in_s", 0)
+                        exp_host = str(ctrl.get("rewrite_authz_expires_host", "")).lower()
+                        exp_offset_s = ctrl.get("rewrite_authz_expires_offset_s", 0)
                         with lock:
                             for ch in chals:
                                 if not isinstance(ch, dict):
@@ -4724,18 +4752,49 @@ def handle_client(raw_sock):
                                     continue
                                 ch_type = ch.get("type", "")
                                 ch_url = ch.get("url", "")
+                                ch_token = ch.get("token", "")
                                 if isinstance(ch_url, str) and ch_url:
                                     ch_path = urllib.parse.urlparse(ch_url).path
                                     if ch_path and isinstance(ch_type, str):
-                                        challenge_url_map[ch_path] = (host_val, ch_type)
+                                        challenge_url_map[ch_path] = (
+                                            host_val,
+                                            ch_type,
+                                            ch_token if isinstance(ch_token, str) else "",
+                                        )
                                 if ch_type in strip_set:
                                     continue
                                 filtered.append(ch)
+                            if (
+                                isinstance(exp_in_s, int)
+                                and not isinstance(exp_in_s, bool)
+                                and exp_in_s > 0
+                                and authz_obj.get("status") == "pending"
+                                and path not in rewritten_authz_paths
+                                and (not exp_host or host_val.lower() == exp_host)
+                            ):
+                                off_s = exp_offset_s if isinstance(exp_offset_s, int) and not isinstance(exp_offset_s, bool) else 0
+                                real_target = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=exp_in_s)
+                                target = real_target + datetime.timedelta(seconds=off_s)
+                                authz_obj["expires"] = target.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                rewritten_authz_paths.add(path)
+                                stats["rewritten_authz_expires"] += 1
+                                stats["last_rewritten_expires_epoch"] = int(target.timestamp())
+                                stats["last_rewritten_expires_real_epoch"] = int(real_target.timestamp())
+                                write_stats()
+                                authz_mutated = True
+                                did_rewrite = True
                         if len(filtered) != len(chals):
                             authz_obj["challenges"] = filtered
+                            authz_mutated = True
+                        if authz_mutated:
                             resp_body = json.dumps(authz_obj).encode("utf-8")
                             with lock:
-                                log_line(f"{method} {path} 200 stripped_challenges={','.join(sorted(strip_set))}")
+                                notes = []
+                                if len(filtered) != len(chals):
+                                    notes.append(f"stripped_challenges={','.join(sorted(strip_set))}")
+                                if did_rewrite:
+                                    notes.append(f"rewritten_expires_in_s={exp_in_s}")
+                                log_line(f"{method} {path} 200 {' '.join(notes)}")
                 except Exception:
                     pass
             with lock:
@@ -6486,15 +6545,22 @@ a6_probe_active_challenge_cert() {
 
 a6_fd_thread_counts() {
   local pid="$1"
-  local fds=0 threads=0
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local fds="" threads=""
   if [ -d "/proc/$pid/fd" ]; then
-    fds="$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d '[:space:]')"
-    threads="$(awk '/^Threads:/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)"
+    fds="$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d '[:space:]')" || return 1
+    threads="$(awk '/^Threads:/{print $2}' "/proc/$pid/status" 2>/dev/null)" || return 1
   else
-    fds="$(lsof -n -P -p "$pid" 2>/dev/null | tail -n +2 | wc -l | tr -d '[:space:]')"
-    threads="$(ps -M -p "$pid" 2>/dev/null | tail -n +2 | wc -l | tr -d '[:space:]')"
+    local lsof_out="" ps_out=""
+    lsof_out="$(lsof -n -P -p "$pid" 2>/dev/null)" || return 1
+    ps_out="$(ps -M -p "$pid" 2>/dev/null)" || return 1
+    fds="$(printf '%s\n' "$lsof_out" | tail -n +2 | wc -l | tr -d '[:space:]')" || return 1
+    threads="$(printf '%s\n' "$ps_out" | tail -n +2 | wc -l | tr -d '[:space:]')" || return 1
   fi
-  printf '%s\t%s\n' "${fds:-0}" "${threads:-0}"
+  [[ "$fds" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$threads" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\t%s\n' "$fds" "$threads"
 }
 
 a6_wait_tardi_serving_sni() {
@@ -6783,13 +6849,16 @@ CONF
     return
   fi
   local proxy_ctrl="$work/proxy-ctrl.json" proxy_stats="$work/proxy-stats.json" proxy_log="$work/proxy.log"
+  local a6_token_file="$work/private-acme-tokens.tsv"
   : >"$proxy_log"
-  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900}'
+  : >"$a6_token_file"
+  chmod 0600 "$a6_token_file"
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"alpn"}'
   start_a5_ca_proxy \
     "$proxy_port" "$pebble_dir_port" "$minica" \
     "$proxy_certs/server.pem" "$proxy_certs/server.key" \
     "$proxy_ctrl" "$proxy_stats" "$proxy_log" \
-    "$work/proxy.out" "$work/proxy.err"
+    "$work/proxy.out" "$work/proxy.err" "$a6_token_file"
   local pw=0 proxy_up=0
   while [ "$pw" -lt 40 ]; do
     if curl -s --cacert "$proxy_certs/ca.pem" --max-time 2 "https://127.0.0.1:${proxy_port}/dir" >/dev/null 2>&1; then
@@ -6876,9 +6945,14 @@ CONF
   check_no_cert_presented "a6: active challenge hides temp cert on ordinary h2" "$main_port" "$h1" "$work/act-neg-h2.out" "$work/act-neg-h2.err" "h2" "-tls1_3" || true
   check_no_cert_presented "a6: active challenge hides temp cert when ALPN is absent" "$main_port" "$h1" "$work/act-neg-noalpn.out" "$work/act-neg-noalpn.err" "" "-tls1_3" || true
 
-  # Bounded simultaneous probes during the active challenge with FD/thread/time observations.
-  local pre_fds pre_thr post_fds post_thr
-  IFS=$'\t' read -r pre_fds pre_thr < <(a6_fd_thread_counts "$a3_tardi_pid")
+  # Bounded simultaneous probes during the active challenge with strict
+  # baseline, in-flight peak, and post-settle FD/thread/time observations.
+  local pre_obs="" pre_fds=0 pre_thr=0 pre_ok=0
+  if pre_obs="$(a6_fd_thread_counts "$a3_tardi_pid")"; then
+    IFS=$'\t' read -r pre_fds pre_thr <<<"$pre_obs"
+    pre_ok=1
+  fi
+  local peak_fds="$pre_fds" peak_thr="$pre_thr" peak_samples=0 sample_err=0
   local storm_start_ms storm_end_ms storm_elapsed_ms
   storm_start_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
   local -a storm_pids=()
@@ -6907,18 +6981,50 @@ CONF
     check_no_cert_presented "storm-neg-h2" "$main_port" "$h1" "$storm_dir/neg-h2.out" "$storm_dir/neg-h2.err" "h2" "-tls1_3" >/dev/null
   ) &
   storm_pids+=($!)
-  local storm_fail=0 spid
+  # Sample peak FD/thread usage while probes are in flight (always take at least one sample).
+  local s_obs="" s_fds=0 s_thr=0 any_alive=1 spid
+  while :; do
+    if s_obs="$(a6_fd_thread_counts "$a3_tardi_pid")"; then
+      IFS=$'\t' read -r s_fds s_thr <<<"$s_obs"
+      peak_samples=$((peak_samples + 1))
+      [ "$s_fds" -gt "$peak_fds" ] && peak_fds="$s_fds"
+      [ "$s_thr" -gt "$peak_thr" ] && peak_thr="$s_thr"
+    else
+      sample_err=$((sample_err + 1))
+    fi
+    any_alive=0
+    for spid in "${storm_pids[@]}"; do
+      if kill -0 "$spid" 2>/dev/null; then
+        any_alive=1
+        break
+      fi
+    done
+    [ "$any_alive" -eq 1 ] || break
+    sleep 0.02
+  done
+  local storm_fail=0
   for spid in "${storm_pids[@]}"; do
     wait "$spid" || storm_fail=$((storm_fail + 1))
   done
   storm_end_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
   storm_elapsed_ms=$((storm_end_ms - storm_start_ms))
-  IFS=$'\t' read -r post_fds post_thr < <(a6_fd_thread_counts "$a3_tardi_pid")
-  local fd_delta=$((post_fds - pre_fds)) thr_delta=$((post_thr - pre_thr))
-  if [ "$storm_fail" -eq 0 ] && [ "$storm_elapsed_ms" -lt 15000 ] && [ "$fd_delta" -le 32 ] && [ "$thr_delta" -le 8 ]; then
-    ok "a6: bounded simultaneous active-challenge probes passed (elapsed=${storm_elapsed_ms}ms fd_delta=${fd_delta} thr_delta=${thr_delta})"
+  # Bounded settle interval before final post-storm reading.
+  sleep 0.5
+  local post_obs="" post_fds=0 post_thr=0 post_ok=0
+  if post_obs="$(a6_fd_thread_counts "$a3_tardi_pid")"; then
+    IFS=$'\t' read -r post_fds post_thr <<<"$post_obs"
+    post_ok=1
+  fi
+  local peak_fd_delta=$((peak_fds - pre_fds)) peak_thr_delta=$((peak_thr - pre_thr))
+  local post_fd_delta=$((post_fds - pre_fds)) post_thr_delta=$((post_thr - pre_thr))
+  local storm_metrics="elapsed=${storm_elapsed_ms}ms samples=${peak_samples} pre_fd=${pre_fds} peak_fd=${peak_fds} post_fd=${post_fds} (peak_d=${peak_fd_delta} post_d=${post_fd_delta}) pre_thr=${pre_thr} peak_thr=${peak_thr} post_thr=${post_thr} (peak_d=${peak_thr_delta} post_d=${post_thr_delta})"
+  if [ "$pre_ok" -eq 1 ] && [ "$post_ok" -eq 1 ] && [ "$peak_samples" -ge 1 ] && [ "$sample_err" -eq 0 ] \
+    && [ "$storm_fail" -eq 0 ] && [ "$storm_elapsed_ms" -lt 15000 ] \
+    && [ "$peak_fd_delta" -le 32 ] && [ "$post_fd_delta" -le 32 ] \
+    && [ "$peak_thr_delta" -le 8 ] && [ "$post_thr_delta" -le 8 ]; then
+    ok "a6: bounded simultaneous active-challenge probes passed (${storm_metrics})"
   else
-    bad "a6: bounded simultaneous active-challenge probes passed" "failures=$storm_fail elapsed=${storm_elapsed_ms}ms pre_fd=$pre_fds post_fd=$post_fds pre_thr=$pre_thr post_thr=$post_thr"
+    bad "a6: bounded simultaneous active-challenge probes passed" "failures=$storm_fail pre_ok=$pre_ok post_ok=$post_ok sample_err=$sample_err ${storm_metrics}"
   fi
 
   # Release Pebble so alpha and beta complete gen1 issuance.
@@ -7016,6 +7122,11 @@ CONF
   check_mixed_alpn_negotiates "a6: during alpha renewal, mixed ALPN (h2,acme-tls/1) still serves alpha gen1 leaf" "$main_port" "$h1" "$issuing_root" "h2" "h2,acme-tls/1" "$fp1_a" "$work/mixed-ren-a.out" "$work/mixed-ren-a.err" || true
   check_no_cert_presented "a6: during alpha renewal, beta acme-tls/1 fails closed" "$main_port" "$h2" "$work/ren-neg-beta.out" "$work/ren-neg-beta.err" "acme-tls/1" "-tls1_3" || true
   check_no_cert_presented "a6: during alpha renewal, absent SNI acme-tls/1 fails closed" "$main_port" "" "$work/ren-neg-nosni.out" "$work/ren-neg-nosni.err" "acme-tls/1" "-tls1_3" || true
+  local active_metrics_code=""
+  active_metrics_code="$(curl -s --cacert "$issuing_root" --resolve "${h1}:${main_port}:127.0.0.1" \
+    --max-time 5 -o "$work/metrics-active.txt" -w '%{http_code}' "https://${h1}:${main_port}/status/metrics" 2>/dev/null || echo "")"
+  [ -f "$work/metrics-active.txt" ] && all_a6_logs+=("$work/metrics-active.txt")
+  check_http_status "a6: /status/metrics reachable during active TLS-ALPN-01 challenge" "$active_metrics_code" "200" "active challenge metrics"
 
   # Arm a hold on beta BEFORE releasing alpha so we can reset clock_file=0
   # while beta is in flight, preventing a spurious gen3 rotation during gen2 verification.
@@ -7079,7 +7190,7 @@ CONF
   rm -f "$state_dir/groups/$gid1/renewal.json" "$state_dir/groups/$gid2/renewal.json"
   local cc_before=0 cc_after=0
   cc_before="$(a5_proxy_stat "$proxy_stats" corrupt_cert_responses 2>/dev/null || echo 0)"
-  a5_write_json "$proxy_ctrl" '{"mode":"corrupt_cert","retry_after":900}'
+  a5_write_json "$proxy_ctrl" '{"mode":"corrupt_cert","retry_after":900,"run_tag":"alpn"}'
   a5_set_clock_offset "$clock_file" "$offset_due"
   start_tardi_a6 "corrupt-cert" "$state_dir" "${h1};${h2}" "tls-alpn-01" "false" "false"
   local cc_wait=0 f_a=0 f_b=0
@@ -7092,7 +7203,7 @@ CONF
     fi
     cc_wait=$((cc_wait + 1)); sleep 0.25
   done
-  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900}'
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"alpn"}'
   a5_set_clock_offset "$clock_file" "0"
   local cc_cur_a cc_cur_b
   cc_cur_a="$(read_current_generation_id "$state_dir/groups/$gid1/current")"
@@ -7143,7 +7254,7 @@ CONF
     fi
     stop_tardi_a6
   else
-    echo "note: running as root; skipping chmod 500 generations/ persistence-failure check" >&2
+    bad "a6: partial persistence failure preserves gen2 pointers and live fingerprints for both hosts" "missing required non-root execution (running as uid=0 bypasses chmod 500 generations/)"
   fi
 
   # --- Phase 3c: Fault — validation drop/revocation cleanup ---------------
@@ -7222,8 +7333,71 @@ CONF
     bad "a6: SIGTERM during active TLS-ALPN-01 challenge shuts down cleanly (<5s) with gen2 intact" "ready=$cancel_ready live=$cancel_live rc=$cancel_rc $cancel_status"
   fi
 
+  # --- Phase 3e-expiry: Pending authz expires while held at shipping listener
+  # Uses a fresh state_expiry dir with clock_offset=0 so orders.zig, the
+  # TLS-ALPN registry expires_at, RFC 8737 notBefore/notAfter, and Pebble's
+  # own wall clock all agree on real UTC time.
+  local state_expiry="$work/state-expiry"
+  mkdir -p "$state_expiry"
+  chmod 0700 "$state_expiry"
+  local exp_rw_before=0 exp_rw_after=0
+  exp_rw_before="$(a5_proxy_stat "$proxy_stats" rewritten_authz_expires 2>/dev/null || echo 0)"
+  a5_write_json "$proxy_ctrl" "{\"mode\":\"passthrough\",\"retry_after\":900,\"run_tag\":\"expiry\",\"rewrite_authz_expires_host\":\"$h1\",\"rewrite_authz_expires_in_s\":8,\"rewrite_authz_expires_offset_s\":0,\"strip_challenges_by_host\":{\"$h2\":[\"http-01\",\"tls-alpn-01\"]}}"
+  a5_write_json "$bridge_ctrl" "{\"mode\":\"hold\",\"round\":5,\"hold_host\":\"$h1\",\"ready_path\":\"$work/b5-ready\",\"release_path\":\"$work/b5-release\",\"timeout_path\":\"$work/b5-timeout\",\"hold_timeout_s\":24}"
+  a5_set_clock_offset "$clock_file" "0"
+  start_tardi_a6 "expiry" "$state_expiry" "${h1};${h2}" "tls-alpn-01" "false" "false"
+  local exp_ready=0 exp_live=0 exp_res="" exp_fp="" exp_id=""
+  if a6_wait_for_file "$work/b5-ready" 45; then
+    exp_ready=1
+    if exp_res="$(a6_probe_active_challenge_cert "$main_port" "$h1" "$work/expiry-initial")"; then
+      IFS=$'\t' read -r exp_fp exp_id <<<"$exp_res"
+      a6_acme_id_digests+=("alpha expiry acmeIdentifier=$exp_id")
+      if [ -n "$exp_fp" ] && [ "$exp_fp" != "$(printf '%s' "$fp2_a" | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')" ]; then
+        exp_live=1
+      fi
+    fi
+  fi
+  if [ "$exp_ready" -eq 1 ] && [ "$exp_live" -eq 1 ]; then
+    ok "a6: expiry test confirms exclusive acme-tls/1 challenge cert is initially selectable"
+    check_no_cert_presented "a6: expiry test hides temp cert on ordinary h2 while held" "$main_port" "$h1" "$work/exp-neg-h2.out" "$work/exp-neg-h2.err" "h2" "-tls1_3" || true
+    check_no_cert_presented "a6: expiry test rejects wrong SNI beta.a6.test with acme-tls/1" "$main_port" "$h2" "$work/exp-neg-beta.out" "$work/exp-neg-beta.err" "acme-tls/1" "-tls1_3" || true
+    local exp_real_epoch=0 now_epoch=0 exp_wait_s=10
+    exp_real_epoch="$(a5_proxy_stat "$proxy_stats" last_rewritten_expires_real_epoch 2>/dev/null || echo 0)"
+    now_epoch="$(date +%s)"
+    if [ "$exp_real_epoch" -gt "$now_epoch" ]; then
+      exp_wait_s=$((exp_real_epoch - now_epoch + 2))
+      [ "$exp_wait_s" -gt 16 ] && exp_wait_s=16
+      [ "$exp_wait_s" -lt 2 ] && exp_wait_s=2
+    fi
+    sleep "$exp_wait_s"
+    check_no_cert_presented "a6: expired active TLS-ALPN-01 challenge becomes unselectable while held" "$main_port" "$h1" "$work/expiry-after.out" "$work/expiry-after.err" "acme-tls/1" "-tls1_3" || true
+  else
+    bad "a6: expiry test confirms exclusive acme-tls/1 challenge cert is initially selectable" "ready=$exp_ready live=$exp_live $(log_summary tardi_log "$work/tardi-expiry.log")"
+  fi
+  a5_set_clock_offset "$clock_file" "0"
+  printf 'go\n' >"$work/b5-release"
+  a5_write_json "$bridge_ctrl" '{"mode":"pass","round":0}'
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"alpn"}'
+  local exp_wait=0 exp_f_a=0 exp_cls_a=""
+  while [ "$exp_wait" -lt 40 ]; do
+    exp_f_a="$(a5_renewal_json_field "$state_expiry/groups/$gid1/renewal.json" failures)"
+    exp_cls_a="$(a5_renewal_json_field "$state_expiry/groups/$gid1/renewal.json" last_failure_class)"
+    [ "${exp_f_a:-0}" -ge 1 ] && break
+    exp_wait=$((exp_wait + 1)); sleep 0.25
+  done
+  exp_rw_after="$(a5_proxy_stat "$proxy_stats" rewritten_authz_expires 2>/dev/null || echo 0)"
+  if [ "$exp_rw_after" -gt "$exp_rw_before" ] && [ "${exp_f_a:-0}" -ge 1 ] \
+    && [ ! -e "$state_expiry/groups/$gid1/current" ] \
+    && [ "$(read_current_generation_id "$state_dir/groups/$gid1/current")" = "$gen2_a" ] \
+    && [ "$(read_current_generation_id "$state_dir/groups/$gid2/current")" = "$gen2_b" ]; then
+    ok "a6: expired TLS-ALPN-01 authz records failure (class=${exp_cls_a:-unknown}), commits nothing, and keeps gen2 intact"
+  else
+    bad "a6: expired TLS-ALPN-01 authz records failure, commits nothing, and keeps gen2 intact" "rw_before=$exp_rw_before rw_after=$exp_rw_after f_a=${exp_f_a:-0} cls=${exp_cls_a:-none} exp_cur=$([ -e "$state_expiry/groups/$gid1/current" ] && echo present || echo absent) cur_a=$(read_current_generation_id "$state_dir/groups/$gid1/current") cur_b=$(read_current_generation_id "$state_dir/groups/$gid2/current")"
+  fi
+  stop_tardi_a6
+
   # --- Phase 3f: Offline restart recovery (CA in outage mode) -------------
-  a5_write_json "$proxy_ctrl" '{"mode":"outage"}'
+  a5_write_json "$proxy_ctrl" '{"mode":"outage","run_tag":"alpn"}'
   start_tardi_a6 "offline-restart" "$state_dir" "${h1};${h2}" "tls-alpn-01" "false" "false"
   if a6_wait_tardi_serving_sni "$main_port" "$h1" "$issuing_root" "$fp2_a" 80 \
     && a6_wait_tardi_serving_sni "$main_port" "$h2" "$issuing_root" "$fp2_b" 80; then
@@ -7233,7 +7407,7 @@ CONF
   fi
   check_no_cert_presented "a6: offline restart has no orphaned challenge cert after cancellation" "$main_port" "$h1" "$work/post-cancel-alpn.out" "$work/post-cancel-alpn.err" "acme-tls/1" "-tls1_3" || true
   stop_tardi_a6
-  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900}'
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"alpn"}'
 
   # --- Phase 4a: Single-process dual-mode (http-01,tls-alpn-01) -----------
   local state_dual1="$work/state-dual1"
@@ -7244,7 +7418,7 @@ CONF
   d1_b_http_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:http-01")"
   d1_a_http_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:http-01")"
   d1_b_alpn_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:tls-alpn-01")"
-  a5_write_json "$proxy_ctrl" "{\"mode\":\"passthrough\",\"strip_challenges_by_host\":{\"$h1\":[\"http-01\"]}}"
+  a5_write_json "$proxy_ctrl" "{\"mode\":\"passthrough\",\"run_tag\":\"dual1\",\"strip_challenges_by_host\":{\"$h1\":[\"http-01\"]}}"
   a5_write_json "$http_tap_ctrl" "{\"mode\":\"hold\",\"round\":1,\"ready_path\":\"$work/d1-ready\",\"release_path\":\"$work/d1-release\",\"timeout_path\":\"$work/d1-timeout\",\"hold_timeout_s\":20}"
   start_tardi_a6 "dual-1" "$state_dual1" "${h1};${h2}" "http-01,tls-alpn-01" "true" "false"
 
@@ -7301,7 +7475,7 @@ CONF
   d2_b_http_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:http-01")"
   d2_a_http_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h1}:http-01")"
   d2_b_alpn_b="$(a6_proxy_challenge_ack_count "$proxy_stats" "${h2}:tls-alpn-01")"
-  a5_write_json "$proxy_ctrl" "{\"mode\":\"passthrough\",\"strip_challenges_by_host\":{\"$h2\":[\"tls-alpn-01\"]}}"
+  a5_write_json "$proxy_ctrl" "{\"mode\":\"passthrough\",\"run_tag\":\"dual2\",\"strip_challenges_by_host\":{\"$h2\":[\"tls-alpn-01\"]}}"
   start_tardi_a6 "dual-2" "$state_dual2" "${h1};${h2}" "tls-alpn-01,http-01" "false" "false"
 
   if a6_wait_for_cert "$state_dual2" "$gid1" 45 && a6_wait_for_cert "$state_dual2" "$gid2" 45; then
@@ -7323,7 +7497,7 @@ CONF
   d2_gen_a="$(read_current_generation_id "$state_dual2/groups/$gid1/current" 2>/dev/null || echo "")"
   d2_gen_b="$(read_current_generation_id "$state_dual2/groups/$gid2/current" 2>/dev/null || echo "")"
   stop_tardi_a6
-  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900}'
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900,"run_tag":"http01"}'
 
   # --- Phase 5: Separate HTTP-01-only regression + redirect exemption -----
   local state_http01="$work/state-http01"
@@ -7350,6 +7524,7 @@ CONF
     "beta gen1 leaf key=$gen1_b_key_sample"
     "alpha gen2 leaf key=$(private_key_secret_sample "$state_dir/groups/$gid1/generations/$gen2_a/leaf.key" || true)"
     "beta gen2 leaf key=$(private_key_secret_sample "$state_dir/groups/$gid2/generations/$gen2_b/leaf.key" || true)"
+    "expiry account key=$(private_key_secret_sample "$state_expiry/account.key" || true)"
     "dual1 account key=$(private_key_secret_sample "$state_dual1/account.key" || true)"
     "dual1 alpha leaf key=$(private_key_secret_sample "$state_dual1/groups/$gid1/generations/$d1_gen_a/leaf.key" || true)"
     "dual1 beta leaf key=$(private_key_secret_sample "$state_dual1/groups/$gid2/generations/$d1_gen_b/leaf.key" || true)"
@@ -7363,10 +7538,49 @@ CONF
   for dentry in "${a6_acme_id_digests[@]+"${a6_acme_id_digests[@]}"}"; do
     a6_secrets+=("$dentry")
   done
-  local thumb_d1="" thumb_d2="" thumb_h=""
+  local thumb_alpn="" thumb_exp="" thumb_d1="" thumb_d2="" thumb_h=""
+  thumb_alpn="$(compute_es256_jwk_thumbprint "$state_dir/account.key" 2>/dev/null || echo "")"
+  thumb_exp="$(compute_es256_jwk_thumbprint "$state_expiry/account.key" 2>/dev/null || echo "")"
   thumb_d1="$(compute_es256_jwk_thumbprint "$state_dual1/account.key" 2>/dev/null || echo "")"
   thumb_d2="$(compute_es256_jwk_thumbprint "$state_dual2/account.key" 2>/dev/null || echo "")"
   thumb_h="$(compute_es256_jwk_thumbprint "$state_http01/account.key" 2>/dev/null || echo "")"
+  local alpn_tok_count=0 alpn_a_n=0 alpn_b_n=0 d1_a_n=0 d2_a_n=0
+  if [ -r "$a6_token_file" ]; then
+    while IFS=$'\t' read -r rtag thost ttype ttok; do
+      [ -n "$ttok" ] || continue
+      if [ "$ttype" = "tls-alpn-01" ]; then
+        alpn_tok_count=$((alpn_tok_count + 1))
+        local rthumb=""
+        case "$rtag" in
+          alpn)
+            rthumb="$thumb_alpn"
+            [ "$thost" = "$h1" ] && alpn_a_n=$((alpn_a_n + 1))
+            [ "$thost" = "$h2" ] && alpn_b_n=$((alpn_b_n + 1))
+            ;;
+          expiry)
+            rthumb="$thumb_exp"
+            ;;
+          dual1)
+            rthumb="$thumb_d1"
+            [ "$thost" = "$h1" ] && d1_a_n=$((d1_a_n + 1))
+            ;;
+          dual2)
+            rthumb="$thumb_d2"
+            [ "$thost" = "$h1" ] && d2_a_n=$((d2_a_n + 1))
+            ;;
+          http01)
+            rthumb="$thumb_h"
+            ;;
+        esac
+        a6_secrets+=("tls-alpn-01 token ${rtag} ${alpn_tok_count}=$ttok")
+        a6_secrets+=("tls-alpn-01 key_auth ${rtag} ${alpn_tok_count}=${rthumb:+${ttok}.${rthumb}}")
+      fi
+    done < <(sort -u "$a6_token_file")
+  fi
+  [ "$alpn_a_n" -ge 1 ] || a6_secrets+=("tls-alpn-01 captured alpn alpha tokens=")
+  [ "$alpn_b_n" -ge 1 ] || a6_secrets+=("tls-alpn-01 captured alpn beta tokens=")
+  [ "$d1_a_n" -ge 1 ] || a6_secrets+=("tls-alpn-01 captured dual1 alpha tokens=")
+  [ "$d2_a_n" -ge 1 ] || a6_secrets+=("tls-alpn-01 captured dual2 alpha tokens=")
   local tok_count=0
   if [ -r "$http_tap_log" ]; then
     while IFS=$'\t' read -r thost tpath _tstat; do

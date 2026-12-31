@@ -1334,3 +1334,78 @@ test "ACME orders (#940): hostile tls-alpn-01 responses fail closed and leave no
         try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
     }
 }
+
+test "ACME orders (#940): expired tls-alpn-01 authorization becomes unselectable and times out cleanly" {
+    var env = try Env.init();
+    defer env.deinit();
+    var registry = tls_alpn_challenges.Registry.init(testing.allocator);
+    defer registry.deinit();
+    const session = try env.openSession();
+    defer session.close();
+
+    // 3 seconds after `TestTime.unix`'s starting value (1_700_000_000 =
+    // 2023-11-14T22:13:20Z).
+    env.ca.script.authz.no_http01 = true;
+    env.ca.script.authz.include_tls_alpn01 = true;
+    env.ca.script.authz.expires_override = "2023-11-14T22:13:23Z";
+    env.ca.script.authz.polls_before_final = 1_000_000;
+
+    const ExpiryWaiter = struct {
+        registry: *tls_alpn_challenges.Registry,
+        time: *TestTime,
+        seen: usize = 0,
+        ok: bool = true,
+
+        fn wait(ctx: ?*anyopaque, ms: u32, cancel: orders_mod.Cancel) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.seen == 0) {
+                self.seen += 1;
+                const alpn = [_][]const u8{tls_alpn_challenges.protocol};
+                var lease = (self.registry.lookup(testing.allocator, self.time.unix, "a.example.com", &alpn) catch {
+                    self.ok = false;
+                    return false;
+                }) orelse {
+                    self.ok = false;
+                    return false;
+                };
+                defer lease.deinit();
+                if (lease.expires_at != 1_700_000_003) {
+                    self.ok = false;
+                    return false;
+                }
+                // Selectable one second before CA expiry.
+                const gate = self.registry.confirmAndAcquire(&lease, 1_700_000_002) catch {
+                    self.ok = false;
+                    return false;
+                };
+                gate.release();
+                // Unselectable at CA expiry even before the next poll revokes it.
+                if (self.registry.confirmAndAcquire(&lease, 1_700_000_003)) |unexpected_gate| {
+                    unexpected_gate.release();
+                    self.ok = false;
+                    return false;
+                } else |err| {
+                    if (err != error.Expired) {
+                        self.ok = false;
+                        return false;
+                    }
+                }
+            }
+            return advanceOnWait(self.time, ms, cancel);
+        }
+    };
+    var probe = ExpiryWaiter{ .registry = &registry, .time = &env.time };
+
+    var opts = env.options();
+    opts.waiter = .{ .ctx = &probe, .waitFn = ExpiryWaiter.wait };
+    opts.challenge_policy = try groups_mod.parseChallengePolicy("tls-alpn-01");
+    opts.tls_alpn_registry = &registry;
+    fastPoll(&opts);
+
+    const names = [_][]const u8{"a.example.com"};
+    try testing.expectError(error.AuthorizationTimedOut, orders_mod.obtain(testing.allocator, &session.client, &env.store, &names, opts));
+    try testing.expect(probe.ok);
+    try testing.expectEqual(@as(usize, 1), probe.seen);
+    try testing.expectEqual(@as(usize, 0), registry.slots.items.len);
+    try testing.expectEqual(@as(u32, 0), registry.liveIdentities());
+}

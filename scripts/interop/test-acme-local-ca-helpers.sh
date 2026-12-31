@@ -2043,5 +2043,119 @@ PY
 )"
 assert_eq "a6 proxy expiry rewrite once and 0600 token capture" "$a6_px_check" "ok"
 
+# --- #837 regressions: A5 prior-gen key redaction, build metadata, validator ---
+a5_red_dir="$tmp/a5-redaction"
+mkdir -p "$a5_red_dir"
+openssl ecparam -name prime256v1 -genkey -noout -out "$a5_red_dir/genA.key" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$a5_red_dir/account.key" 2>/dev/null
+genA_sample="$(private_key_secret_sample "$a5_red_dir/genA.key")"
+printf 'normal log line\n' >"$a5_red_dir/clean.log"
+printf 'leaked prior gen key=%s\n' "$genA_sample" >"$a5_red_dir/leaked-genA.log"
+
+# Missing prior-generation sample must fail (never silently dropped).
+reset_counts
+check_logs_for_secrets "a5 missing genA sample fails" \
+  "genA leaf key=$(private_key_secret_sample "$a5_red_dir/pruned-genA.key" || true)" \
+  -- "$a5_red_dir/clean.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a5 missing genA sample rc" "$rc" "1"
+
+# Deliberately leaked prior-generation key must fail.
+reset_counts
+check_logs_for_secrets "a5 leaked genA key fails" \
+  "genA leaf key=$genA_sample" \
+  -- "$a5_red_dir/leaked-genA.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a5 leaked genA key rc" "$rc" "1"
+
+# Missing/empty tap tokens must fail mandatory extraction and secret scan.
+: >"$a5_red_dir/empty-tap.log"
+extract_tap_tokens_and_auths "a5" "$a5_red_dir/empty-tap.log" "$a5_red_dir/account.key" "one.a5.test" >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "a5 empty tap extraction fails" "$rc" "2"
+reset_counts
+check_logs_for_secrets "a5 missing tap tokens sample fails" \
+  "a5 tap tokens/key_auth=" \
+  -- "$a5_red_dir/clean.log" >/dev/null && rc=0 || rc=$?
+assert_eq "a5 missing tap tokens scan rc" "$rc" "1"
+
+# record_tardi_metadata parses profile/experimental/hook into write_results.
+reset_cleanup_globals
+record_tardi_metadata "0.6.0 (tls-profile=general, tls-backend=native, commit=abc123, acme-experimental=true, acme-renewal-test-hook=true)"
+assert_eq "metadata profile" "$tardi_profile" "general"
+assert_eq "metadata acme_experimental" "$tardi_acme_experimental" "true"
+assert_eq "metadata renewal_test_hook" "$tardi_renewal_test_hook" "true"
+reset_cleanup_globals
+record_tardi_metadata "0.6.0 (tls-profile=general, tls-backend=native, commit=abc123, acme-experimental=true)"
+assert_eq "metadata renewal_test_hook default false" "$tardi_renewal_test_hook" "false"
+
+# validate-acme-results.py enforces exact SHA, metadata, counts, JUnit, and required H3.
+val_dir="$tmp/validate-results"
+mkdir -p "$val_dir"
+python3 - "$val_dir" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+sha = "0" * 40
+img = "ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef"
+started = "2026-12-31T00:00:00Z"
+def write_mode(m, h3_status, hook=True):
+    data = {
+        "schema_version": 1,
+        "mode": m,
+        "outcome": "pass",
+        "source_sha": sha,
+        "pebble_image": img,
+        "profile": "general",
+        "acme_experimental": True,
+        "renewal_test_hook": hook,
+        "zig_version": "0.16.0",
+        "os": "Linux x86_64",
+        "started_at": started,
+        "h3_evidence": {"status": h3_status, "detail": "ok"},
+        "pass": 1,
+        "fail": 0,
+        "cases": [{"name": f"{m} case", "status": "pass", "detail": ""}],
+    }
+    if m == "all":
+        data["pass"] = 4
+        data["cases"] = [{"name": f"{s} case", "status": "pass", "detail": ""} for s in ("a3", "a4", "a5", "a6")]
+        data["h3_evidence_by_mode"] = {
+            s: {"status": "verified", "detail": "ok"} for s in ("a4", "a5", "a6")
+        }
+    with open(os.path.join(d, f"{m}-results.json"), "w") as fh:
+        json.dump(data, fh)
+    tests = data["pass"]
+    with open(os.path.join(d, f"{m}-results.junit.xml"), "w") as fh:
+        fh.write(f'<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="acme-local-ca.{m}" tests="{tests}" failures="0">\n')
+        for c in data["cases"]:
+            fh.write(f'  <testcase name="{c["name"]}"/>\n')
+        fh.write("</testsuite>\n")
+write_mode("a3", "not_applicable", hook=False)
+write_mode("a4", "verified", hook=False)
+write_mode("a5", "verified", hook=True)
+write_mode("a6", "verified", hook=True)
+write_mode("all", "verified", hook=True)
+PY
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator accepts complete verified fixture" "$rc" "0"
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "1111111111111111111111111111111111111111" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator rejects wrong source_sha" "$rc" "1"
+python3 - "$val_dir/all-results.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["h3_evidence_by_mode"]["a5"]["status"] = "unavailable_no_h3_curl"
+json.dump(d, open(p, "w"))
+PY
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator rejects unavailable H3 when required" "$rc" "1"
+python3 - "$val_dir/all-results.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["h3_evidence_by_mode"]["a5"]["status"] = "verified"
+d["acme_experimental"] = False
+json.dump(d, open(p, "w"))
+PY
+python3 "$here/validate-acme-results.py" "$val_dir" --expected-sha "0000000000000000000000000000000000000000" --require-h3 >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "validator rejects non-experimental metadata" "$rc" "1"
+
 echo "acme-local-ca helper tests: $((tests_run - tests_failed))/$tests_run passed"
 [ "$tests_failed" -eq 0 ]

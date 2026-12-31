@@ -48,11 +48,15 @@ release gates for the same evidence.
 ### Required For Release Candidate
 
 - For any automatic-HTTPS maturity or shipping-policy change, dispatch the
-  `ACME local-CA release gate` workflow for the candidate SHA. It must retain
-  a passing `all-results.json` and JUnit summary from
-  `scripts/interop/run-acme-local-ca.sh all`; record any unavailable HTTP/3
-  probe explicitly rather than treating it as a pass. This gate uses only the
-  pinned local Pebble CA and test credentials—never a public CA.
+  `ACME local-CA release gate` workflow for the candidate SHA with
+  `require_h3=true` (the default; weekly scheduled runs also enforce
+  `ACME_REQUIRE_H3=1`). Passing `require_h3=false` produces non-release
+  diagnostic evidence only and must not be cited for #837 promotion. The gate
+  must retain passing, validator-checked `{a3,a4,a5,a6,all}-results.json` and
+  matching JUnit summaries from `scripts/interop/run-acme-local-ca.sh all`
+  with `h3_evidence.status == "verified"` for `all` and each of `a4`, `a5`,
+  and `a6`. This gate uses only the pinned local Pebble CA and test
+  credentials—never a public CA.
 - `.github/workflows/release.yml` must build Linux and Darwin archives from
   the selected release SHA with `-Dcpu=baseline`, the default general native
   TLS profile, and Linux `*-linux-gnu.2.28` targets.

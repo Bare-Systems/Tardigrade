@@ -118,6 +118,9 @@ h3_evidence_a5_status="not_applicable"
 h3_evidence_a5_detail=""
 h3_evidence_a6_status="not_applicable"
 h3_evidence_a6_detail=""
+tardi_profile="unknown"
+tardi_acme_experimental="null"
+tardi_renewal_test_hook="null"
 reset_cleanup_globals() {
   a3_work=""
   a3_pebble_name=""
@@ -135,6 +138,31 @@ reset_cleanup_globals() {
   h3_evidence_a5_detail=""
   h3_evidence_a6_status="not_applicable"
   h3_evidence_a6_detail=""
+  tardi_profile="unknown"
+  tardi_acme_experimental="null"
+  tardi_renewal_test_hook="null"
+}
+# Parse build/profile identity from `tardi version` output into globals so
+# write_results records explicit release-gate metadata.
+record_tardi_metadata() {
+  local version_out="$1"
+  local parsed=""
+  parsed="$(python3 - "$version_out" <<'PY'
+import re, sys
+text = sys.argv[1]
+prof = re.search(r'tls-profile=([a-zA-Z0-9_-]+)', text)
+exp = re.search(r'acme-experimental=(true|false)', text)
+hook = re.search(r'acme-renewal-test-hook=(true|false)', text)
+print(prof.group(1) if prof else "unknown")
+print(exp.group(1) if exp else "null")
+print(hook.group(1) if hook else "false")
+PY
+)"
+  {
+    IFS= read -r tardi_profile
+    IFS= read -r tardi_acme_experimental
+    IFS= read -r tardi_renewal_test_hook
+  } <<<"$parsed"
 }
 set_mode_h3_evidence() {
   local submode="$1" status="$2" detail="$3"
@@ -259,6 +287,10 @@ PY
     printf '  "outcome": "%s",\n' "$outcome"
     printf '  "source_sha": "%s",\n' "$sha"
     printf '  "pebble_image": "%s",\n' "$pebble_image"
+    printf '  "profile": %s,\n' \
+      "$(printf '%s' "$tardi_profile" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+    printf '  "acme_experimental": %s,\n' "$tardi_acme_experimental"
+    printf '  "renewal_test_hook": %s,\n' "$tardi_renewal_test_hook"
     printf '  "zig_version": "%s",\n' "$zig_v"
     printf '  "os": "%s",\n' "$os_name"
     printf '  "started_at": "%s",\n' "$started_at"
@@ -895,6 +927,7 @@ run_a3() {
       ;;
   esac
   ok "a3: the gateway binary under test is independently confirmed to be built from this exact commit with -Dacme-experimental"
+  record_tardi_metadata "$version_out"
 
   local h1=tardigrade-acme-a3-one.test
   local h2=tardigrade-acme-a3-two.test
@@ -2446,6 +2479,7 @@ ensure_tardi_bin() {
       ;;
   esac
   ok "$label: the gateway binary under test is independently confirmed to be built from this exact commit with -Dacme-experimental"
+  record_tardi_metadata "$version_out"
   return 0
 }
 
@@ -4436,6 +4470,7 @@ ensure_tardi_a5_bin() {
       ;;
   esac
   ok "$label: the gateway binary under test is independently confirmed built from this commit with -Dacme-experimental -Dacme-renewal-test-hook"
+  record_tardi_metadata "$version_out"
   return 0
 }
 
@@ -5636,6 +5671,7 @@ CONF
 
   start_tardi_a5() {
     local tag="$1"
+    local use_state_dir="${2:-$state_dir}"
     local h3_enabled_env="false"
     [ -n "$h3_curl" ] && h3_enabled_env="true"
     TARDIGRADE_CONFIG_PATH="$work/a5.conf" \
@@ -5648,7 +5684,7 @@ CONF
     TARDIGRADE_ERROR_LOG_PATH="$work/tardi-${tag}.log" \
     TARDIGRADE_TLS_AUTOMATIC_HTTPS=true \
     TARDIGRADE_TLS_ACME_AGREE_TOS=true \
-    TARDIGRADE_TLS_ACME_STATE_DIR="$state_dir" \
+    TARDIGRADE_TLS_ACME_STATE_DIR="$use_state_dir" \
     TARDIGRADE_TLS_ACME_DOMAINS="$h1" \
     TARDIGRADE_TLS_ACME_DIRECTORY_URL="$dir_url" \
     TARDIGRADE_TLS_ACME_CA_BUNDLE_PATH="$proxy_certs/ca.pem" \
@@ -5697,6 +5733,46 @@ CONF
     return 1
   }
 
+  # --- 0b. Negative control: deliberate broken initial issuance fixture ---
+  # Run the real gateway with an isolated fresh state dir against the CA proxy
+  # corrupting the initial certificate, and require the same live publication /
+  # fingerprint assertion used for genA to exit nonzero.
+  local broken_state="$work/state-broken"
+  mkdir -p "$broken_state" && chmod 700 "$broken_state"
+  local broken_cc_before=0 broken_cc_after=0 broken_cc_wait=0
+  broken_cc_before="$(a5_proxy_stat "$proxy_stats" corrupt_cert_responses 2>/dev/null || echo 0)"
+  a5_write_json "$proxy_ctrl" '{"mode":"corrupt_cert","retry_after":900}'
+  start_tardi_a5 "broken-init" "$broken_state"
+  while [ "$broken_cc_wait" -lt 120 ]; do
+    broken_cc_after="$(a5_proxy_stat "$proxy_stats" corrupt_cert_responses 2>/dev/null || echo 0)"
+    if [ "${broken_cc_after:-0}" -gt "${broken_cc_before:-0}" ]; then
+      break
+    fi
+    kill -0 "$a3_tardi_pid" 2>/dev/null || break
+    broken_cc_wait=$((broken_cc_wait + 1)); sleep 0.25
+  done
+  local broken_wait_rc=0 broken_verify_rc=0 broken_current=""
+  wait_tardi_serving_cert "" 12 || broken_wait_rc=$?
+  (
+    pass=0; fail=0; result_rows=()
+    verify_sni_chain_and_identity \
+      "a5: negative-control probe" \
+      "$main_port" "$h1" "$work/pebble-issuing-root.pem" "sha256 Fingerprint=00:00" "" "$work/chain-broken" "$h1" >/dev/null 2>&1
+    [ "$fail" -eq 0 ]
+  ) || broken_verify_rc=$?
+  broken_current="$(find "$broken_state/groups" -maxdepth 2 -name current 2>/dev/null | head -n 1 || true)"
+  if [ -f "$broken_state/account.key" ]; then
+    a5_secrets+=("broken-init account key=$(private_key_secret_sample "$broken_state/account.key" || true)")
+  fi
+  stop_tardi_a5
+  a5_write_json "$proxy_ctrl" '{"mode":"passthrough","retry_after":900}'
+  if [ "${broken_cc_after:-0}" -gt "${broken_cc_before:-0}" ] && [ "$broken_wait_rc" -ne 0 ] && [ "$broken_verify_rc" -ne 0 ] && [ -z "$broken_current" ]; then
+    ok "a5: deliberate broken initial issuance fixture causes positive live publication/fingerprint assertions to fail"
+  else
+    bad "a5: deliberate broken initial issuance fixture causes positive live publication/fingerprint assertions to fail" \
+      "corrupt_before=${broken_cc_before:-err} corrupt_after=${broken_cc_after:-err} wait_rc=$broken_wait_rc verify_rc=$broken_verify_rc current_present=$([ -n "$broken_current" ] && echo 1 || echo 0)"
+  fi
+
   # --- 1. Initial issuance (genA) at clock offset 0 ----------------------
   start_tardi_a5 "main"
   if ! wait_tardi_serving_cert "" 160; then
@@ -5718,6 +5794,10 @@ CONF
     bad "a5: initial issuance (genA)" "could not read genA id/fingerprint"
     return
   fi
+  # Capture account and genA leaf key samples immediately, before later
+  # rotations can prune genA (activate.verifyAndPersist retains only current + previous).
+  a5_secrets+=("account key=$(private_key_secret_sample "$state_dir/account.key" || true)")
+  a5_secrets+=("genA leaf key=$(private_key_secret_sample "$group_dir/generations/$genA_id/leaf.key" || true)")
   verify_sni_chain_and_identity \
     "a5: genA issued by independent Pebble CA serves valid TLS 1.3 chain and exact SAN" \
     "$main_port" "$h1" "$work/pebble-issuing-root.pem" "$fp_A" "$genA_chain" "$work/chain-a" "$h1"
@@ -5767,6 +5847,8 @@ CONF
   genB_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
   genB_chain="$group_dir/generations/$genB_id/chain.pem"
   fp_B="$(cert_fingerprint_sha256 "$genB_chain" 2>/dev/null || echo "")"
+  # Capture genB leaf key sample immediately, before B->C prunes older generations.
+  a5_secrets+=("genB leaf key=$(private_key_secret_sample "$group_dir/generations/$genB_id/leaf.key" || true)")
   check_cert_fingerprint_differs "a5: genB fingerprint differs from genA" "$fp_A" "$fp_B"
   verify_sni_chain_and_identity \
     "a5: genB serves valid TLS 1.3 chain, exact fingerprint, and exact SAN" \
@@ -5833,6 +5915,7 @@ CONF
   genC_id="$(read_current_generation_id "$current_file" 2>/dev/null || echo "")"
   genC_chain="$group_dir/generations/$genC_id/chain.pem"
   fp_C="$(cert_fingerprint_sha256 "$genC_chain" 2>/dev/null || echo "")"
+  a5_secrets+=("genC leaf key=$(private_key_secret_sample "$group_dir/generations/$genC_id/leaf.key" || true)")
   if [ -n "$fp_C" ] && [ "$fp_C" != "$fp_B" ] && [ "$fp_C" != "$fp_A" ]; then
     ok "a5: A -> B -> C produced three distinct Pebble-issued certificate generations"
   else
@@ -6076,22 +6159,16 @@ CONF
   stop_tardi_a5
 
   # --- 11. Secret redaction across ALL a5 logs & metrics -----------------
-  local s=""
-  s="$(private_key_secret_sample "$state_dir/account.key" 2>/dev/null || echo "")"
-  [ -n "$s" ] && a5_secrets+=("account key=$s")
-  for gid_iter in "$genA_id" "$genB_id" "$genC_id"; do
-    s="$(private_key_secret_sample "$group_dir/generations/$gid_iter/leaf.key" 2>/dev/null || echo "")"
-    [ -n "$s" ] && a5_secrets+=("leaf key $gid_iter=$s")
-  done
-  local thumb=""
-  thumb="$(compute_es256_jwk_thumbprint "$state_dir/account.key" 2>/dev/null || echo "")"
-  if [ -r "$tap_log" ] && [ -n "$thumb" ]; then
-    while IFS=$'\t' read -r _thost tpath _tstat; do
-      local tok="${tpath##*/}"
-      if [ -n "$tok" ]; then
-        a5_secrets+=("token=${tok}" "key_auth=${tok}.${thumb}")
-      fi
-    done < <(sort -u "$tap_log")
+  # Account and genA/genB/genC leaf key samples were already captured
+  # immediately after each issuance/rotation (before pruning); require
+  # mandatory non-empty token + key-authorization capture from tap_log too.
+  local a5_tap_pairs=""
+  if a5_tap_pairs="$(extract_tap_tokens_and_auths "a5" "$tap_log" "$state_dir/account.key" "$h1" 2>/dev/null)" && [ -n "$a5_tap_pairs" ]; then
+    while IFS= read -r a5_pair; do
+      [ -n "$a5_pair" ] && a5_secrets+=("$a5_pair")
+    done <<<"$a5_tap_pairs"
+  else
+    a5_secrets+=("a5 tap tokens/key_auth=")
   fi
   check_logs_for_secrets \
     "a5: all gateway lifetime outputs and metrics leak no keys, tokens, or key authorizations" \
@@ -7652,12 +7729,13 @@ run_mode_subprocess() {
     return 1
   fi
 
-  local h3_meta_tmp=""
+  local h3_meta_tmp="" build_meta_tmp=""
   h3_meta_tmp="$(mktemp)"
+  build_meta_tmp="$(mktemp)"
   local row_lines="" parse_rc=0
-  row_lines="$(python3 - "$sub_json" "$submode" "$expected_sha" "$started_at" "$h3_meta_tmp" <<'PY'
+  row_lines="$(python3 - "$sub_json" "$submode" "$expected_sha" "$started_at" "$h3_meta_tmp" "$build_meta_tmp" <<'PY'
 import json, sys
-path, want_mode, want_sha, want_started, h3_out_path = sys.argv[1:6]
+path, want_mode, want_sha, want_started, h3_out_path, build_out_path = sys.argv[1:7]
 ALLOWED_H3_STATUSES = {
     "not_applicable",
     "enabled_pending",
@@ -7742,18 +7820,49 @@ want_outcome = "pass" if fail_count == 0 else "fail"
 if data.get("outcome") != want_outcome:
     print("ERR:outcome_mismatch", file=sys.stderr)
     sys.exit(1)
+with open(build_out_path, "w") as bf:
+    json.dump(
+        {
+            "profile": data.get("profile", "unknown"),
+            "acme_experimental": data.get("acme_experimental"),
+            "renewal_test_hook": data.get("renewal_test_hook"),
+        },
+        bf,
+    )
 for row in out_rows:
     print(row)
 PY
 )" || parse_rc=$?
   if [ "$parse_rc" -ne 0 ] || [ -z "$row_lines" ]; then
-    rm -f -- "$h3_meta_tmp"
+    rm -f -- "$h3_meta_tmp" "$build_meta_tmp"
     if [ "$submode" = "a4" ] || [ "$submode" = "a5" ] || [ "$submode" = "a6" ]; then
       set_mode_h3_evidence "$submode" "failed" "$submode submode results failed validation"
     fi
     bad "$submode: mode aggregation" "submode results JSON failed freshness/consistency validation"
     return 1
   fi
+  local sub_profile="" sub_exp="" sub_hook=""
+  if [ -s "$build_meta_tmp" ]; then
+    sub_profile="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("profile"); print(v if isinstance(v,str) else "unknown")' "$build_meta_tmp" 2>/dev/null || echo unknown)"
+    sub_exp="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("acme_experimental"); print("true" if v is True else ("false" if v is False else "null"))' "$build_meta_tmp" 2>/dev/null || echo null)"
+    sub_hook="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("renewal_test_hook"); print("true" if v is True else ("false" if v is False else "null"))' "$build_meta_tmp" 2>/dev/null || echo null)"
+    if [ "$tardi_profile" = "unknown" ] || [ "$tardi_profile" = "$sub_profile" ]; then
+      tardi_profile="$sub_profile"
+    else
+      tardi_profile="mixed"
+    fi
+    if [ "$sub_exp" = "true" ] && [ "$tardi_acme_experimental" != "false" ]; then
+      tardi_acme_experimental="true"
+    elif [ "$sub_exp" = "false" ]; then
+      tardi_acme_experimental="false"
+    fi
+    if [ "$sub_hook" = "true" ]; then
+      tardi_renewal_test_hook="true"
+    elif [ "$sub_hook" = "false" ] && [ "$tardi_renewal_test_hook" = "null" ]; then
+      tardi_renewal_test_hook="false"
+    fi
+  fi
+  rm -f -- "$build_meta_tmp"
   if [ "$submode" = "a4" ] || [ "$submode" = "a5" ] || [ "$submode" = "a6" ]; then
     local parsed_h3_status="" parsed_h3_detail="" h3_read_rc=0
     parsed_h3_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$h3_meta_tmp" 2>/dev/null)" || h3_read_rc=$?
@@ -7794,6 +7903,8 @@ run_all_modes() {
 }
 
 if [ "${ACME_INTEROP_SOURCE_ONLY:-0}" != "1" ]; then
+  # Prevent core dumps that could retain private keys, nonces, or tokens.
+  ulimit -c 0 2>/dev/null || true
   started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   case "$mode" in
     a3) run_a3 ;;

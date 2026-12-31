@@ -24,6 +24,9 @@ Read this guide alongside:
   that trigger it.
 - [Observability](OBSERVABILITY.md) — logging and metrics fields in detail.
 - [Support matrix](SUPPORT_MATRIX.md) — the stable/experimental contract.
+- [ACME automatic HTTPS](ACME_AUTOMATIC_HTTPS.md) — experimental
+  (`-Dacme-experimental`, general profile only) design, recovery, and evidence
+  map; see the [copy/paste staging example](CONFIGURATION.md#experimental-automatic-https-example).
 - [packaging/README.md](../packaging/README.md) — what's actually built and
   published (DEB/RPM/archives) versus local-build-only (Docker).
 - [examples/production-baseline/](../examples/production-baseline/README.md)
@@ -532,6 +535,32 @@ See [examples/production-baseline/](../examples/production-baseline/README.md)
 for a config-level pre-production checklist covering TLS, HSTS, and rate
 limiting values.
 
+## Experimental automatic HTTPS (ACME)
+
+Native automatic HTTPS stays **experimental and default-off** behind
+`-Dacme-experimental` (general TLS profile only). Default release artifacts and
+the `appliance` profile reject `automatic_https` / `acme_*` settings at
+config validation (`tardi check`).
+
+- **Configuration example:** use the
+  [experimental automatic-HTTPS example](CONFIGURATION.md#experimental-automatic-https-example)
+  with DNS and public TCP ports 80/443 reachable for every listed name, and
+  start with the CA staging directory (staging certificates are not publicly
+  trusted).
+- **State directory ownership:** create an owner-only (`0700`) directory owned
+  by the runtime service user (`sudo install -d -o tardigrade -g tardigrade -m 700 /var/lib/tardigrade/acme`),
+  never world-readable and never shared across multiple Tardigrade processes.
+- **Non-root privileged ports:** keep workers non-root; grant only
+  `CAP_NET_BIND_SERVICE` (e.g. systemd `AmbientCapabilities=CAP_NET_BIND_SERVICE`
+  or `setcap 'cap_net_bind_service=+ep' /path/to/tardi`), or test with
+  unprivileged ports and forwarding.
+- **Recovery and limits:** valid persisted generations serve immediately on
+  restart before contacting the CA, failed renewals retain the last good
+  certificate, and `tls-alpn-01` runs on the native TCP TLS listener only
+  (never UDP/HTTP/3). No DNS-01, wildcards, EAB, or multi-node coordination.
+  See [ACME_AUTOMATIC_HTTPS.md](ACME_AUTOMATIC_HTTPS.md#106-a6-as-implemented-836--932--938--939--940)
+  for operator recovery diagnostics and failure classes.
+
 ## Known limitations
 
 - Docker support here is local-build only. No image is published to any
@@ -564,4 +593,8 @@ limiting values.
   `master_process` contract.
 - Every experimental protocol/feature in the [support matrix](SUPPORT_MATRIX.md)
   stays experimental regardless of deployment method — deploying via
-  Docker or systemd does not change a feature's maturity level.
+  Docker or systemd does not change a feature's maturity level. In particular,
+  automatic HTTPS (ACME) remains disabled in default release artifacts and
+  rejected by the `appliance` profile; see
+  [ACME_AUTOMATIC_HTTPS.md](ACME_AUTOMATIC_HTTPS.md) and
+  [TLS_DEPENDENCY_POLICY.md](TLS_DEPENDENCY_POLICY.md).

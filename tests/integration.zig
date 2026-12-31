@@ -25940,6 +25940,74 @@ test "native TLS listener check rejects ACME on native builds even without crede
     try assertContains(result.stderr, "TARDIGRADE_TLS_ACME_ENABLED");
 }
 
+test "documented experimental automatic-HTTPS config example validates only on general -Dacme-experimental builds (#837)" {
+    try requireNativeTlsProfile();
+    const allocator = std.testing.allocator;
+
+    const stamp = compat.nanoTimestamp();
+    const state_dir_rel = try std.fmt.allocPrint(allocator, ".zig-cache/tardigrade-acme-doc-state-{d}", .{stamp});
+    defer {
+        compat.cwd().deleteTree(state_dir_rel) catch {};
+        allocator.free(state_dir_rel);
+    }
+    try compat.cwd().makePath(state_dir_rel);
+    const state_dir_abs = try compat.cwd().realpathAlloc(allocator, state_dir_rel);
+    defer allocator.free(state_dir_abs);
+    const state_dir_z = try allocator.dupeZ(u8, state_dir_abs);
+    defer allocator.free(state_dir_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(state_dir_z.ptr, 0o700));
+
+    const config_rel = try std.fmt.allocPrint(allocator, ".zig-cache/tardigrade-acme-doc-example-{d}.conf", .{stamp});
+    defer {
+        compat.cwd().deleteFile(config_rel) catch {};
+        allocator.free(config_rel);
+    }
+    const config_body = try std.fmt.allocPrint(allocator,
+        \\listen 18443 ssl;
+        \\server_name example.com;
+        \\
+        \\automatic_https true;
+        \\acme_agree_tos true;
+        \\acme_state_dir {s};
+        \\acme_directory_url https://127.0.0.1:19443/dir;
+        \\acme_domains example.com,www.example.com;
+        \\acme_email ops@example.com;
+        \\acme_http01_listen 127.0.0.1:18080;
+        \\https_redirect true;
+        \\
+        \\location = /health {{
+        \\    return 200 ok;
+        \\}}
+        \\
+    , .{state_dir_abs});
+    defer allocator.free(config_body);
+    try compat.cwd().writeFile(.{ .sub_path = config_rel, .data = config_body });
+
+    var env_map = try inheritedEnvMap(allocator);
+    defer env_map.deinit();
+    _ = env_map.swapRemove("TARDIGRADE_TLS_CERT_PATH");
+    _ = env_map.swapRemove("TARDIGRADE_TLS_KEY_PATH");
+    _ = env_map.swapRemove("TARDIGRADE_TLS_AUTOMATIC_HTTPS");
+    _ = env_map.swapRemove("TARDIGRADE_TLS_ACME_ENABLED");
+
+    const result = try std.process.run(allocator, compat.io(), .{
+        .argv = &.{ integration_options.tardigrade_bin_path, "check", config_rel },
+        .environ_map = &env_map,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+
+    const expect_accept = integration_options.acme_experimental and !std.mem.eql(u8, build_options.tls_profile, "appliance");
+    const expected_exit: u8 = if (expect_accept) 0 else 2;
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = expected_exit }, result.term);
+    if (!expect_accept) {
+        try assertContains(result.stderr, "TARDIGRADE_TLS_ACME_ENABLED");
+        try assertContains(result.stderr, "-Dacme-experimental");
+    }
+}
+
 test "automatic HTTPS (#884, G11): a real fresh-start experimental tardi run selects native TLS, never plaintext, before any certificate is issued" {
     if (!integration_options.acme_experimental or std.mem.eql(u8, build_options.tls_profile, "appliance")) {
         return error.SkipZigTest;

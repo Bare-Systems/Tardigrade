@@ -756,14 +756,23 @@ TLS stream capacity. Defaults are deterministic from native stream queue capacit
 
 #### Experimental automatic-HTTPS example
 
-This is a manual staging smoke, not a CI command: the hostname must resolve to
-this machine and public TCP ports 80 and 443 must reach it. Build explicitly
-with the experimental gate, use a fresh owner-only state directory, and begin
-with the CA staging directory. Do not point automated runs at a public CA.
+This is a manual staging smoke, not a CI command: DNS and public TCP ports 80
+and 443 must reach this machine for **both** `example.com` and
+`www.example.com`. Build explicitly with the experimental gate, provision an
+owner-only state directory for the actual service user (not world-readable),
+and begin with the CA staging directory. Staging certificates are **not**
+publicly trusted by browsers or default OS trust stores. Do not point automated
+runs at a public CA.
 
 ```sh
 ./scripts/zig-build -Dacme-experimental
-install -d -m 700 /var/lib/tardigrade/acme
+# Service-account deployment (recommended):
+sudo install -d -o tardigrade -g tardigrade -m 700 /var/lib/tardigrade/acme
+# For unprivileged local smoke testing, use a user-owned temp directory plus
+# high ports (e.g. 8443/8080) with forwarding instead of binding 80/443 directly.
+# On Linux, bind 80/443 without running workers as root using systemd
+# AmbientCapabilities=CAP_NET_BIND_SERVICE or:
+#   sudo setcap 'cap_net_bind_service=+ep' /path/to/tardi
 cat >tardigrade-acme.conf <<'EOF'
 listen 443 ssl;
 server_name example.com;
@@ -785,11 +794,13 @@ EOF
 TARDIGRADE_CONFIG_PATH=$PWD/tardigrade-acme.conf ./zig-out/bin/tardi run
 ```
 
-The default release artifact deliberately rejects this configuration. Existing
-manual certificate identities may coexist only for names outside
-`acme_domains`; an overlapping SNI name is rejected. See
-[ACME_AUTOMATIC_HTTPS.md](ACME_AUTOMATIC_HTTPS.md) for recovery, challenge,
-and protocol limits.
+The default release artifact and the `appliance` TLS profile deliberately
+reject this configuration. Existing manual certificate identities may coexist
+only for names outside `acme_domains`; an overlapping SNI name is rejected.
+For service-user setup, recovery behavior, and known limitations (no DNS-01,
+wildcards, EAB, or multi-node state sharing), see
+[DEPLOYMENT.md](DEPLOYMENT.md#experimental-automatic-https-acme) and
+[ACME_AUTOMATIC_HTTPS.md](ACME_AUTOMATIC_HTTPS.md).
 
 ### HTTP/3 And QUIC
 
